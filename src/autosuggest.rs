@@ -154,6 +154,7 @@ pub fn binding(
             &env,
             &Startup::Bundle(&[], Some(bundle)),
             &hook,
+            shell::TIMEOUT,
         )?;
         Ok(String::from_utf8(dump).map_err(|_| "record not UTF-8".to_string()))
     })?;

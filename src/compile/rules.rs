@@ -19,7 +19,7 @@ const HELPERS: &[(&str, u64)] = &[
     ("add_plugins", 0x8b6e_264c_e287_3e54),
     ("add_fpath", 0x6d14_a6de_c586_6662),
     ("has_cmd", 0x1b16_8d4d_4e28_aec0),
-    ("cached_eval", 0xca06_b1b9_892c_8a18),
+    ("cached_eval", 0x238b_d9fa_ed4b_32a7),
     ("_omz_source", 0xea92_6805_11a2_f97f),
     ("defer", 0xa758_6708_26e4_ee04),
 ];

@@ -75,7 +75,7 @@ pub fn verify(root: &Path, direct: bool) -> Result<Verified, String> {
     let env = shell::environment(&ambient);
     let sourced = bundles.first().filter(|_| direct).map(PathBuf::as_path);
     let dump = |startup: &Startup| {
-        shell::run(&zsh, scratch.path(), &env, startup, HOOK).and_then(|dump| {
+        shell::run(&zsh, scratch.path(), &env, startup, HOOK, shell::TIMEOUT).and_then(|dump| {
             Dump::parse(&dump).map_err(|error| format!("{}: {error}", startup.label()))
         })
     };

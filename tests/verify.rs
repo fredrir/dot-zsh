@@ -171,6 +171,24 @@ fn an_alias_the_build_leaves_in_a_function_is_reported() {
 }
 
 #[test]
+fn a_cached_command_that_reads_stdin_does_not_hold_up_startup() {
+    let root = fixture();
+    executable(
+        &root.path().join("bin/server"),
+        "#!/bin/sh\ncat >/dev/null\nprintf 'server_ready=1\\n'\n",
+    );
+    append(
+        &root.path().join("zsh/rc.zsh"),
+        "cached_eval server-completion server --completions zsh\n",
+    );
+    let built = zsh_build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let verified = zsh_build(root.path(), &["verify"]);
+    assert!(verified.success(), "{verified:?}");
+    assert_eq!(verified.stdout, "bundle matches sources\n");
+}
+
+#[test]
 fn a_stale_bundle_is_reported_and_left_as_built() {
     let root = built();
     let before = bundle(root.path());

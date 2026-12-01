@@ -23,7 +23,7 @@ cached_eval() {
 
   if [[ ! -f $cache || $bin -nt $cache ]]; then
     mkdir -p "${cache:h}"
-    "$@" >"$cache" 2>/dev/null || return 0
+    "$@" >"$cache" 2>/dev/null </dev/null || return 0
   fi
 
   source "$cache"
