@@ -17,7 +17,11 @@ fn recorded() -> Binding {
             "_zsh_autosuggest_bound_1_yank",
             "\t_zsh_autosuggest_widget_modify autosuggest-orig-1-yank $@",
         ),
-        ("widgets", "autosuggest-orig-1-yank", "user:_zsh_autosuggest_orig_yank"),
+        (
+            "widgets",
+            "autosuggest-orig-1-yank",
+            "user:_zsh_autosuggest_orig_yank",
+        ),
         ("widgets", "yank", "user:_zsh_autosuggest_bound_1_yank"),
         (
             "widgets",
@@ -36,17 +40,22 @@ fn a_recorded_binding_becomes_definitions_and_zle_calls() {
     assert!(code.contains("[[ $REPLY == $'beep=builtin\\nyank=builtin' ]] || return 1\n"));
     assert!(code.contains("_zsh_autosuggest_orig_yank() {\n\tzle .yank\n}\n"));
     assert!(code.contains("zle -N -- yank _zsh_autosuggest_bound_1_yank\n"));
-    assert!(code.contains(
-        "zle -C -- autosuggest-orig-1-complete-word .complete-word _main_complete\n"
-    ));
+    assert!(
+        code.contains("zle -C -- autosuggest-orig-1-complete-word .complete-word _main_complete\n")
+    );
     assert!(code.contains("typeset -gA _ZSH_AUTOSUGGEST_BIND_COUNTS=(yank 1)\n"));
-    assert!(code.contains("builtin functions -c _zsh_autosuggest_bind_widgets _zsh_build_bind_widgets\n"));
+    assert!(
+        code.contains("builtin functions -c _zsh_autosuggest_bind_widgets _dot_zsh_bind_widgets\n")
+    );
 }
 
 #[test]
 fn a_binding_with_other_changes_is_left_to_the_plugin() {
     for (records, reason) in [
-        (vec![("parameters", "OTHER", "scalar")], "binding sets OTHER"),
+        (
+            vec![("parameters", "OTHER", "scalar")],
+            "binding sets OTHER",
+        ),
         (
             vec![("removed", "widget", "yank")],
             "binding removes widget yank",
@@ -61,9 +70,13 @@ fn a_binding_with_other_changes_is_left_to_the_plugin() {
 #[test]
 fn names_or_widgets_the_code_cannot_spell_are_left_to_the_plugin() {
     let mut binding = recorded();
-    binding.functions.push(("odd name".to_string(), ":".to_string()));
+    binding
+        .functions
+        .push(("odd name".to_string(), ":".to_string()));
     assert!(binding.code().is_err());
     let mut binding = recorded();
-    binding.widgets.push(("w".to_string(), "builtin".to_string()));
+    binding
+        .widgets
+        .push(("w".to_string(), "builtin".to_string()));
     assert!(binding.code().is_err());
 }

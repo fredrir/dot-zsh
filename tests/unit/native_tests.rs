@@ -1,5 +1,15 @@
 use super::*;
 
+fn tree_pairs(entries: &[(&str, &str)]) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    for (path, contents) in entries {
+        let target = root.path().join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, contents).unwrap();
+    }
+    root
+}
+
 fn names(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| value.to_string()).collect()
 }
@@ -46,7 +56,7 @@ fn names_path_helper_orders_ambiguously_are_refused() {
 
 #[test]
 fn entries_are_read_in_order_once_each() {
-    let root = testkit::tree_pairs(&[
+    let root = tree_pairs(&[
         ("etc/paths", "/usr/bin\n\n/bin\n"),
         ("etc/paths.d/10-b", "/b\n/usr/bin\n"),
         ("etc/paths.d/9-a", "/a"),
@@ -72,7 +82,7 @@ fn entries_are_read_in_order_once_each() {
 #[test]
 fn entries_eval_would_reinterpret_are_refused() {
     for entry in ["/a b", "/a$b", "/a:b", "/a\"b"] {
-        let root = testkit::tree_pairs(&[("etc/paths", entry)]);
+        let root = tree_pairs(&[("etc/paths", entry)]);
         assert!(
             PathHelper::load(root.path().to_str().unwrap()).is_err(),
             "{entry}"
@@ -141,7 +151,7 @@ fn the_expansion_calls_the_helper_and_keeps_the_original_as_fallback() {
     let expansion = (atuin.expansion)("$(atuin uuid)");
     assert_eq!(
         expansion,
-        "${${:-$((_zsh_build_uuid7()))}:+${_zsh_build_uuid:-$(atuin uuid)}}"
+        "${${:-$((_dot_zsh_uuid7()))}:+${_dot_zsh_uuid:-$(atuin uuid)}}"
     );
     let code = format!("export ATUIN_SESSION={expansion}\nids+=(\"{expansion}\")\n");
     assert!(crate::script::parse(&code).is_ok(), "{code}");
@@ -153,11 +163,11 @@ fn the_helper_defines_the_math_function_from_a_proper_random_source() {
     let program = crate::script::parse(atuin.helper).unwrap();
     assert_eq!(
         crate::compile::walk::function_names(&program.lists),
-        names(&["_zsh_build_uuid7"])
+        names(&["_dot_zsh_uuid7"])
     );
     for part in [
-        "functions -M _zsh_build_uuid7 0 0\n",
-        "typeset -g _zsh_build_uuid=\n",
+        "functions -M _dot_zsh_uuid7 0 0\n",
+        "typeset -g _dot_zsh_uuid=\n",
         "now=($epochtime)\n",
         "sysread -s 10 random </dev/urandom || return\n",
     ] {

@@ -7,14 +7,20 @@ fn words(text: &str) -> Vec<String> {
 #[test]
 fn rm_runs_only_when_a_file_is_there() {
     assert_eq!(
-        remove(&words(r#"command rm -f "${ZSH_CACHE_DIR:-$ZSH/cache}/npm""#), true).as_deref(),
+        remove(
+            &words(r#"command rm -f "${ZSH_CACHE_DIR:-$ZSH/cache}/npm""#),
+            true
+        )
+        .as_deref(),
         Some(
             "[[ ! -e \"${ZSH_CACHE_DIR:-$ZSH/cache}/npm\" && ! -L \"${ZSH_CACHE_DIR:-$ZSH/cache}/npm\" ]] || command rm -f \"${ZSH_CACHE_DIR:-$ZSH/cache}/npm\"\n"
         )
     );
     assert_eq!(
         remove(&words("command rm -rf -- /tmp/a /tmp/b"), true).as_deref(),
-        Some("[[ ! -e /tmp/a && ! -L /tmp/a && ! -e /tmp/b && ! -L /tmp/b ]] || command rm -rf -- /tmp/a /tmp/b\n")
+        Some(
+            "[[ ! -e /tmp/a && ! -L /tmp/a && ! -e /tmp/b && ! -L /tmp/b ]] || command rm -rf -- /tmp/a /tmp/b\n"
+        )
     );
 }
 

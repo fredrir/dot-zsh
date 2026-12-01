@@ -25,5 +25,8 @@ fn trailing_comments_are_not_part_of_the_job() {
         without_trailing_comments("a &|\n\n# alias next\n  # more\n"),
         "a &|"
     );
-    assert_eq!(without_trailing_comments("a &| # same line\n"), "a &| # same line");
+    assert_eq!(
+        without_trailing_comments("a &| # same line\n"),
+        "a &| # same line"
+    );
 }

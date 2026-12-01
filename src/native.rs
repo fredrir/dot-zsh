@@ -36,7 +36,7 @@ const SUBSTITUTES: &[Substitute] = &[
         helper: include_str!("../assets/uuid7.zsh"),
         // No spaces in the math call: `sh_word_split` splits it inside `${:-...}`.
         expansion: |original| {
-            format!("${{${{:-$((_zsh_build_uuid7()))}}:+${{_zsh_build_uuid:-{original}}}}}")
+            format!("${{${{:-$((_dot_zsh_uuid7()))}}:+${{_dot_zsh_uuid:-{original}}}}}")
         },
         matches: |output| is_uuid7(output, SystemTime::now()),
     },

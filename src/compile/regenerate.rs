@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use hostkit::process::{CaptureLimits, output};
+use crate::process::output;
 use zshrs_parse::parser::ZshList;
 
 use super::{Compiler, Cx};
@@ -47,9 +47,7 @@ impl Compiler {
         let text = script.lines(lines);
         let name = target(text)?;
         let job = without_trailing_comments(text);
-        let job = job
-            .strip_suffix("&|")
-            .or_else(|| job.strip_suffix("&!"))?;
+        let job = job.strip_suffix("&|").or_else(|| job.strip_suffix("&!"))?;
         if job.contains("&|") || job.contains("&!") {
             return None;
         }
@@ -153,7 +151,7 @@ fn run(
     path: Option<&std::ffi::OsStr>,
 ) -> Result<Outcome, String> {
     let scratch = tempfile::Builder::new()
-        .prefix("zsh-build-completion.")
+        .prefix("dot-zsh-completion.")
         .tempdir()
         .map_err(|error| format!("scratch directory: {error}"))?;
     let completions = scratch.path().join("completions");
@@ -168,8 +166,7 @@ fn run(
     if let Some(path) = path {
         command.env("PATH", path);
     }
-    let captured = output(&mut command, CaptureLimits::default(), TIMEOUT)
-        .map_err(|error| format!("_{name}: {error}"))?;
+    let captured = output(&mut command, TIMEOUT).map_err(|error| format!("_{name}: {error}"))?;
     let file = completions.join(format!("_{name}"));
     Ok(match std::fs::read_to_string(&file) {
         Ok(text) if !text.trim().is_empty() => Ok(text),

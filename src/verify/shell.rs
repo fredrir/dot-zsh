@@ -85,7 +85,7 @@ pub enum Startup<'a> {
     /// The bundle; its completion directories, loaded before the dump, and
     /// the bundle to source in place of `~/.zshrc`, if any.
     Bundle(&'a [String], Option<&'a Path>),
-    /// The sources, through `ZSH_BUILD_SKIP=1`.
+    /// The sources, through `DOT_ZSH_SKIP=1`.
     Sources,
 }
 
@@ -127,7 +127,7 @@ pub fn run(
         .env("_ZO_DATA_DIR", scratch.join("zoxide"))
         .current_dir(&zdotdir);
     if matches!(startup, Startup::Sources) {
-        command = command.env("ZSH_BUILD_SKIP", "1");
+        command = command.env("DOT_ZSH_SKIP", "1");
     }
     let mut child = command
         .spawn(pts)
@@ -199,9 +199,9 @@ fn prepare(
         _ => home.join(".zshrc"),
     };
     let zshrc = format!(
-        "__zbv_load() {{ \\builtin emulate -L zsh -o no_aliases; \\builtin source {hook} }}\n\
+        "__dzv_load() {{ \\builtin emulate -L zsh -o no_aliases; \\builtin source {hook} }}\n\
          [[ -r {rc} ]] && \\builtin source {rc}\n\
-         \\__zbv_load\n",
+         \\__dzv_load\n",
         hook = word(&hook),
         rc = word(&rc),
     );

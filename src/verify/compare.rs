@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use serde::Serialize;
 use similar::{Algorithm, DiffTag, capture_diff_slices};
 
 use crate::compile::{RESUME, eval_statement};
@@ -50,7 +51,7 @@ pub struct Expected {
     pub completions: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Difference {
     pub table: String,
     pub name: String,
@@ -160,12 +161,12 @@ fn normalize(dump: &Dump, expected: Option<&Expected>) -> Dump {
                 // The bundle's `type` and `whence` that report where functions came from
                 ("functions", Some(_))
                     if matches!(name.as_str(), "type" | "whence")
-                        && value.contains("_zsh_build_whence") =>
+                        && value.contains("_dot_zsh_whence") =>
                 {
                     continue;
                 }
                 // The switch that makes `~/.zshrc` load the sources
-                ("parameters" | "types", None) if name == "ZSH_BUILD_SKIP" => continue,
+                ("parameters" | "types", None) if name == "DOT_ZSH_SKIP" => continue,
                 // The bundle's completion scripts come first on `fpath`
                 ("parameters", Some(expected)) if name == "fpath" || name == "FPATH" => {
                     let separator = if name == "fpath" { '\n' } else { ':' };
@@ -188,13 +189,13 @@ fn normalize(dump: &Dump, expected: Option<&Expected>) -> Dump {
     Dump(tables)
 }
 
-/// zsh-build's helpers, folded values and saved `$0`s, and the verify hook;
+/// dot-zsh's helpers, folded values and saved `$0`s, and the verify hook;
 /// leftover deferred units are not its own.
 fn own(name: &str) -> bool {
-    name.starts_with("_zsh_build_")
-        || name.starts_with("__zbv_")
-        || name == "__zb_head"
-        || name.strip_prefix("__zb").is_some_and(|rest| {
+    name.starts_with("_dot_zsh_")
+        || name.starts_with("__dzv_")
+        || name == "__dz_head"
+        || name.strip_prefix("__dz").is_some_and(|rest| {
             !rest.is_empty()
                 && rest
                     .bytes()
@@ -350,7 +351,7 @@ fn aligned(old: &[&str], new: &[Line], text: &str, substitutions: &[Substitution
     at_old == old.len() && at_new == new.len()
 }
 
-/// Whether `line` is `old` with a command substitution at each `${__zbN}`.
+/// Whether `line` is `old` with a command substitution at each `${__dzN}`.
 fn folded(old: &str, line: &Line, substitutions: &[Substitution]) -> bool {
     let pieces = constant_pieces(old);
     if pieces.len() < 2 {
@@ -376,12 +377,12 @@ fn folded(old: &str, line: &Line, substitutions: &[Substitution]) -> bool {
     false
 }
 
-/// The text around each `${__zbN}` in `line`.
+/// The text around each `${__dzN}` in `line`.
 fn constant_pieces(line: &str) -> Vec<&str> {
     let mut pieces = Vec::new();
     let mut start = 0;
     let mut search = 0;
-    while let Some(found) = line[search..].find("${__zb") {
+    while let Some(found) = line[search..].find("${__dz") {
         let open = search + found;
         let digits = line[open + 6..]
             .bytes()

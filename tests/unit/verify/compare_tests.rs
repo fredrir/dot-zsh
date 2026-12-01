@@ -37,15 +37,15 @@ fn a_dump_is_records_up_to_its_end() {
 fn what_only_one_side_has_by_design_is_no_difference() {
     let found = compare(
         &[
-            ("functions", "_zsh_build_whence", "\tbuiltin whence"),
-            ("functions", "whence", "\t_zsh_build_whence \"$@\""),
-            ("parameters", "__zb1", "git version 2.55.0"),
-            ("parameters", "__zb0_1", "/x"),
-            ("parameters", "__zbv_fd", "11"),
+            ("functions", "_dot_zsh_whence", "\tbuiltin whence"),
+            ("functions", "whence", "\t_dot_zsh_whence \"$@\""),
+            ("parameters", "__dz1", "git version 2.55.0"),
+            ("parameters", "__dz0_1", "/x"),
+            ("parameters", "__dzv_fd", "11"),
             (
                 "math-functions",
-                "_zsh_build_uuid7",
-                "functions -M _zsh_build_uuid7 0 0",
+                "_dot_zsh_uuid7",
+                "functions -M _dot_zsh_uuid7 0 0",
             ),
             (
                 "parameters",
@@ -65,8 +65,8 @@ fn what_only_one_side_has_by_design_is_no_difference() {
             ("parameters", "ATUIN_SESSION", "01a1"),
         ],
         &[
-            ("parameters", "ZSH_BUILD_SKIP", "1"),
-            ("types", "ZSH_BUILD_SKIP", "scalar-export"),
+            ("parameters", "DOT_ZSH_SKIP", "1"),
+            ("types", "DOT_ZSH_SKIP", "scalar-export"),
             ("parameters", "fpath", "/usr/share/zsh"),
             ("parameters", "FPATH", "/usr/share/zsh"),
             (
@@ -84,7 +84,7 @@ fn what_only_one_side_has_by_design_is_no_difference() {
 fn leftovers_and_changed_values_are_differences() {
     let found = compare(
         &[
-            ("functions", "__zb_defer_3", "\tsource x"),
+            ("functions", "__dz_defer_3", "\tsource x"),
             ("functions", "whence", "\tbuiltin whence -v \"$@\""),
             ("parameters", "fpath", "/usr/share/zsh\n/extra"),
             ("zstyles", "zle-line-init widgets", "1:_b\n2:_a"),
@@ -103,7 +103,7 @@ fn leftovers_and_changed_values_are_differences() {
         found,
         [
             "aliases ll",
-            "functions __zb_defer_3",
+            "functions __dz_defer_3",
             "functions whence",
             "parameters ATUIN_SESSION",
             "parameters fpath",
@@ -196,18 +196,18 @@ fn a_type_without_its_parameter_shows_only_as_the_parameter() {
 #[test]
 fn folded_output_stands_for_its_command_substitution() {
     assert!(rewritten(
-        "\tlocal v=${\"${__zb3}\"#fzf } \n\teval \"${__zb1}\"",
+        "\tlocal v=${\"${__dz3}\"#fzf } \n\teval \"${__dz1}\"",
         "\tlocal v=${\"$(fzf --version)\"#fzf } \n\teval \"$(init --frames)\""
     ));
     assert!(rewritten(
-        "\tprint ${__zb2}/bin",
+        "\tprint ${__dz2}/bin",
         "\tprint `brew --prefix`/bin"
     ));
     assert!(!rewritten(
-        "\tprint ${__zb2}/bin",
+        "\tprint ${__dz2}/bin",
         "\tprint $(brew --prefix)/sbin"
     ));
-    assert!(!rewritten("\tprint ${__zb2}", "\tprint $HOMEBREW_PREFIX"));
+    assert!(!rewritten("\tprint ${__dz2}", "\tprint $HOMEBREW_PREFIX"));
 }
 
 #[test]
@@ -238,7 +238,7 @@ fn native_expansions_stand_for_the_command_they_replace() {
         "\t[[ \"$(locale LC_CTYPE)\" == UTF-8 ]]"
     ));
     assert!(rewritten(
-        "\tid=${${:-$((_zsh_build_uuid7()))}:+${_zsh_build_uuid:-$(atuin uuid)}} ",
+        "\tid=${${:-$((_dot_zsh_uuid7()))}:+${_dot_zsh_uuid:-$(atuin uuid)}} ",
         "\tid=$(atuin uuid) "
     ));
 }

@@ -1,5 +1,5 @@
 # What zsh-autosuggestions' first binding reads: every widget, and its settings
-_zsh_build_autosuggest_key() {
+_dot_zsh_autosuggest_key() {
   emulate -L zsh
   local name
   # Hash order, alike in shells that defined the same widgets in the same order

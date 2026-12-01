@@ -4,13 +4,12 @@
 use std::fs;
 use std::path::Path;
 
-use testkit::{Bin, Ran, tree_pairs};
+mod support;
 
-/// The dotfiles' own `defer`, which runs the plugin and then its first binding.
-const UTILS: &str = include_str!("../../../../../../shared/zsh/02-utils.zsh");
+use support::{Bin, Ran, UTILS, tree_pairs};
 
-const RC: &str = r#"# zsh-build: omit
-if [[ -z $ZSH_BUILD_SKIP && -r $HOME/.cache/build/zshrc.zsh ]]; then
+const RC: &str = r#"# dot-zsh: omit
+if [[ -z $DOT_ZSH_SKIP && -r $HOME/.cache/build/zshrc.zsh ]]; then
   source $HOME/.cache/build/zshrc.zsh
   return
 fi
@@ -43,7 +42,7 @@ _zsh_autosuggest_bind_widget() {
   typeset -gA _ZSH_AUTOSUGGEST_BIND_COUNTS
   local widget=$1 autosuggest_action=$2 prefix=$ZSH_AUTOSUGGEST_ORIGINAL_WIDGET_PREFIX
   local -i bind_count
-  print -r -- ${ZSH_BUILD_SKIP:-bundle} >> $HOME/bind.log
+  print -r -- ${DOT_ZSH_SKIP:-bundle} >> $HOME/bind.log
   case $widgets[$widget] in
     user:_zsh_autosuggest_(bound|orig)_*)
       bind_count=$((_ZSH_AUTOSUGGEST_BIND_COUNTS[$widget]))
@@ -105,8 +104,8 @@ fn fixture() -> tempfile::TempDir {
     ])
 }
 
-fn zsh_build(root: &Path, args: &[&str], extra: &[(&str, &str)]) -> Ran {
-    let mut command = Bin::new(env!("CARGO_BIN_EXE_zsh-build"))
+fn dot_zsh(root: &Path, args: &[&str], extra: &[(&str, &str)]) -> Ran {
+    let mut command = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
         .arg("--root")
         .arg(root)
         .args(args)
@@ -130,7 +129,7 @@ fn bound(root: &Path) -> String {
 
 fn built() -> tempfile::TempDir {
     let root = fixture();
-    let built = zsh_build(root.path(), &[], &[]);
+    let built = dot_zsh(root.path(), &[], &[]);
     assert!(built.success() && built.stderr.is_empty(), "{built:?}");
     root
 }
@@ -139,15 +138,15 @@ fn built() -> tempfile::TempDir {
 fn the_first_binding_runs_as_the_code_the_build_recorded() {
     let root = built();
     let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
-    assert!(bundle.contains("_zsh_build_bound() {"), "{bundle}");
+    assert!(bundle.contains("_dot_zsh_bound() {"), "{bundle}");
     assert!(
         bundle.contains("_zsh_autosuggest_orig_backward-char() {\n\tzle .backward-char\n}"),
         "{bundle}"
     );
-    assert!(!bundle.contains(": __zb_autosuggest"), "{bundle}");
+    assert!(!bundle.contains(": __dz_autosuggest"), "{bundle}");
     assert!(bound(root.path()).contains("bundle"));
 
-    let verified = zsh_build(root.path(), &["verify"], &[]);
+    let verified = dot_zsh(root.path(), &["verify"], &[]);
     assert_eq!(verified.stdout, "bundle matches sources\n", "{verified:?}");
     assert!(verified.stderr.is_empty(), "{}", verified.stderr);
     let log = bound(root.path());
@@ -159,7 +158,7 @@ fn the_first_binding_runs_as_the_code_the_build_recorded() {
 fn other_widgets_than_recorded_are_bound_by_the_plugin() {
     let root = built();
     bound(root.path());
-    let verified = zsh_build(root.path(), &["verify"], &[("EXTRA_WIDGET", "1")]);
+    let verified = dot_zsh(root.path(), &["verify"], &[("EXTRA_WIDGET", "1")]);
     assert_eq!(verified.stdout, "bundle matches sources\n", "{verified:?}");
     assert!(bound(root.path()).contains("bundle"));
 }
@@ -168,9 +167,9 @@ fn other_widgets_than_recorded_are_bound_by_the_plugin() {
 fn the_recorded_binding_is_kept_between_builds() {
     let root = built();
     bound(root.path());
-    let again = zsh_build(root.path(), &[], &[]);
+    let again = dot_zsh(root.path(), &[], &[]);
     assert!(again.stdout.contains("current"), "{again:?}");
-    let dry = zsh_build(root.path(), &["--dry-run"], &[]);
+    let dry = dot_zsh(root.path(), &["--dry-run"], &[]);
     assert!(dry.stdout.contains("current"), "{dry:?}");
     assert_eq!(bound(root.path()), "");
 }
@@ -178,7 +177,7 @@ fn the_recorded_binding_is_kept_between_builds() {
 #[test]
 fn a_dry_run_records_nothing() {
     let root = fixture();
-    let dry = zsh_build(root.path(), &["--dry-run"], &[]);
+    let dry = dot_zsh(root.path(), &["--dry-run"], &[]);
     assert!(dry.success() && dry.stderr.is_empty(), "{dry:?}");
     assert!(dry.stdout.contains("would update"), "{dry:?}");
     assert_eq!(bound(root.path()), "");

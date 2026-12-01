@@ -358,7 +358,9 @@ fn style_reads(lists: &[ZshList], state: &crate::state::State) -> Vec<String> {
                     Some((name, args)) if name == "zstyle" => {
                         let values: Vec<String> = args
                             .iter()
-                            .map(|arg| expand::scalar(arg, state).unwrap_or_else(|| ANY.to_string()))
+                            .map(|arg| {
+                                expand::scalar(arg, state).unwrap_or_else(|| ANY.to_string())
+                            })
                             .collect();
                         zstyle_touches(&values)
                             .into_iter()

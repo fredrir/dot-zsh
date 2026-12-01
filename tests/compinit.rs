@@ -4,7 +4,9 @@
 use std::fs;
 use std::path::Path;
 
-use testkit::{Bin, Ran, tree_pairs};
+mod support;
+
+use support::{Bin, Ran, tree_pairs};
 
 /// oh-my-zsh's completion setup, verbatim from oh-my-zsh.sh.
 const SECTION: &str = r##"# Check whether the zcompdump file carries the current OMZ metadata lines
@@ -76,7 +78,7 @@ fn fixture() -> tempfile::TempDir {
         ),
         (
             "zsh/rc.zsh",
-            "# zsh-build: omit\nif [[ -z $NO_BUNDLE && -r $HOME/.cache/build/zshrc.zsh ]]; then\n  source $HOME/.cache/build/zshrc.zsh\n  return\nfi\nsource \"$HOME/zsh/omz.zsh\"\n",
+            "# dot-zsh: omit\nif [[ -z $NO_BUNDLE && -r $HOME/.cache/build/zshrc.zsh ]]; then\n  source $HOME/.cache/build/zshrc.zsh\n  return\nfi\nsource \"$HOME/zsh/omz.zsh\"\n",
         ),
         ("zsh/omz.zsh", &omz),
         (
@@ -87,7 +89,7 @@ fn fixture() -> tempfile::TempDir {
 }
 
 fn build(root: &Path) -> Ran {
-    Bin::new(env!("CARGO_BIN_EXE_zsh-build"))
+    Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
         .arg("--root")
         .arg(root)
         .env("HOME", root)

@@ -11,7 +11,7 @@ use crate::state::State;
 
 /// Set by the guard when zsh skips the global startup files; the bundle and
 /// `.zprofile` then run them instead.
-pub const FLAG: &str = "_zsh_build_rcs";
+pub const FLAG: &str = "_dot_zsh_rcs";
 
 /// Global files zsh reads before `.zshrc`; `zlogin` and `zlogout` stay with zsh.
 const LOGIN: &str = "zprofile";

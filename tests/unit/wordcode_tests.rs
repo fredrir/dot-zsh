@@ -2,6 +2,12 @@ use std::time::{Duration, SystemTime};
 
 use super::*;
 
+fn executable(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn header(magic: [u8; 4], version: &str) -> Vec<u8> {
     let mut bytes = magic.to_vec();
     bytes.extend([1, 0x24, 0xa0, 0x0a]);
@@ -40,7 +46,7 @@ fn compiled_wordcode_ends_up_newer_than_its_source() {
     fs::write(&source, "print a\n").unwrap();
     touch(&source, SystemTime::now() + Duration::from_secs(60));
     let zsh = dir.path().join("zsh");
-    testkit::executable(
+    executable(
         &zsh,
         "#!/bin/sh\nprintf wordcode > \"$4\"\nchmod 444 \"$4\"\ntouch -t 200001010000 \"$4\"\n",
     );
@@ -50,7 +56,7 @@ fn compiled_wordcode_ends_up_newer_than_its_source() {
     assert!(modified(&wordcode).unwrap() > modified(&source).unwrap());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
 
-    testkit::executable(&zsh, "#!/bin/sh\necho 'no luck' >&2\nexit 1\n");
+    executable(&zsh, "#!/bin/sh\necho 'no luck' >&2\nexit 1\n");
     let error = compile(&zsh, &source).unwrap_err();
     assert!(error.ends_with(": no luck"), "{error}");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);

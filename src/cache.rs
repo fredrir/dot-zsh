@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
 
-use hostkit::process::{CaptureLimits, output};
+use crate::process::output;
 use serde::{Deserialize, Serialize};
 
 use crate::git;
@@ -151,8 +151,7 @@ pub fn run(
     if let Some(path) = path {
         command.env("PATH", path);
     }
-    let captured = output(&mut command, CaptureLimits::default(), timeout)
-        .map_err(|error| format!("{shown}: {error}"))?;
+    let captured = output(&mut command, timeout).map_err(|error| format!("{shown}: {error}"))?;
     if !captured.status.success() {
         return Ok(Err(format!("{shown}: {}", captured.status)));
     }

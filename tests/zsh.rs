@@ -4,7 +4,9 @@
 use std::fs;
 use std::path::Path;
 
-use testkit::{Bin, Ran, executable, tree_pairs};
+mod support;
+
+use support::{Bin, Ran, executable, tree_pairs};
 
 const HELPERS: &str = r#"has_cmd() { (($+commands[$1])); }
 add_path() {
@@ -48,7 +50,7 @@ fn fixture() -> tempfile::TempDir {
         ),
         (
             "zsh/rc.zsh",
-            "# zsh-build: omit\nif [[ -z $NO_BUNDLE && -r $HOME/.cache/build/zshrc.zsh ]]; then\n  source $HOME/.cache/build/zshrc.zsh\n  return\nfi\nsource \"$CONF/utils.zsh\"\nadd_path \"$HOME/bin\" \"$HOME/missing\"\nfor part in \"$CONF\"/parts/*.zsh(N); do\n  source \"$part\"\ndone\n",
+            "# dot-zsh: omit\nif [[ -z $NO_BUNDLE && -r $HOME/.cache/build/zshrc.zsh ]]; then\n  source $HOME/.cache/build/zshrc.zsh\n  return\nfi\nsource \"$CONF/utils.zsh\"\nadd_path \"$HOME/bin\" \"$HOME/missing\"\nfor part in \"$CONF\"/parts/*.zsh(N); do\n  source \"$part\"\ndone\n",
         ),
         ("zsh/utils.zsh", HELPERS),
         (
@@ -79,7 +81,7 @@ fn path(root: &Path) -> String {
 }
 
 fn build(root: &Path, args: &[&str]) -> Ran {
-    Bin::new(env!("CARGO_BIN_EXE_zsh-build"))
+    Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
         .arg("--root")
         .arg(root)
         .args(args)
@@ -209,12 +211,12 @@ fn the_status_after_a_file_is_what_source_gives() {
     assert!(built.success() && built.stderr.is_empty(), "{built:?}");
     let bundle = bundle_text(root.path());
     assert!(
-        bundle.contains("inner_late=1") && bundle.contains("_zsh_build_status\n"),
+        bundle.contains("inner_late=1") && bundle.contains("_dot_zsh_status\n"),
         "{bundle}"
     );
     let report = same(
         root.path(),
-        r#"print -r -- "error=$error_status ok=$ok_status zero=$inner_zero,$outer_zero late=${inner_late-unset} stopped=${_zsh_build_stopped-unset}""#,
+        r#"print -r -- "error=$error_status ok=$ok_status zero=$inner_zero,$outer_zero late=${inner_late-unset} stopped=${_dot_zsh_stopped-unset}""#,
     );
     assert_eq!(
         report,
@@ -354,7 +356,7 @@ fn wordcode_from_another_zsh_version_is_recompiled_by_the_shell() {
 #[test]
 fn without_zsh_the_build_warns_and_leaves_the_wordcode_to_the_shell() {
     let root = fixture();
-    let built = Bin::new(env!("CARGO_BIN_EXE_zsh-build"))
+    let built = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
         .arg("--root")
         .arg(root.path())
         .env("HOME", root.path())
@@ -387,7 +389,7 @@ fn only_the_dotfiles_own_code_warns_when_left_to_run() {
     );
     fs::write(root.path().join("zsh/rc.zsh"), rc).unwrap();
 
-    let built = zsh_build::build(&zsh_build::Options {
+    let built = dot_zsh::build(&dot_zsh::Options {
         root: root.path().to_path_buf(),
         dry_run: true,
     })
@@ -453,7 +455,7 @@ fn a_function_defined_after_an_alias_of_its_name_fails_the_build() {
     assert_eq!(
         built.stderr.trim_end(),
         format!(
-            "zsh-build: {}:6: cat: alias redefined as function",
+            "dot-zsh: {}:6: cat: alias redefined as function",
             part.display()
         )
     );
@@ -558,7 +560,7 @@ fn atuin_session_ids_are_made_natively_like_atuin_uuid() {
     let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
     assert!(
         bundle.contains(
-            "ATUIN_SESSION=${${:-$((_zsh_build_uuid7()))}:+${_zsh_build_uuid:-$(atuin uuid)}}"
+            "ATUIN_SESSION=${${:-$((_dot_zsh_uuid7()))}:+${_dot_zsh_uuid:-$(atuin uuid)}}"
         ),
         "{bundle}"
     );
@@ -662,7 +664,7 @@ fn atuin_uuid_is_left_to_run_when_it_prints_another_form_or_is_missing() {
             bundle.contains("export ATUIN_SESSION=$(atuin uuid)\n"),
             "{bundle}"
         );
-        assert!(!bundle.contains("_zsh_build_uuid"), "{bundle}");
+        assert!(!bundle.contains("_dot_zsh_uuid"), "{bundle}");
     }
 }
 
@@ -841,7 +843,7 @@ fn folded_code_a_function_evaluates_is_parsed_with_the_bundle() {
         "{bundle}"
     );
     assert!(!bundle.contains("$(init"), "{bundle}");
-    assert_eq!(bundle.matches("eval \"${__zb").count(), 1, "{bundle}");
+    assert_eq!(bundle.matches("eval \"${__dz").count(), 1, "{bundle}");
 
     let report = same(
         root.path(),
@@ -993,7 +995,8 @@ fn rm_of_a_file_that_is_not_there_runs_no_process() {
     assert!(startup(root.path(), true, &[]).success());
 }
 
-const GEN: &str = "#!/bin/sh\necho gen >> \"$PROBE_LOG\"\nprintf '#compdef gen\\n_gen() { : }\\n'\n";
+const GEN: &str =
+    "#!/bin/sh\necho gen >> \"$PROBE_LOG\"\nprintf '#compdef gen\\n_gen() { : }\\n'\n";
 
 #[test]
 fn a_completion_file_a_job_rewrites_on_each_start_is_written_by_the_build() {
@@ -1006,7 +1009,10 @@ fn a_completion_file_a_job_rewrites_on_each_start_is_written_by_the_build() {
     .unwrap();
     let file = root.path().join("cache/completions/_gen");
     assert!(build(root.path(), &[]).success());
-    assert_eq!(fs::read_to_string(&file).unwrap(), "#compdef gen\n_gen() { : }\n");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "#compdef gen\n_gen() { : }\n"
+    );
     let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
     assert!(
         bundle.contains("[[ -f \"$ZSH_CACHE_DIR/completions/_gen\" ]] || {\n() {"),
@@ -1037,16 +1043,21 @@ fn a_completion_file_a_job_rewrites_on_each_start_is_written_by_the_build() {
 fn type_and_whence_without_their_helper_run_the_builtins() {
     let root = fixture();
     assert!(build(root.path(), &[]).success());
-    let lookup = "unfunction _zsh_build_whence; type f_zero; whence -w f_zero; type nosuch; print status=$?";
+    let lookup =
+        "unfunction _dot_zsh_whence; type f_zero; whence -w f_zero; type nosuch; print status=$?";
     let bundle = shell(root.path(), true, lookup, &[]);
     assert!(bundle.stderr.is_empty(), "{}", bundle.stderr);
     assert!(
-        bundle.stdout.starts_with("f_zero is a shell function from "),
+        bundle
+            .stdout
+            .starts_with("f_zero is a shell function from "),
         "{}",
         bundle.stdout
     );
     assert!(
-        bundle.stdout.ends_with("f_zero: function\nnosuch not found\nstatus=1\n"),
+        bundle
+            .stdout
+            .ends_with("f_zero: function\nnosuch not found\nstatus=1\n"),
         "{}",
         bundle.stdout
     );

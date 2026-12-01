@@ -44,11 +44,11 @@ pub fn bundle(
     };
     let body = format!("{{\n{body}{newline}}}\n");
     let id = crate::script::hash(&format!("{declarations}{body}"));
-    let header = format!("# zsh-build: {id:016x} generated from {}", source.display());
+    let header = format!("# dot-zsh: {id:016x} generated from {}", source.display());
     let expected = quote::word(&header);
     let prelude = format!(
         "{header}\n\
-         [[ ${{ZSH_EVAL_CONTEXT##*:}} == filecode ]] || {{ {{ zcompile -U {staging} {bundle} && IFS= read -r __zb_head < {bundle} && [[ $__zb_head == {expected} ]] && command mv -f {staging} {wordcode} || command rm -f {staging} }} &! }}\n\
+         [[ ${{ZSH_EVAL_CONTEXT##*:}} == filecode ]] || {{ {{ zcompile -U {staging} {bundle} && IFS= read -r __dz_head < {bundle} && [[ $__dz_head == {expected} ]] && command mv -f {staging} {wordcode} || command rm -f {staging} }} &! }}\n\
          {declarations}",
     );
     crate::script::parse(&prelude).map_err(|error| format!("prelude does not parse: {error}"))?;
@@ -80,7 +80,7 @@ pub fn guard(
         .collect::<Result<Vec<_>, String>>()?
         .join(" ||\n  ");
     let text = format!(
-        "# zsh-build: global startup files compiled into {bundle}\n\
+        "# dot-zsh: global startup files compiled into {bundle}\n\
          [[ -r {bundle_word} && {profile} ]] || return 0\n\
          [[ {stale} ]] && return 0\n\
          setopt no_global_rcs\n\

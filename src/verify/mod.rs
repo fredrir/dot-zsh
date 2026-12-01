@@ -1,4 +1,4 @@
-//! `zsh-build verify`: a login zsh from the bundle and one from the sources,
+//! `dot-zsh verify`: a login zsh from the bundle and one from the sources,
 //! on a pty, compared once each has run its deferred queue after the first
 //! prompt. Uses the bundle as built and runs no command line.
 
@@ -67,7 +67,7 @@ pub fn verify(root: &Path, direct: bool) -> Result<Verified, String> {
     .collect();
     let before = stamps(&bundles);
     let scratch = tempfile::Builder::new()
-        .prefix("zsh-build-verify.")
+        .prefix("dot-zsh-verify.")
         .tempdir()
         .map_err(|error| format!("scratch directory: {error}"))?;
     let mut ambient = config.ambient.clone();
@@ -88,7 +88,7 @@ pub fn verify(root: &Path, direct: bool) -> Result<Verified, String> {
         return Err("~/.zshrc did not load the bundle".to_string());
     }
     if loaded(&sources) {
-        return Err("~/.zshrc loaded the bundle with ZSH_BUILD_SKIP=1".to_string());
+        return Err("~/.zshrc loaded the bundle with DOT_ZSH_SKIP=1".to_string());
     }
     Ok(Verified {
         stale,
@@ -98,7 +98,7 @@ pub fn verify(root: &Path, direct: bool) -> Result<Verified, String> {
 
 /// Every bundle defines the helper behind its `type` and `whence`.
 fn loaded(dump: &Dump) -> bool {
-    dump.function("_zsh_build_whence").is_some()
+    dump.function("_dot_zsh_whence").is_some()
 }
 
 /// The zsh a terminal starts, as the build picks it to compile wordcode.

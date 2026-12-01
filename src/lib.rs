@@ -12,6 +12,7 @@ pub mod expand;
 pub mod fold;
 pub mod git;
 pub mod native;
+mod process;
 pub mod quote;
 pub mod scan;
 pub mod script;
@@ -31,6 +32,7 @@ use completions::Completions;
 use config::Config;
 use expand::Env;
 use fold::Folder;
+use serde::Serialize;
 use state::State;
 
 pub struct Options {
@@ -38,7 +40,7 @@ pub struct Options {
     pub dry_run: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct Built {
     pub name: String,
     pub path: PathBuf,
@@ -154,7 +156,8 @@ pub fn build(options: &Options) -> Result<Vec<Built>, String> {
                     &compiler.helpers,
                     &body,
                 )?;
-                let code = bind_autosuggest(&mut compiler, &zsh, &output, &pre, &config, options.dry_run);
+                let code =
+                    bind_autosuggest(&mut compiler, &zsh, &output, &pre, &config, options.dry_run);
                 body.replacen(autosuggest::PLACEHOLDER, &code, 1)
             }
             false => body,

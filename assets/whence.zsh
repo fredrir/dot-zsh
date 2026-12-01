@@ -1,6 +1,6 @@
 zmodload zsh/parameter 2>/dev/null
 
-_zsh_build_whence() {
+_dot_zsh_whence() {
   local arg out line name flags=''
   local -i bundled code
   for arg in "$@"; do
@@ -16,16 +16,16 @@ _zsh_build_whence() {
   fi
   out=$(builtin whence "$@")
   code=$?
-  if (( ! ${+_zsh_build_origins} )); then
-    typeset -gA _zsh_build_origins
+  if (( ! ${+_dot_zsh_origins} )); then
+    typeset -gA _dot_zsh_origins
     [[ -r @ORIGINS@ ]] && for line in "${(@f)$(<@ORIGINS@)}"; do
-      _zsh_build_origins[${line%%$'\t'*}]=${line#*$'\t'}
+      _dot_zsh_origins[${line%%$'\t'*}]=${line#*$'\t'}
     done
   fi
   for line in "${(@f)out}"; do
     name=${line% is a shell function from "@BUNDLE@"}
-    if [[ $name != "$line" && -n ${_zsh_build_origins[$name]-} ]]; then
-      line="$name is a shell function from ${_zsh_build_origins[$name]}"
+    if [[ $name != "$line" && -n ${_dot_zsh_origins[$name]-} ]]; then
+      line="$name is a shell function from ${_dot_zsh_origins[$name]}"
     fi
     print -r -- "$line"
   done
@@ -34,11 +34,11 @@ _zsh_build_whence() {
 
 # A copy of these without the helper, as in a shell snapshot, runs the builtins
 whence() {
-  (( $+functions[_zsh_build_whence] )) || { builtin whence "$@"; return }
-  _zsh_build_whence "$@"
+  (( $+functions[_dot_zsh_whence] )) || { builtin whence "$@"; return }
+  _dot_zsh_whence "$@"
 }
 
 type() {
-  (( $+functions[_zsh_build_whence] )) || { builtin type "$@"; return }
-  _zsh_build_whence -v "$@"
+  (( $+functions[_dot_zsh_whence] )) || { builtin type "$@"; return }
+  _dot_zsh_whence -v "$@"
 }

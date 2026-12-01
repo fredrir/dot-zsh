@@ -1,33 +1,46 @@
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, ValueHint};
+use clap::{CommandFactory, Parser, Subcommand, ValueHint};
+use clap_complete::Shell;
+use dot_zsh::verify::{self, Verified, compare};
+use dot_zsh::{Options, build, default_root, origins};
+use serde::Serialize;
 use similar::TextDiff;
-use workstation::{Completable, Completions};
-use zsh_build::verify::{self, compare};
-use zsh_build::{Options, build, default_root, origins};
 
-const PROGRAM: &str = "zsh-build";
+const PROGRAM: &str = "dot-zsh";
 
 /// Characters of each value `verify` shows.
 const EXCERPT: usize = 60;
 
 #[derive(Parser)]
-#[command(version, about = "Compile the zsh startup config into one bundle")]
+#[command(
+    version,
+    about = "Compile the zsh startup config into one bundle",
+    max_term_width = 100
+)]
 struct Cli {
+    /// Show whether the bundle would change without writing it
     #[arg(short = 'n', long)]
     dry_run: bool,
 
+    /// Root holding config/zsh/build.toml [default: $DOTFILES, then ~/dotfiles]
     #[arg(long, global = true, value_hint = ValueHint::DirPath)]
     root: Option<PathBuf>,
 
+    /// Print the results as JSON
+    #[arg(long)]
+    json: bool,
+
+    /// Print shell completions
+    #[arg(long, value_name = "SHELL", exclusive = true)]
+    completions: Option<Shell>,
+
     #[command(subcommand)]
     command: Option<Command>,
-
-    #[command(flatten)]
-    completions: Completions,
 }
 
 #[derive(Subcommand)]
@@ -46,17 +59,42 @@ enum Command {
         /// Source the bundle in place of ~/.zshrc
         #[arg(short, long)]
         direct: bool,
+
+        /// Print the results as JSON
+        #[arg(long, conflicts_with = "verbose")]
+        json: bool,
     },
 }
 
-impl Completable for Cli {
-    fn completions(&self) -> &Completions {
-        &self.completions
-    }
+#[derive(Serialize)]
+struct Report<'a> {
+    stale: &'a [PathBuf],
+    differences: Vec<Entry<'a>>,
+}
+
+#[derive(Serialize)]
+struct Entry<'a> {
+    #[serde(flatten)]
+    difference: &'a compare::Difference,
+    excerpt: Excerpt,
+}
+
+#[derive(Serialize)]
+struct Excerpt {
+    bundle: String,
+    sources: String,
 }
 
 fn main() -> ExitCode {
-    workstation::run(PROGRAM, run)
+    let cli = Cli::parse();
+    if let Some(shell) = cli.completions {
+        clap_complete::generate(shell, &mut Cli::command(), PROGRAM, &mut io::stdout());
+        return ExitCode::SUCCESS;
+    }
+    run(cli).unwrap_or_else(|message| {
+        eprintln!("{PROGRAM}: {message}");
+        ExitCode::FAILURE
+    })
 }
 
 fn run(cli: Cli) -> Result<ExitCode, String> {
@@ -66,13 +104,21 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         .ok_or("dotfiles root not found")?;
     match cli.command {
         Some(Command::Where { names }) => return locate(&root, &names),
-        Some(Command::Verify { verbose, direct }) => return check(&root, verbose, direct),
+        Some(Command::Verify {
+            verbose,
+            direct,
+            json,
+        }) => return check(&root, verbose, direct, json),
         None => {}
     }
     let built = build(&Options {
         root,
         dry_run: cli.dry_run,
     })?;
+    if cli.json {
+        println!("{}", json(&built)?);
+        return Ok(ExitCode::SUCCESS);
+    }
     for target in built {
         let status = match (target.changed, cli.dry_run) {
             (false, _) => "current",
@@ -102,7 +148,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn locate(root: &std::path::Path, names: &[String]) -> Result<ExitCode, String> {
+fn json(value: &impl Serialize) -> Result<String, String> {
+    serde_json::to_string(value).map_err(|error| format!("json: {error}"))
+}
+
+fn locate(root: &Path, names: &[String]) -> Result<ExitCode, String> {
     let origins = origins(root)?;
     let mut code = ExitCode::SUCCESS;
     for name in names {
@@ -117,8 +167,16 @@ fn locate(root: &std::path::Path, names: &[String]) -> Result<ExitCode, String> 
     Ok(code)
 }
 
-fn check(root: &std::path::Path, verbose: bool, direct: bool) -> Result<ExitCode, String> {
+fn check(root: &Path, verbose: bool, direct: bool, as_json: bool) -> Result<ExitCode, String> {
     let verified = verify::verify(root, direct)?;
+    if as_json {
+        println!("{}", json(&report(&verified))?);
+        return Ok(if verified.differences.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     for bundle in &verified.stale {
         eprintln!("{PROGRAM}: {}: stale", bundle.display());
     }
@@ -144,6 +202,23 @@ fn check(root: &std::path::Path, verbose: bool, direct: bool) -> Result<ExitCode
         }
     }
     Ok(ExitCode::FAILURE)
+}
+
+fn report(verified: &Verified) -> Report<'_> {
+    Report {
+        stale: &verified.stale,
+        differences: verified
+            .differences
+            .iter()
+            .map(|difference| {
+                let (bundle, sources) = difference.excerpt(EXCERPT);
+                Entry {
+                    difference,
+                    excerpt: Excerpt { bundle, sources },
+                }
+            })
+            .collect(),
+    }
 }
 
 fn print_full(difference: &compare::Difference) {

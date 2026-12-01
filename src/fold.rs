@@ -95,7 +95,7 @@ impl Constants {
                 self.values.len() - 1
             }
         };
-        format!("__zb{}", index + 1)
+        format!("__dz{}", index + 1)
     }
 
     pub fn declarations(&self) -> String {
@@ -104,7 +104,7 @@ impl Constants {
             .enumerate()
             .map(|(index, value)| {
                 format!(
-                    "typeset -g __zb{}={}\n",
+                    "typeset -g __dz{}={}\n",
                     index + 1,
                     crate::quote::ansi(value)
                 )

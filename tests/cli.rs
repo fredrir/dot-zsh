@@ -1,20 +1,22 @@
 #![forbid(unsafe_code)]
 
-use testkit::{Bin, tree};
+mod support;
+
+use support::Bin;
 
 #[test]
 fn the_zsh_completions_are_printed() {
-    let ran = Bin::new(env!("CARGO_BIN_EXE_zsh-build"))
+    let ran = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
         .args(["--completions", "zsh"])
         .run();
     assert!(ran.success(), "{}", ran.stderr);
-    assert!(ran.stdout.contains("#compdef zsh-build"), "{}", ran.stdout);
+    assert!(ran.stdout.contains("#compdef dot-zsh"), "{}", ran.stdout);
 }
 
 #[test]
 fn a_missing_config_is_an_error() {
-    let root = tree(&[]);
-    let ran = Bin::new(env!("CARGO_BIN_EXE_zsh-build"))
+    let root = tempfile::tempdir().unwrap();
+    let ran = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
         .arg("--root")
         .arg(root.path())
         .run();

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use hostkit::process::{CaptureLimits, output};
+use crate::process::output;
 
 use crate::cache::{self, Cache, Key};
 use crate::script;
@@ -16,16 +16,16 @@ use crate::state::State;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Prints `same` when `$1` and `$2`, as function bodies, print back alike.
-const SAME_CODE: &str = "eval \"__zb_left() {\n$1\n}\" && eval \"__zb_right() {\n$2\n}\" && \
-[[ $functions[__zb_left] == \"$functions[__zb_right]\" ]] && print same";
+const SAME_CODE: &str = "eval \"__dz_left() {\n$1\n}\" && eval \"__dz_right() {\n$2\n}\" && \
+[[ $functions[__dz_left] == \"$functions[__dz_right]\" ]] && print same";
 
 /// Prints `same` when zsh reads `$2` with the aliases `$1` sets as it reads
 /// `$3` without aliases, and reads `$5` alike with the aliases `$4` sets.
-const SAME_EXPANSION: &str = "eval \"$1\" && eval \"__zb_left() {\n$2\n}\" && setopt no_aliases && \
-eval \"__zb_right() {\n$3\n}\" && [[ $functions[__zb_left] == \"$functions[__zb_right]\" ]] || exit\n\
+const SAME_EXPANSION: &str = "eval \"$1\" && eval \"__dz_left() {\n$2\n}\" && setopt no_aliases && \
+eval \"__dz_right() {\n$3\n}\" && [[ $functions[__dz_left] == \"$functions[__dz_right]\" ]] || exit\n\
 unalias -m '*' 2>/dev/null; unalias -s -m '*' 2>/dev/null; setopt aliases\n\
-eval \"$4\" && eval \"__zb_text() {\n$5\n}\" && setopt no_aliases && \
-eval \"__zb_code() {\n$5\n}\" && [[ $functions[__zb_text] == \"$functions[__zb_code]\" ]] && print same";
+eval \"$4\" && eval \"__dz_text() {\n$5\n}\" && setopt no_aliases && \
+eval \"__dz_code() {\n$5\n}\" && [[ $functions[__dz_text] == \"$functions[__dz_code]\" ]] && print same";
 
 /// What zsh is asked to confirm about one statement's alias expansion.
 pub struct Expansion<'a> {
@@ -187,7 +187,7 @@ fn zcompile(zsh: &Path, staging: &Path, source: &Path) -> Result<(), String> {
         .arg(staging)
         .arg(source)
         .stdin(Stdio::null());
-    let captured = output(&mut command, CaptureLimits::default(), TIMEOUT)
+    let captured = output(&mut command, TIMEOUT)
         .map_err(|error| format!("zcompile {}: {error}", source.display()))?;
     if captured.status.success() {
         return Ok(());

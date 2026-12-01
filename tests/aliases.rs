@@ -4,12 +4,11 @@
 use std::fs;
 use std::path::Path;
 
-use testkit::{Bin, Ran, tree_pairs};
+mod support;
 
-/// The dotfiles' own `defer`, which the compiler queues deferred code through.
-const UTILS: &str = include_str!("../../../../../../shared/zsh/02-utils.zsh");
+use support::{Bin, Ran, UTILS, tree_pairs};
 
-const RC: &str = r#"# zsh-build: omit
+const RC: &str = r#"# dot-zsh: omit
 if [[ -z $NO_BUNDLE && -r $HOME/.cache/build/zshrc.zsh ]]; then
   source $HOME/.cache/build/zshrc.zsh
   return
@@ -66,7 +65,7 @@ fn fixture() -> tempfile::TempDir {
 }
 
 fn build(root: &Path) -> Ran {
-    Bin::new(env!("CARGO_BIN_EXE_zsh-build"))
+    Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
         .arg("--root")
         .arg(root)
         .env("HOME", root)
@@ -129,7 +128,7 @@ fn a_bundle_from_wordcode_or_read_as_text_expands_aliases_as_the_sources() {
     assert!(built.success() && built.stderr.is_empty(), "{built:?}");
     let bundle = root.path().join(".cache/build/zshrc.zsh");
     let text = fs::read_to_string(&bundle).unwrap();
-    assert!(text.contains("__zb_defer_1() {"), "{text}");
+    assert!(text.contains("__dz_defer_1() {"), "{text}");
     assert!(
         text.contains("f_grep() { grep --color=auto -q x \"$@\" }"),
         "{text}"
@@ -206,7 +205,7 @@ fn a_statement_whose_alias_differs_between_paths_is_parsed_when_it_runs_or_repor
     );
 }
 
-const PATHS_RC: &str = r#"# zsh-build: omit
+const PATHS_RC: &str = r#"# dot-zsh: omit
 if [[ -z $NO_BUNDLE && -r $HOME/.cache/build/zshrc.zsh ]]; then
   source $HOME/.cache/build/zshrc.zsh
   return
@@ -255,7 +254,7 @@ fn a_function_using_an_alias_set_on_one_path_matches_the_sources_on_both() {
         "{text}"
     );
     assert!(text.contains("\nf_plain() { print -r -- plain }"), "{text}");
-    assert!(text.contains("__zb_defer_1() {"), "{text}");
+    assert!(text.contains("__dz_defer_1() {"), "{text}");
 
     let typed = shell(root.path(), true, None, "type f_ll");
     let origin = root.path().join("zsh/use.zsh");
@@ -304,7 +303,7 @@ fn deferred_code_setting_an_alias_a_statement_parsed_when_it_runs_uses_stays_in_
         "{built:?}"
     );
     let text = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
-    assert!(!text.contains("__zb_defer_"), "{text}");
+    assert!(!text.contains("__dz_defer_"), "{text}");
     assert!(
         text.contains("\\builtin eval '{ f_maybe() { maybe }\n} always"),
         "{text}"
@@ -330,10 +329,10 @@ fn a_statement_parsed_when_it_runs_stops_its_file_on_an_error_as_in_the_sources(
     let text = fs::read_to_string(&bundle).unwrap();
     assert!(
         text.contains("\\builtin eval '{ ll -d / >/dev/null 2>&1 && : $(( 1 / 0 ))\n} always")
-            && text.contains("_zsh_build_raise\n"),
+            && text.contains("_dot_zsh_raise\n"),
         "{text}"
     );
-    let report = r#"print -r -- "before=$before statement=${statement-unset} after=${after-unset} stopped=${_zsh_build_stopped-unset}""#;
+    let report = r#"print -r -- "before=$before statement=${statement-unset} after=${after-unset} stopped=${_dot_zsh_stopped-unset}""#;
     let expected = [
         (None, "before=1 statement=unset after=unset stopped=unset\n"),
         (

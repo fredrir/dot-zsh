@@ -33,14 +33,14 @@ use defer::Deferral;
 use edits::Edits;
 use ledger::Ledger;
 
-const OMIT: &str = "# zsh-build: omit";
+const OMIT: &str = "# dot-zsh: omit";
 
 /// Clears the error that stopped a `{ } always` block, as `source` and
 /// `eval` clear one that stopped their code, so what follows still runs.
 pub(crate) const RESUME: &str = "TRY_BLOCK_ERROR=0";
 
 /// Records whether an error stopped a `{ } always` block, for the helper after it.
-const STOPPED: &str = "typeset -g _zsh_build_stopped=$TRY_BLOCK_ERROR";
+const STOPPED: &str = "typeset -g _dot_zsh_stopped=$TRY_BLOCK_ERROR";
 
 /// Called after a block that stands for `source`: its status.
 const STATUS: &str = include_str!("../../assets/status.zsh");
@@ -387,7 +387,7 @@ impl Compiler {
             text = format!("repeat 1 do\n{text}done\n");
         }
         let saved = (zero.is_some() && cx.mode != Mode::Function)
-            .then(|| format!("__zb0_{}", self.stack.len()));
+            .then(|| format!("__dz0_{}", self.stack.len()));
         let restore = saved.as_ref().map(|saved| format!("0=${saved}"));
         // `eval` gives 1 after an error, as the block does; `source` gives 126
         let sourced = matches!(cx.mode, Mode::Plain | Mode::Function) && !whole;
@@ -401,7 +401,7 @@ impl Compiler {
             text = block(&text, &always.join("; ")) + "\n";
             if sourced {
                 self.use_helper(STATUS);
-                text.push_str("_zsh_build_status\n");
+                text.push_str("_dot_zsh_status\n");
             }
         } else if let Some(restore) = &restore {
             text = format!("{text}{restore}\n");
@@ -1684,7 +1684,7 @@ impl Compiler {
         self.define(names, &location);
     }
 
-    /// `${__zbN}` and the value, for a listed command's output.
+    /// `${__dzN}` and the value, for a listed command's output.
     fn fold(&mut self, inner: &str, substitution: &scan::Substitution) -> Option<(String, String)> {
         let value = self.fold_output(inner)?;
         if !substitution.quoted && !substitution.in_param && value.contains([' ', '\t', '\n', '\0'])

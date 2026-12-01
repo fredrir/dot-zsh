@@ -14,9 +14,9 @@ use crate::verify::shell::{self, Startup};
 pub const BIND: &str = "_zsh_autosuggest_bind_widgets";
 
 /// Stands for the binding code after a compiled zsh-autosuggestions.
-pub const PLACEHOLDER: &str = ": __zb_autosuggest\n";
+pub const PLACEHOLDER: &str = ": __dz_autosuggest\n";
 
-/// `_zsh_build_autosuggest_key`: what the binding reads, as one string.
+/// `_dot_zsh_autosuggest_key`: what the binding reads, as one string.
 const KEY: &str = include_str!("../assets/autosuggest.zsh");
 
 const HOOK: &str = include_str!("../assets/capture.zsh");
@@ -98,19 +98,19 @@ impl Binding {
             .map(|(name, count)| format!("{} {}", quote::word(name), quote::word(count)))
             .collect();
         let code = format!(
-            "{KEY}_zsh_build_bound() {{\n\
+            "{KEY}_dot_zsh_bound() {{\n\
              local REPLY\n\
-             _zsh_build_autosuggest_key\n\
+             _dot_zsh_autosuggest_key\n\
              [[ $REPLY == {key} ]] || return 1\n\
              {definitions}{bindings}typeset -gA {COUNTS}=({counts})\n\
              }}\n\
-             builtin functions -c {BIND} _zsh_build_bind_widgets\n\
+             builtin functions -c {BIND} _dot_zsh_bind_widgets\n\
              {BIND}() {{\n\
-             builtin functions -c _zsh_build_bind_widgets {BIND}\n\
-             builtin unfunction _zsh_build_bind_widgets\n\
-             _zsh_build_bound\n\
+             builtin functions -c _dot_zsh_bind_widgets {BIND}\n\
+             builtin unfunction _dot_zsh_bind_widgets\n\
+             _dot_zsh_bound\n\
              local bound=$?\n\
-             builtin unfunction _zsh_build_bound _zsh_build_autosuggest_key\n\
+             builtin unfunction _dot_zsh_bound _dot_zsh_autosuggest_key\n\
              (( bound == 0 )) || {BIND} \"$@\"\n\
              }}\n",
             key = quote::ansi(&self.key),
@@ -144,7 +144,7 @@ pub fn binding(
         }
         prepare()?;
         let scratch = tempfile::Builder::new()
-            .prefix("zsh-build-autosuggest.")
+            .prefix("dot-zsh-autosuggest.")
             .tempdir()
             .map_err(|error| format!("scratch directory: {error}"))?;
         let env = shell::environment(ambient);

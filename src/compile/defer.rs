@@ -28,10 +28,10 @@ const PROMPT: &str = "[[ -o zle && ! -v ZSH_EXECUTION_STRING && ! -v ZSH_SCRIPT 
 
 /// Before a deferred `compinit`: the `fpath` it sees, and `compdef` queued in
 /// order with the deferred code until `compinit` defines it.
-const QUEUE: &str = "typeset -ga __zb_fpath=(\"${fpath[@]}\")\n\
+const QUEUE: &str = "typeset -ga __dz_fpath=(\"${fpath[@]}\")\n\
 compdef() { defer \"compdef ${(j: :)${(@q)@}}\" }\n";
 
-const FPATH: &str = "local -a fpath=(\"${__zb_fpath[@]}\")\nunset __zb_fpath\n";
+const FPATH: &str = "local -a fpath=(\"${__dz_fpath[@]}\")\nunset __dz_fpath\n";
 
 /// Without a `compdef` from `compinit`, queued calls fail as they did before it.
 const UNQUEUE: &str = "[[ $functions[compdef] == *'defer \"compdef '* ]] && unfunction compdef\n";
@@ -142,7 +142,12 @@ impl Compiler {
 
     /// `defer source FILE`, at top level with `defer` defined as expected:
     /// a placeholder for the file's compiled code, which `compile_queued` fills.
-    pub(super) fn queue_source(&mut self, args: &[String], rewrite: bool, cx: &Cx) -> Option<String> {
+    pub(super) fn queue_source(
+        &mut self,
+        args: &[String],
+        rewrite: bool,
+        cx: &Cx,
+    ) -> Option<String> {
         let [source, file] = args else {
             return None;
         };
@@ -162,7 +167,7 @@ impl Compiler {
         if !path.is_file() {
             return None;
         }
-        let token = format!(": __zb_queued_{}\n", self.queued.len() + 1);
+        let token = format!(": __dz_queued_{}\n", self.queued.len() + 1);
         self.queued.push(Queued {
             path,
             token: token.clone(),
@@ -189,7 +194,7 @@ impl Compiler {
             let replacement = match compiled {
                 Some(body) => {
                     self.queued_units += 1;
-                    let name = format!("__zb_queued_{}", index + 1);
+                    let name = format!("__dz_queued_{}", index + 1);
                     let newline = if body.ends_with('\n') { "" } else { "\n" };
                     let binding = if binds { autosuggest::PLACEHOLDER } else { "" };
                     format!(
@@ -236,7 +241,7 @@ impl Compiler {
         place: &Path,
         mut names: Names,
     ) -> (String, String) {
-        let name = format!("__zb_defer_{}", self.ledger.units.len() + 1);
+        let name = format!("__dz_defer_{}", self.ledger.units.len() + 1);
         let newline = if body.is_empty() || body.ends_with('\n') {
             ""
         } else {

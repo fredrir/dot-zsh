@@ -174,7 +174,7 @@ const READINGS: [Reading; 3] = [
 ];
 
 /// Stands between `else` and a `{` block while the parser reads them.
-const ELSE_MARK: &str = "__zb_else";
+const ELSE_MARK: &str = "__dz_else";
 
 fn parse_either(text: &str) -> Result<(ZshProgram, Reading), String> {
     let error = match parse_complete(text) {

@@ -24,7 +24,7 @@ const PATH_DEPENDENT: &[&str] = &[
 ];
 
 /// What an alias expands to where a test shows zsh expanding one.
-const MARKER: &str = "__zbv_alias";
+const MARKER: &str = "__dzv_alias";
 
 /// Tables holding aliases; assigning one sets aliases the build cannot name.
 const TABLES: &[&str] = &[
@@ -377,7 +377,7 @@ impl Compiler {
         self.use_helper(RAISE);
         edits.replace_bytes(
             range,
-            format!("\\builtin eval '{quoted}'\n_zsh_build_raise\n"),
+            format!("\\builtin eval '{quoted}'\n_dot_zsh_raise\n"),
         );
     }
 

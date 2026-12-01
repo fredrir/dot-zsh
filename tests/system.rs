@@ -4,7 +4,9 @@
 use std::fs;
 use std::path::Path;
 
-use testkit::{Bin, Ran, executable, tree_pairs};
+mod support;
+
+use support::{Bin, Ran, executable, tree_pairs};
 
 const ENVTOOL: &str =
     "#!/bin/sh\necho envtool >> \"$PROBE_LOG\"\nprintf 'export TOOL_HOME=/tool\\ntool_seen=1\\n'\n";
@@ -21,7 +23,7 @@ if [[ -o interactive ]]; then
   setopt function_argzero
   source zsh/rc.zsh
 fi
-print -r -- "order=$order late=${late-unset} tool=${TOOL_HOME-unset} flag=${_zsh_build_rcs-unset} global=$options[globalrcs] path=$PATH man=${MANPATH-unset}""#;
+print -r -- "order=$order late=${late-unset} tool=${TOOL_HOME-unset} flag=${_dot_zsh_rcs-unset} global=$options[globalrcs] path=$PATH man=${MANPATH-unset}""#;
 
 fn zprofile() -> String {
     let path_helper = if cfg!(target_os = "macos") {
@@ -36,15 +38,15 @@ fn fixture() -> tempfile::TempDir {
     let root = tree_pairs(&[
         (
             "zsh/env.zsh",
-            "export CONF=\"$HOME/zsh\"\n# zsh-build: omit\n[[ -o interactive && -o global_rcs && -z $NO_BUNDLE && -r $HOME/.cache/build/zshrc.rcs.zsh ]] && source $HOME/.cache/build/zshrc.rcs.zsh\n",
+            "export CONF=\"$HOME/zsh\"\n# dot-zsh: omit\n[[ -o interactive && -o global_rcs && -z $NO_BUNDLE && -r $HOME/.cache/build/zshrc.rcs.zsh ]] && source $HOME/.cache/build/zshrc.rcs.zsh\n",
         ),
         (
             "zsh/rc.zsh",
-            "# zsh-build: omit\nif [[ -z $NO_BUNDLE && -r $HOME/.cache/build/zshrc.zsh ]]; then\n  source $HOME/.cache/build/zshrc.zsh\n  return\nfi\norder+=(rc)\n",
+            "# dot-zsh: omit\nif [[ -z $NO_BUNDLE && -r $HOME/.cache/build/zshrc.zsh ]]; then\n  source $HOME/.cache/build/zshrc.zsh\n  return\nfi\norder+=(rc)\n",
         ),
         (
             "zsh/profile.zsh",
-            "# zsh-build: omit\n(( ${+_zsh_build_rcs} )) && return\norder+=(profile)\n[[ -x $HOME/bin/envtool ]] && eval \"$($HOME/bin/envtool shellenv)\"\n",
+            "# dot-zsh: omit\n(( ${+_dot_zsh_rcs} )) && return\norder+=(profile)\n[[ -x $HOME/bin/envtool ]] && eval \"$($HOME/bin/envtool shellenv)\"\n",
         ),
         ("sys/zshrc", "order+=(zshrc)\nsetopt combining_chars\n"),
         ("ph/etc/paths", "/usr/bin\n/bin\n/ph/bin\n"),
@@ -78,7 +80,7 @@ fn search_path(root: &Path) -> String {
 }
 
 fn build(root: &Path) -> Ran {
-    Bin::new(env!("CARGO_BIN_EXE_zsh-build"))
+    Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
         .arg("--root")
         .arg(root)
         .env("HOME", root)
@@ -210,7 +212,7 @@ fn an_uncompilable_global_file_keeps_every_global_file_with_zsh() {
         built.stderr
     );
     assert!(!guard(root.path()).exists());
-    assert!(!bundle_text(root.path()).contains("_zsh_build_rcs"));
+    assert!(!bundle_text(root.path()).contains("_dot_zsh_rcs"));
     let login = same(root.path(), "-filc", &[]);
     assert!(login.contains("order=zprofile profile zshrc rc"), "{login}");
 }
@@ -360,7 +362,7 @@ fn the_path_helper_emulation_matches_path_helper() {
     ];
     let report = r#"print -r -- "$PATH|${(t)PATH}|${MANPATH-unset}|${(t)MANPATH}""#;
     for (root, command) in &roots {
-        let helper = zsh_build::native::PathHelper::load(root).unwrap();
+        let helper = dot_zsh::native::PathHelper::load(root).unwrap();
         let original = format!("eval `{command} -s`");
         let emulated = helper.code(&original);
         for (index, (path, manpath)) in cases.iter().enumerate() {

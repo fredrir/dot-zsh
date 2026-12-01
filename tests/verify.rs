@@ -4,13 +4,12 @@
 use std::fs;
 use std::path::Path;
 
-use testkit::{Bin, Ran, executable, tree_pairs};
+mod support;
 
-/// The dotfiles' own `defer`, which the compiler queues deferred code through.
-const UTILS: &str = include_str!("../../../../../../shared/zsh/02-utils.zsh");
+use support::{Bin, Ran, UTILS, executable, tree_pairs};
 
-const RC: &str = r#"# zsh-build: omit
-if [[ -z $ZSH_BUILD_SKIP && -r $HOME/.cache/build/zshrc.zsh ]]; then
+const RC: &str = r#"# dot-zsh: omit
+if [[ -z $DOT_ZSH_SKIP && -r $HOME/.cache/build/zshrc.zsh ]]; then
   source $HOME/.cache/build/zshrc.zsh
   return
 fi
@@ -54,13 +53,13 @@ fn fixture() -> tempfile::TempDir {
     root
 }
 
-fn zsh_build(root: &Path, args: &[&str]) -> Ran {
+fn dot_zsh(root: &Path, args: &[&str]) -> Ran {
     in_terminal(root, args, None)
 }
 
-/// `zsh-build` run from a terminal that sets `TERM_PROGRAM`, if any.
+/// `dot-zsh` run from a terminal that sets `TERM_PROGRAM`, if any.
 fn in_terminal(root: &Path, args: &[&str], terminal: Option<&str>) -> Ran {
-    let command = Bin::new(env!("CARGO_BIN_EXE_zsh-build"))
+    let command = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
         .arg("--root")
         .arg(root)
         .args(args)
@@ -79,7 +78,7 @@ fn in_terminal(root: &Path, args: &[&str], terminal: Option<&str>) -> Ran {
 
 fn built() -> tempfile::TempDir {
     let root = fixture();
-    let built = zsh_build(root.path(), &[]);
+    let built = dot_zsh(root.path(), &[]);
     assert!(built.success() && built.stderr.is_empty(), "{built:?}");
     root
 }
@@ -97,10 +96,10 @@ fn append(path: &Path, text: &str) {
 fn a_bundle_that_rewrites_function_bodies_matches_its_sources() {
     let root = built();
     let text = bundle(root.path());
-    assert!(text.contains("__zb_defer_1() {"), "{text}");
-    assert!(text.contains("eval \"${__zb"), "{text}");
+    assert!(text.contains("__dz_defer_1() {"), "{text}");
+    assert!(text.contains("eval \"${__dz"), "{text}");
     assert!(text.contains("  {\ninit_fn() {"), "{text}");
-    let verified = zsh_build(root.path(), &["verify"]);
+    let verified = dot_zsh(root.path(), &["verify"]);
     assert!(verified.success(), "{verified:?}");
     assert_eq!(verified.stdout, "bundle matches sources\n");
     assert!(verified.stderr.is_empty(), "{}", verified.stderr);
@@ -115,9 +114,9 @@ fn an_alias_the_build_expands_in_a_function_matches() {
         "alias ls='ls -F'\nalias ll='ls -l'\nlsl() { ll \"$@\" }\n",
     );
     fs::write(&rc, text).unwrap();
-    assert!(zsh_build(root.path(), &[]).success());
+    assert!(dot_zsh(root.path(), &[]).success());
     assert!(bundle(root.path()).contains("lsl() { ls -F -l \"$@\" }"));
-    let verified = zsh_build(root.path(), &["verify"]);
+    let verified = dot_zsh(root.path(), &["verify"]);
     assert!(verified.success(), "{verified:?}");
     assert_eq!(verified.stdout, "bundle matches sources\n");
 }
@@ -136,7 +135,7 @@ fn an_alias_set_on_one_path_matches_on_both() {
         "[[ $TERM_PROGRAM == vscode ]] && return 0\nalias ll='ls -l'\n",
     )
     .unwrap();
-    let built = zsh_build(root.path(), &[]);
+    let built = dot_zsh(root.path(), &[]);
     assert!(built.success() && built.stderr.is_empty(), "{built:?}");
     assert!(bundle(root.path()).contains("\\builtin eval '{ lsl() { ll \"$@\" }\n} always"));
     for terminal in [None, Some("vscode")] {
@@ -155,19 +154,60 @@ fn an_alias_the_build_leaves_in_a_function_is_reported() {
         "alias ll='ls -l | cat'\nlsl() { ll \"$@\" }\n",
     );
     fs::write(&rc, text).unwrap();
-    let built = zsh_build(root.path(), &[]);
+    let built = dot_zsh(root.path(), &[]);
     assert!(
         built
             .stderr
             .contains("alias ll: value is not one command of plain words; not expanded"),
         "{built:?}"
     );
-    let verified = zsh_build(root.path(), &["verify"]);
+    let verified = dot_zsh(root.path(), &["verify"]);
     assert_eq!(verified.code(), Some(1), "{verified:?}");
     assert_eq!(
         verified.stdout,
         "functions\n  lsl  bundle: ll \"$@\"  sources: ls -l | cat \"$@\"\n"
     );
+}
+
+#[test]
+fn json_reports_targets_warnings_and_differences() {
+    let root = fixture();
+    let rc = root.path().join("zsh/rc.zsh");
+    let text = fs::read_to_string(&rc).unwrap().replace(
+        "alias ll='ls -l'\n",
+        "alias ll='ls -l | cat'\nlsl() { ll \"$@\" }\n",
+    );
+    fs::write(&rc, text).unwrap();
+    let built = dot_zsh(root.path(), &["--json"]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let targets: serde_json::Value = serde_json::from_str(&built.stdout).unwrap();
+    let target = &targets[0];
+    assert_eq!(target["name"], "zshrc");
+    assert_eq!(target["changed"], true);
+    assert_eq!(
+        target["path"],
+        root.path().join(".cache/build/zshrc.zsh").to_str().unwrap()
+    );
+    assert!(
+        target["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("alias ll: value is not one command of plain words; not expanded"),
+        "{target}"
+    );
+
+    let verified = dot_zsh(root.path(), &["verify", "--json"]);
+    assert_eq!(verified.code(), Some(1), "{verified:?}");
+    let report: serde_json::Value = serde_json::from_str(&verified.stdout).unwrap();
+    assert_eq!(report["stale"], serde_json::json!([]));
+    let difference = &report["differences"][0];
+    assert_eq!(difference["table"], "functions");
+    assert_eq!(difference["name"], "lsl");
+    assert_eq!(
+        difference["excerpt"],
+        serde_json::json!({ "bundle": "ll \"$@\"", "sources": "ls -l | cat \"$@\"" })
+    );
+    assert_eq!(report["differences"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -181,9 +221,9 @@ fn a_cached_command_that_reads_stdin_does_not_hold_up_startup() {
         &root.path().join("zsh/rc.zsh"),
         "cached_eval server-completion server --completions zsh\n",
     );
-    let built = zsh_build(root.path(), &[]);
+    let built = dot_zsh(root.path(), &[]);
     assert!(built.success() && built.stderr.is_empty(), "{built:?}");
-    let verified = zsh_build(root.path(), &["verify"]);
+    let verified = dot_zsh(root.path(), &["verify"]);
     assert!(verified.success(), "{verified:?}");
     assert_eq!(verified.stdout, "bundle matches sources\n");
 }
@@ -196,7 +236,7 @@ fn a_stale_bundle_is_reported_and_left_as_built() {
         &root.path().join("zsh/rc.zsh"),
         "alias extra='print extra'\n",
     );
-    let verified = zsh_build(root.path(), &["verify"]);
+    let verified = dot_zsh(root.path(), &["verify"]);
     assert_eq!(verified.code(), Some(1), "{verified:?}");
     assert!(
         verified.stderr.contains("zshrc.zsh: stale"),
@@ -217,7 +257,7 @@ fn stale_wordcode_stops_verify_before_a_shell_recompiles_it() {
     let wordcode = root.path().join(".cache/build/zshrc.zsh.zwc");
     let compiled = fs::read(&wordcode).unwrap();
     append(&root.path().join(".cache/build/zshrc.zsh"), "\n");
-    let verified = zsh_build(root.path(), &["verify"]);
+    let verified = dot_zsh(root.path(), &["verify"]);
     assert!(!verified.success());
     assert!(
         verified.stderr.contains("zshrc.zsh.zwc: stale"),

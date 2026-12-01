@@ -1,16 +1,17 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
-use testkit::{Bin, Ran, executable, pty, tree_pairs};
+use pty_process::blocking::Pty;
 
-/// The dotfiles' own `defer`, which the compiler queues deferred code through.
-const UTILS: &str = include_str!("../../../../../../shared/zsh/02-utils.zsh");
+mod support;
+
+use support::{Bin, Ran, UTILS, executable, pty, tree_pairs};
 
 const OMZ: &str = r#"autoload -U compaudit compinit zrecompile
 if [[ -z "$ZSH_COMPDUMP" ]]; then
@@ -56,7 +57,7 @@ done
 unset plugin
 "#;
 
-const RC: &str = r#"# zsh-build: omit
+const RC: &str = r#"# dot-zsh: omit
 if [[ -z $NO_BUNDLE && -r $HOME/.cache/build/zshrc.zsh ]]; then
   source $HOME/.cache/build/zshrc.zsh
   return
@@ -81,7 +82,7 @@ PROMPT='READY> '
 
 /// What ran in which order, logged to a file the compiler does not track, and
 /// what startup left defined.
-const REPORT: &str = r#"print -r -- "order=${(j: :)${(f)"$(<$HOME/order.log)"}} alias=$+aliases[al] fns=$+functions[alpha_fn]$+functions[tool_fn]$+functions[late_fn] hidden=${hidden-unset} locals=${locals_var-unset} comp=$_comps[shared-cmd] left=${(k)functions[(I)__zb_*]}${+__zb_fpath}" >| $HOME/report"#;
+const REPORT: &str = r#"print -r -- "order=${(j: :)${(f)"$(<$HOME/order.log)"}} alias=$+aliases[al] fns=$+functions[alpha_fn]$+functions[tool_fn]$+functions[late_fn] hidden=${hidden-unset} locals=${locals_var-unset} comp=$_comps[shared-cmd] left=${(k)functions[(I)__dz_*]}${+__dz_fpath}" >| $HOME/report"#;
 
 const TOOL: &str = "#!/bin/sh\nprintf 'mark tool\\ntool_fn() { print tool }\\n'\n";
 
@@ -130,7 +131,7 @@ fn path(root: &Path) -> String {
 }
 
 fn build(root: &Path) -> Ran {
-    Bin::new(env!("CARGO_BIN_EXE_zsh-build"))
+    Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
         .arg("--root")
         .arg(root)
         .env("HOME", root)
@@ -143,16 +144,14 @@ fn build(root: &Path) -> Ran {
 /// An interactive zsh on a pty, with its rc files and history in `root`.
 struct Shell {
     child: Child,
-    master: File,
+    master: Pty,
     output: Vec<u8>,
 }
 
 impl Shell {
     fn spawn(root: &Path, args: &[&str], extra: &[(&str, &str)]) -> Shell {
-        let (master, slave, _) = pty::open_pty(24, 160);
-        let (stdin, stdout, stderr) = pty::stdio(&slave);
-        let mut command = Command::new("zsh");
-        command
+        let (master, slave) = pty::open_pty(24, 160);
+        let child = pty_process::blocking::Command::new("zsh")
             .args(args)
             .current_dir(root)
             .env_clear()
@@ -162,12 +161,8 @@ impl Shell {
             .env("PATH", path(root))
             .env("TERM", "xterm")
             .envs(extra.iter().copied())
-            .stdin(stdin)
-            .stdout(stdout)
-            .stderr(stderr);
-        pty::take_controlling_terminal(&mut command);
-        let child = command.spawn().unwrap();
-        drop(slave);
+            .spawn(slave)
+            .unwrap();
         Shell {
             child,
             master,
@@ -277,10 +272,10 @@ fn a_file_with_top_level_declarations_stays_in_place() {
     );
     let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
     assert!(
-        bundle.contains("__zb_defer_4() {\n{\nmark late"),
+        bundle.contains("__dz_defer_4() {\n{\nmark late"),
         "{bundle}"
     );
-    assert!(!bundle.contains("__zb_defer_5"), "{bundle}");
+    assert!(!bundle.contains("__dz_defer_5"), "{bundle}");
 }
 
 #[test]
@@ -353,7 +348,7 @@ fn completion_scripts_are_left_to_compinit_to_autoload() {
     )
     .unwrap();
     let completions = root.path().join(".cache/build/zshrc.completions");
-    let dry = Bin::new(env!("CARGO_BIN_EXE_zsh-build"))
+    let dry = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
         .args(["--dry-run", "--root"])
         .arg(root.path())
         .env("HOME", root.path())
@@ -369,7 +364,7 @@ fn completion_scripts_are_left_to_compinit_to_autoload() {
     assert!(!bundle.contains("_comptool()"), "{bundle}");
     assert!(
         bundle.contains(&format!(
-            "fpath=({} \"${{fpath[@]}}\")\n__zb_defer_",
+            "fpath=({} \"${{fpath[@]}}\")\n__dz_defer_",
             completions.display()
         )),
         "{bundle}"
@@ -650,14 +645,14 @@ fn a_file_queued_with_defer_source_is_compiled_into_the_bundle() {
     assert!(built.success(), "{built:?}");
     assert!(built.stdout.contains("5 deferred"), "{built:?}");
     let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
-    assert!(bundle.contains("__zb_queued_1() {\n"), "{bundle}");
+    assert!(bundle.contains("__dz_queued_1() {\n"), "{bundle}");
     assert!(
-        bundle.contains("defer '__zb_queued_1; unfunction __zb_queued_1'"),
+        bundle.contains("defer '__dz_queued_1; unfunction __dz_queued_1'"),
         "{bundle}"
     );
     assert!(!bundle.contains("defer source"), "{bundle}");
 
-    let check = "print -r -- \"${${(f)\"$(<$HOME/order.log)\"}[-1]} zero=$queued_zero hidden=${hidden_queued-unset} fn=$(queued_fn) widget=$widgets[queued-widget] left=${(k)functions[(I)__zb_*]}\" >| $HOME/report";
+    let check = "print -r -- \"${${(f)\"$(<$HOME/order.log)\"}[-1]} zero=$queued_zero hidden=${hidden_queued-unset} fn=$(queued_fn) widget=$widgets[queued-widget] left=${(k)functions[(I)__dz_*]}\" >| $HOME/report";
     let run = |extra: &[(&str, &str)]| {
         let _ = fs::remove_file(report(root.path()));
         let _ = fs::remove_file(root.path().join("order.log"));
