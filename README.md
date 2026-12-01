@@ -1,224 +1,265 @@
+<div align="center">
+
 # dot-zsh
 
-Compiles a zsh startup config into one bundle with fixed command output folded in.
+**Your zsh startup, compiled.**
+
+dot-zsh compiles your zsh startup files into one optimized bundle: build-time
+decisions are made once, fixed command output is folded in, and `[defer]` work
+runs after your first prompt.
+
+[Install](#install) · [Quick start](#quick-start) · [How it works](#how-it-works) ·
+[Commands](#commands) · [Reference](docs/reference.md)
+
+[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.97+](https://img.shields.io/badge/rust-1.97%2B-orange.svg)](https://rustup.rs)
+[![macOS and Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)](#install)
+
+![dot-zsh building, tracing, and verifying a zsh bundle](docs/assets/demo.gif)
+
+<sub>42 ms → 18 ms to first prompt on the demo config (median of 35 runs,
+macOS on Apple silicon). <a href="docs/assets/demo.mp4">MP4 video</a></sub>
+
+</div>
+
+## Why dot-zsh?
+
+A zsh startup file is a program that runs on every shell, and most of it does
+the same work every time: sourcing files, testing for commands, running
+`brew shellenv`, initializing `fzf` and `zoxide`, setting up completion.
+dot-zsh compiles that program once, at build time, and emits one bundle that
+zsh loads as wordcode.
+
+- **Keep your config.** No new shell, framework, or plugin manager. The input is
+  ordinary zsh; the output is ordinary zsh.
+- **Do fixed work once.** Sourced files are inlined, branches are resolved, and
+  commands in `[fold].commands` are run at build time. `brew shellenv`,
+  `fzf --zsh`, and `zoxide init` become constants.
+- **Move slow work after the prompt.** Completion setup, oh-my-zsh plugins,
+  `cached_eval` output, and `defer source` files are queued and run after the
+  first prompt in interactive shells.
+- **Check the result.** `dot-zsh verify` starts one shell from the bundle and
+  one from the sources, lets both settle, and diffs the state they reached.
+- **Stay traceable.** `type`, `whence`, and `dot-zsh where` report the original
+  `file:line`, not the line in the bundle.
+
+## Install
+
+Requires [Rust](https://rustup.rs) 1.97 or newer and zsh.
 
 ```sh
 cargo install --locked --git https://github.com/fredrir/dot-zsh
 ```
 
+From a checkout:
+
+```sh
+git clone https://github.com/fredrir/dot-zsh
+cd dot-zsh
+cargo install --locked --path .
+```
+
+Upgrade with the same command plus `--force`. Optional zsh completions:
+
+```sh
+mkdir -p ~/.zfunc
+dot-zsh --completions zsh > ~/.zfunc/_dot-zsh
+```
+
+Add `~/.zfunc` to `fpath` before `compinit`:
+
+```zsh
+fpath=(~/.zfunc $fpath)
+```
+
+## Quick start
+
+dot-zsh reads `config/zsh/build.toml` from `$DOTFILES` (or `~/dotfiles`), or
+from the checkout passed with `--root`.
+
+### 1. Move your zshrc into the repo
+
+```sh
+mkdir -p ~/dotfiles/config/zsh
+mv ~/.zshrc ~/dotfiles/config/zsh/zshrc.zsh
+ln -s ~/dotfiles/config/zsh/zshrc.zsh ~/.zshrc
+```
+
+### 2. Add a build file
+
+`~/dotfiles/config/zsh/build.toml`:
+
+```toml
+output = ".cache/zsh/build"
+
+[[target]]
+name = "zshrc"
+source = "config/zsh/zshrc.zsh"
+```
+
+### 3. Load the bundle
+
+At the top of `~/dotfiles/config/zsh/zshrc.zsh`:
+
+```zsh
+# dot-zsh: omit
+if [[ -z $DOT_ZSH_SKIP && -r ${DOTFILES:-$HOME/dotfiles}/.cache/zsh/build/zshrc.zsh ]]; then
+  source "${DOTFILES:-$HOME/dotfiles}/.cache/zsh/build/zshrc.zsh"
+  return
+fi
+```
+
+The rest of the file is your normal zshrc. `# dot-zsh: omit` keeps the guard
+out of the bundle; `DOT_ZSH_SKIP=1` makes zsh read the sources instead.
+
+### 4. Build
+
+```sh
+dot-zsh
+```
+
+Open a new terminal. After editing your config, run `dot-zsh` again;
+`dot-zsh -n` shows whether the bundle would change without writing it.
+
+If you use a `$DOTFILES` other than `~/dotfiles`, adjust the guard and pass
+`--root` (or export `$DOTFILES`) when building.
+
 ## Commands
 
-| Command | Description |
+| Command | What it does |
 | --- | --- |
-| `dot-zsh` | Compiles the zsh startup config into one bundle with fixed command output folded in. |
-| `dot-zsh where` | Prints the file and line where bundled shell functions were defined. |
-| `dot-zsh verify` | Compares the state a login shell reaches from the bundle and from the sources. |
+| `dot-zsh` | Build every target. |
+| `dot-zsh -n` | Show whether the bundle would change, without writing. |
+| `dot-zsh where NAME...` | Print the original `file:line` for bundled functions. |
+| `dot-zsh verify` | Compare a shell started from the bundle with one from the sources. |
+| `dot-zsh --completions zsh` | Print a completion script (zsh, bash, fish, elvish, PowerShell). |
 
-## Flags
+`--root DIR` points at another dotfiles checkout; `--json` prints
+machine-readable output. Every flag and exit status is in the
+[CLI reference](docs/reference.md#cli).
 
-| Flag | Description |
-| --- | --- |
-| `-n`, `--dry-run` | Shows whether the bundle would change without writing it. |
-| `--root <ROOT>` | Sets the root holding `config/zsh/build.toml`; defaults to `$DOTFILES`, then `~/dotfiles`. |
-| `--json` | Prints the targets, or with `verify` the differences, as JSON. |
-| `-v`, `--verbose` | Shows differing values in full; multi-line ones as a diff. |
-| `-d`, `--direct` | Sources the bundle in place of `~/.zshrc`, for one built under `--root`. |
-| `-h`, `--help` | Shows help for the selected command and exits. |
-| `--completions <SHELL>` | Prints a shell completion script for the named shell and exits. |
-| `-V`, `--version` | Prints the version and exits. |
+## Configuration
 
-## Files
+A minimal `config/zsh/build.toml` needs one target:
 
-Paths are relative to the root; `output` in the config sets `.cache/zsh/build`.
+```toml
+output = ".cache/zsh/build"
 
-| Path | Value |
-| --- | --- |
-| `config/zsh/build.toml` | Targets, ambient variables, commands folded at build time, deferred code |
-| `.cache/zsh/build/zshrc.zsh` | Bundle |
-| `.cache/zsh/build/zshrc.zsh.zwc` | Wordcode; compiled by the build with `$SHELL` if zsh, else `zsh` on `PATH`. A shell that read the bundle as text (`$ZSH_EVAL_CONTEXT` not ending in `filecode`), as zsh does when the wordcode is older or from another zsh version, recompiles it in the background; otherwise no process starts |
-| `.cache/zsh/build/zshrc.origins` | Function name to defining `file:line`; read by `dot-zsh where` and the bundle's `type`/`whence` |
-| `.cache/zsh/build/zshrc.completions/` | `cached_eval` output that is an autoloadable `#compdef` script; first in `fpath` at a deferred `compinit`, loaded on the first Tab |
-| `.cache/zsh/build/commands.json` | `[fold] commands` and `cached_eval` output kept between builds; reused until the program (symlinks resolved, mtime, size) or its `PATH` changes; a `#!` script also until its git checkout's commit changes, and outside one is not kept; zsh's check of respelled generated code, until zsh changes; completion files plugin jobs write, until the command changes; zsh-autosuggestions' recorded binding, until the bundle changes |
-| `$ZSH_CACHE_DIR/completions/_NAME` | Completion file an oh-my-zsh plugin's background job rewrites on each start; written by the build |
-| `~/.zcompdump-*.fpath` | `fpath` the completion dump was built for; while it matches and the dump is not newer, the bundle runs `compinit -C`. A build removes a dump whose completion functions changed, and `compdump`'s staging files (`<dump>.$HOST.<pid>`) older than a minute |
-| `.cache/zsh/build/zshrc.rcs.zsh` | Guard sourced by `~/.zshenv`; only when every global startup file compiled |
-| Target `profile` | `~/.zprofile` (macOS) |
+[[target]]
+name = "zshrc"
+source = "config/zsh/zshrc.zsh"
+```
 
-## Helpers
+Add the pieces you need:
 
-`add_path`, `add_plugin_path`, `add_plugins`, `add_fpath`, `has_cmd`, `cached_eval`, `_omz_source` and `defer` are compiled when their definitions match [tests/fixtures/utils.zsh](tests/fixtures/utils.zsh) and oh-my-zsh's; any other definition runs as written.
+```toml
+output = ".cache/zsh/build"
+ambient = ["HOME", "USER", "HOMEBREW_PREFIX"]
 
-## Target
+[[target]]
+name = "zshrc"
+source = "config/zsh/zshrc.zsh"
+env = ["config/zsh/env.zsh"]         # read for build state; not emitted
+profile = "config/zsh/zprofile.zsh"  # linked as ~/.zprofile
+system = true                        # compile global startup files too
 
-| Key | Value |
-| --- | --- |
-| `profile` | Repo file linked as `~/.zprofile`; compiled into the login block |
-| `system` | `true`: compiles the global `zprofile` and `zshrc` into this target; one target max |
+[fold]
+commands = [
+  "brew --prefix",
+  "brew shellenv zsh",
+  "fzf --zsh",
+  "zoxide init zsh",
+]
 
-## System
+[defer]
+compinit = true                          # oh-my-zsh's compinit section
+plugins = ["git", "docker", "kubectl"]  # oh-my-zsh plugin names
+files = ["config/zsh/completions.zsh"]  # queued by defer source
+```
 
-| Key | Default |
-| --- | --- |
-| `dir` | `/etc` on macOS, `/etc/zsh` elsewhere |
-| `ambient` | `[]`; variables known while global files run (`PATH` is never known) |
-| `path_helper_root` | `""`; prefix for `/etc/paths`, `/etc/manpaths` (as `PATH_HELPER_ROOT`) |
+| Key | Default | What it does |
+| --- | --- | --- |
+| `output` | required | Directory for the bundle and sidecars, under the root. |
+| `ambient` | `[]` | Variable names the build may read from its environment. |
+| `[[target]].name` | required | Bundle basename. |
+| `[[target]].source` | required | Startup file to compile. |
+| `[[target]].env` | `[]` | Files read for build state; not emitted. |
+| `[[target]].profile` | none | File linked as `~/.zprofile`; requires `system = true`. |
+| `[[target]].system` | `false` | Compile the global startup files into this target. |
+| `[fold].commands` | `[]` | Commands run once at build time; their output is folded in. |
+| `[defer]` | off | `compinit`, `plugins`, `evals`, and `files` to run after the prompt. |
+| `[system]` | platform defaults | `dir`, `ambient`, and `path_helper_root` for global files. |
 
-## Defer
+`env` files are read by the build but not copied into the bundle. They should
+be files zsh already reads before `~/.zshrc` (often through a symlinked
+`~/.zshenv`), so the runtime environment matches the build. `[defer]` needs the
+dotfiles' `defer` helper; dot-zsh recognizes the definition in
+[tests/fixtures/utils.zsh](tests/fixtures/utils.zsh), and without it deferred
+code runs in place.
 
-| Key | Default |
-| --- | --- |
-| `compinit` | `false`; oh-my-zsh's statements from the dump path to `_omz_source` |
-| `plugins` | `[]`; oh-my-zsh plugin names, globs |
-| `evals` | `[]`; `cached_eval` names, globs |
-| `files` | `[]`; sourced files relative to the root, globs |
+The full schema, defaults, and runtime rules are in the
+[configuration reference](docs/reference.md#configuration).
 
-| Runtime | Value |
-| --- | --- |
-| Prompt follows | Queued through `defer` at its original place; runs after the first prompt |
-| `zsh -i -c`, `zsh -i script`, no zle | Runs in place |
-| Line typed before the queue empties | Queue runs first |
-| `compdef` before a deferred `compinit` | Queued in order with the deferred code |
-| `defer source FILE` | `FILE` compiled with the state startup leaves, as a function `defer` queues in its place; as written when it does not compile; top level only |
-| Deferred `compinit` | Sees `fpath` as of its original place, `zshrc.completions/` first |
-| `cached_eval` of a `#compdef` script | File in `zshrc.completions/`; inlined without a deferred `compinit` |
+## How it works
 
-| Kept in place when | Value |
-| --- | --- |
-| Top level | `typeset`, `local`, `trap`, `emulate -L`, local options, `return`, loop control |
-| compinit section | `$0`; sets `fpath`; shares lines |
-| Later startup code | Changes or calls an alias, function, widget, zstyle, option, variable, completion or key binding it sets; changes a key binding or zstyle it reads |
-| Any unit | Adds a precmd hook; `defer` unrecognized |
+dot-zsh parses your startup files with a zsh parser and tracks what it can know
+at build time: aliases, functions, options, variables, and the commands on
+`PATH`. It rewrites only what that state decides.
 
-## Global startup files
+```text
+config/zsh/build.toml
+        │
+        ▼
+   resolve ── inline sourced files, expand aliases, choose branches
+        │
+        ▼
+   fold ───── run fixed commands once; emit their output as constants
+        │
+        ▼
+   defer ──── queue compinit, plugins, cached_eval, and defer source files
+        │
+        ▼
+   emit ───── zshrc.zsh + zshrc.zsh.zwc + zshrc.origins
+        │
+        ▼
+   ~/.zshrc sources the bundle
+```
 
-| Shell | Global rcs |
-| --- | --- |
-| Interactive, guard current | Off; bundle runs `zprofile` (login), `~/.zprofile` (login), `zshrc` |
-| Non-interactive, `DOT_ZSH_SKIP=1`, guard stale | On; zsh reads them |
+The startup code in the bundle is one `{ ... }` block with a wordcode sidecar.
+If zsh reads the text instead of the wordcode, it recompiles it in the
+background. When a statement cannot be shown equivalent, dot-zsh leaves it as
+written and reports a warning instead of guessing.
 
-| Guard stale when | Value |
-| --- | --- |
-| Newer than guard | Global dir, compiled files, `~/.zprofile` target, `path_helper` data |
-| `~/.zprofile` | Not the linked `profile` |
+## Verify, don't trust
 
-| Left to zsh | Value |
-| --- | --- |
-| `emulate` | Not modeled |
-| Unrewritable `return`, parse error | Same as inlined files |
-| `~/.zprofile` | Not linked to `profile` |
-| `zlogin`, `zlogout` | Always read by zsh |
+A build is only useful if the result behaves like the sources. `dot-zsh verify`
+starts a login shell from the bundle and one from the sources, waits for
+deferred work to finish, then compares options, aliases, functions, widgets, key
+bindings, keymaps, zstyles, named directories, modules, traps, and parameters.
 
-| Their aliases | Value |
-| --- | --- |
-| `zshenv`, `zprofile`, `~/.zprofile`, `zshrc` | Expanded in the code after them, compiled or left to zsh; `system = true` target only |
-| `zprofile`, `~/.zprofile` | Login shells only, so not known on every path |
-| File that does not parse | Any alias may be set |
+![dot-zsh where and verify output](docs/assets/tools.png)
 
-| Native | Value |
-| --- | --- |
-| `eval` of `path_helper -s` | Native zsh; runs `path_helper` when `PATH`/`MANPATH` hold `$`, `` ` ``, `\`, `"`, tabs, newlines or double spaces |
-| `eval "$(cmd)"` | Output inlined when `cmd` is in `[fold] commands` |
-| `eval "$(cmd)"` in a function | Output inlined as a `{ } always` block when it parses and reads no call frames or line numbers |
-| `((( a )) && b)` in output | Respelled `( (( a )) && b)` when zsh reads both alike |
-| `$(atuin uuid)` | Native UUIDv7; runs `atuin uuid` when `/dev/urandom` or `epochtime` fail; kept when its output changes form |
-| `$(locale LC_CTYPE)` | `${langinfo[CODESET]}`; runs `locale` when `zsh/langinfo` fails; kept when `locale` prints more than the codeset |
-| `$(emulate)` | `zsh` at top level; kept once compiled code may change the emulation |
-| `$(command -v name)` | Path on the build search path; kept for functions, aliases, builtins, function bodies, loops |
-| `command rm -f FILE...` | Runs `rm` only when a file is there; `FILE` plain, or double-quoted with only `$`, `{`, `}` expansions |
-| Background job writing `"$ZSH_CACHE_DIR/completions/_NAME"` | Run once by the build against a scratch cache, `NAME` on the search path; its file written by the build; the bundle runs the job only when the file is missing. Kept when it reads a zstyle set before it |
+A difference exits non-zero and shows both values; `-v` prints full values and
+diffs multi-line ones, and `--json` is machine-readable. Verification never
+rebuilds or writes history, the bundle, or completion dumps.
 
-| Decided | Value |
-| --- | --- |
-| `if` chain | Only the arm that runs; `:` when none does |
-| `test && cmd`, `test \|\| cmd` | `cmd`; `:` or `! :` (same status) when it never runs |
-| Tests | `has_cmd name`, `(( $+commands[name] ))`, `true`, `false`, `[[ ]]` on constants; with `!`, `&&`, `\|\|` |
-| Function run once | Tests in its body, when only definitions lie between it, the statement it starts and its `unset -f` or `unfunction`, and its file names it nowhere else |
-| Kept | Variable and file tests, loop bodies, arms sharing lines or reading `$?` first |
+## Documentation
 
-## zsh-autosuggestions
+The [reference](docs/reference.md) covers the CLI, the full `build.toml` schema,
+build output and caches, compilation rules, runtime semantics, helpers,
+zsh-autosuggestions support, verification, and escape hatches.
 
-| Key | Value |
-| --- | --- |
-| Recorded | First run of `_zsh_autosuggest_bind_widgets`, in a login shell on a pty started from the bundle, after `defer source` compiled the plugin; once per bundle text |
-| Emitted | After the plugin: the functions and widgets that run made, and `_ZSH_AUTOSUGGEST_BIND_COUNTS`, as code; no `eval` |
-| Runs when | Widgets and their values, and `ZSH_AUTOSUGGEST_*` parameters, are as recorded; otherwise the plugin binds them |
-| After | The plugin's `_zsh_autosuggest_bind_widgets` is back; the build's helpers are gone |
-| Left to the plugin | Run changes other parameters, removes a function, widget or parameter, or makes a widget other than `user:` or `completion:`; names a function that is not plain; code names an alias set before the bundle; dry run without a record |
+## Development
 
-## Errors
+```sh
+cargo build --release
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
 
-| Error in | Value |
-| --- | --- |
-| Inlined file, `cached_eval`, `_omz_source` | Stops that file, as `source` does; in a `{ } always` block that records it for `_dot_zsh_status` after it |
-| Global startup file | Stops that file, as zsh does; in a `{ } always { TRY_BLOCK_ERROR=0 }` block |
-| `eval "$(cmd)"` output, in a function too | Stops that output, as `eval` does; same block |
-| `$?` after | 126 for a file, 1 for `eval` output, as zsh gives |
-| `$0` | Restored in the `always` block |
-| Statement parsed when it runs | Stops its file, as in the sources: `_dot_zsh_raise` raises the error `eval` cleared |
+The test suite drives real zsh shells on a pty, so `zsh` must be on `PATH`.
 
-## Aliases
+## License
 
-| Expanded | Value |
-| --- | --- |
-| Where | As zsh parses the sources: a sourced file one statement at a time, `eval` output at once, a function body with its definition; not in `$(...)` |
-| Which | Regular in command position, and the next word after a value ending in a space; global anywhere; suffix on a command word; never quoted or escaped words, nor the alias being expanded |
-| Aliases | Set before in source order on every path, deferred code's included; a `return` from a file or function is a path; `aliases` option honored |
-| Bundle | Code in one block, which zsh parses in one piece, as text and as wordcode, before it sets any alias |
-| Spelled | A word an alias set before the bundle could expand again is quoted, as `\grep --color=auto`; `.zshenv` and global startup files |
-| Checked | zsh reads the statement with its aliases as the expansion without them, and the quoted text the same either way; the parser reads the same shape |
-
-| Parsed when it runs | Value |
-| --- | --- |
-| Statement | Uses an alias `not known on every path`, the `aliases` option likewise, or such an alias names a function |
-| Emitted | `\builtin eval '{ ... } always { ... }'` of its text, then `_dot_zsh_raise`: zsh expands with the aliases in effect, on whichever path ran |
-| Only when | Its own statement in a sourced file, outside deferred code and loops, with no other rewrite, `$0` or file-level `return`; a function definition, or code reading no `funcstack`, `zsh_eval_context`, `LINENO`, `%N` and the like |
-| Deferred code | Setting or removing an alias named by a word of it: kept in place, `alias NAME changed later` |
-| `type`, `whence`, `where` | Report the original `file:line` |
-
-| Left as written, with a warning | Value |
-| --- | --- |
-| `not known on every path` | As above, where it cannot be parsed when it runs |
-| `value is not one command of plain words` | Operators, redirections, assignments or reserved words in the value |
-| `names a function` | `name()` where `name` may be an alias; as above |
-| `set by code the build does not follow` | Any alias may be set |
-| `aliases option not known on every path` | `setopt aliases` or `no_aliases` on some paths only; as above |
-| `statement not read by the build` | Syntax the word reader does not follow, and zsh's check fails |
-| `zsh reads the expansion otherwise` | The check fails |
-| `zsh not found` | Nothing to check with |
-
-## Verify
-
-| Run | Value |
-| --- | --- |
-| Shells | `-zsh` on a pty, bundle then sources (`DOT_ZSH_SKIP=1`); never rebuilds |
-| `--direct` | The bundle shell sources the `--root` target's bundle in place of `~/.zshrc` |
-| `ZDOTDIR`, cwd | Scratch dir: links to `~/.zshenv`, `~/.zprofile`, `~/.zlogin`, `~/.zlogout`; `.zshrc` sources `~/.zshrc`, then the dump hook |
-| Environment | Caller's terminal variables (`TERM`, `LANG`, `LC_*`, `WEZTERM_*`, ...) and `ambient`; `PATH=/usr/bin:/bin:/usr/sbin:/sbin`; no `WEZTERM_GO_TO`, `ZSH_COMPDUMP` |
-| Dump | At the first prompt once `_defer_queue` is empty; then `kill -KILL` |
-| Compared | Options, aliases (all kinds), functions, widgets, key bindings per keymap, keymaps, zstyles, named dirs, modules, disabled names, math functions, traps, global parameters and their types |
-| Not written | History (`HISTFILE` scratch after `~/.zshrc`), bundle, wordcode, `~/.zcompdump*`, zoxide data (`_ZO_DATA_DIR` scratch); startup's own cache refreshes still run |
-
-| Stops | Value |
-| --- | --- |
-| `.zwc` not current | The bundle would recompile it |
-| Bundle | Not built; not loaded by `~/.zshrc`; loaded with `DOT_ZSH_SKIP=1` |
-| Stale bundle | `<bundle>: stale`; compared as built |
-
-| Tolerated | Value |
-| --- | --- |
-| dot-zsh's own | `_dot_zsh_*`, `__dz<N>`, `__dz0_<N>`, `__dz_head`, `__dzv_*`; the bundle's `type`, `whence`, which run the builtins when copied without `_dot_zsh_whence` |
-| `DOT_ZSH_SKIP` | Sources only |
-| `fpath` | Bundle's `<target>.completions` dropped |
-| `<target>.completions/` scripts | Sourced in the bundle shell before the dump, aliases off, as the first Tab loads them |
-| Function bodies | As zsh lists them; `${__dzN}` for a `$(cmd)`, a `{ } always` block for `eval "$(cmd)"`, native expansions for their command; a backslash before a word, which the build adds against a second alias expansion |
-| `add-zle-hook-widget` indices | Order only |
-| Queue residue, bundle only | `add-zle-hook-widget`, `azhw:*`, `_defer_drain`, `_defer_typeahead`, `zle-*` dispatchers, `zle-hook types` |
-| `menu-select` | Completion widget in the bundle, complist's builtin in the sources: deferred `compinit` runs after `zmodload zsh/complist`; with zsh-autosuggestions' copy |
-| Session values | `ATUIN_SESSION`; `$$`, `RANDOM`, `SECONDS`, `TTY`, `COLUMNS`, ... not dumped |
-
-## Switches
-
-| Name | Value |
-| --- | --- |
-| `DOT_ZSH_SKIP=1` | Loads the sources and lets zsh read the global startup files |
-| `# dot-zsh: omit` | Drops the statement that follows from a bundle |
+[MIT](LICENSE)
