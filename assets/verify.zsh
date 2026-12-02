@@ -1,5 +1,3 @@
-# Sourced after ~/.zshrc by `dot-zsh verify`, aliases off: dumps the state as NUL-separated
-# table, name, value records once the deferred queue is empty, then kills the shell.
 typeset -g __dzv_histfile=$HISTFILE __dzv_scratch_histfile=@HISTFILE@
 HISTFILE=$__dzv_scratch_histfile
 
@@ -9,15 +7,12 @@ __dzv_record() {
 
 __dzv_dump() {
   builtin emulate -L zsh -o extended_glob
-  # Prefixed, so no local hides a global
   local __dzv_name __dzv_value __dzv_line __dzv_keymap __dzv_flag __dzv_dir __dzv_file
   local -a __dzv_words
   local -A __dzv_hash
-  # Values of this call or this session, not of what startup set
   local -a __dzv_skip=('*' @ '#' '?' '$' ! - _ 0 argv ARGC status pipestatus LINENO PPID
     RANDOM SECONDS HISTCMD TTY TTYIDLE COLUMNS LINES ZSH_EVAL_CONTEXT zsh_eval_context
     ZSH_SUBSHELL OPTIND OPTARG TRY_BLOCK_ERROR TRY_BLOCK_INTERRUPT)
-  # Completion scripts the bundle leaves to compinit, loaded as `autoload -U` loads them
   for __dzv_dir in @COMPLETIONS@; do
     (( ${fpath[(Ie)$__dzv_dir]} )) || continue
     for __dzv_file in "$__dzv_dir"/*(N.); do
@@ -99,7 +94,6 @@ __dzv_dump() {
 }
 
 __dzv_ready() {
-  # Read before emulate, which changes them for the call
   local -A __dzv_options=("${(@kv)options}")
   builtin emulate -L zsh
   (( $#_defer_queue )) && return

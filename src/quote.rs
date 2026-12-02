@@ -1,4 +1,3 @@
-/// One shell word that reads back as `value` in any context.
 pub fn word(value: &str) -> String {
     if !value.is_empty() && value.bytes().all(is_plain) && !value.starts_with(['~', '=']) {
         return value.to_string();
@@ -9,7 +8,6 @@ pub fn word(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
-/// `$'...'`, which carries any byte sequence.
 pub fn ansi(value: &str) -> String {
     let mut out = String::from("$'");
     for character in value.chars() {
@@ -27,7 +25,6 @@ pub fn ansi(value: &str) -> String {
     out
 }
 
-/// Characters that a path can contain and still be pasted into any word.
 pub fn is_plain(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'+' | b'@' | b',' | b':')

@@ -7,7 +7,6 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use pty_process::Size;
 use pty_process::blocking::{Pts, Pty, open};
 
-/// A pty of `rows` by `cols` whose reads never block.
 pub fn open_pty(rows: u16, cols: u16) -> (Pty, Pts) {
     let (pty, pts) = open().expect("the pty opens");
     pty.resize(Size::new(rows, cols)).unwrap();
@@ -16,7 +15,6 @@ pub fn open_pty(rows: u16, cols: u16) -> (Pty, Pts) {
     (pty, pts)
 }
 
-/// Appends what `pty` has to `output`, waiting up to `timeout_ms` for the first byte.
 pub fn read_available(pty: &Pty, output: &mut Vec<u8>, timeout_ms: u16) {
     let mut descriptors = [PollFd::new(pty.as_fd(), PollFlags::POLLIN)];
     let _ = poll(&mut descriptors, PollTimeout::from(timeout_ms));

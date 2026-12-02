@@ -7,7 +7,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::quote;
 
-/// The command each emulation replaces, by file name and arguments.
 pub fn emulates(argv: &[String]) -> bool {
     program(argv) == Some("path_helper") && argv[1..] == ["-s"]
 }
@@ -18,15 +17,10 @@ fn program(argv: &[String]) -> Option<&str> {
         .and_then(|name| name.to_str())
 }
 
-/// A command substitution whose output native zsh makes without a process.
 pub struct Substitute {
-    /// The command, by file name and arguments.
     pub argv: &'static [&'static str],
-    /// Loaded ahead of the bundle for `expansion`.
     pub helper: &'static str,
-    /// The native value, else the output of `original`, the substitution it replaces.
     pub expansion: fn(&str) -> String,
-    /// Whether the command's output has the form `expansion` makes.
     pub matches: fn(&str) -> bool,
 }
 
@@ -34,7 +28,6 @@ const SUBSTITUTES: &[Substitute] = &[
     Substitute {
         argv: &["atuin", "uuid"],
         helper: include_str!("../assets/uuid7.zsh"),
-        // No spaces in the math call: `sh_word_split` splits it inside `${:-...}`.
         expansion: |original| {
             format!("${{${{:-$((_dot_zsh_uuid7()))}}:+${{_dot_zsh_uuid:-{original}}}}}")
         },
@@ -59,8 +52,6 @@ pub fn substitute(argv: &[String]) -> Option<&'static Substitute> {
         .find(|substitute| substitute.argv[0] == name && substitute.argv[1..] == argv[1..])
 }
 
-/// `locale LC_CTYPE` output as macOS prints it: the codeset alone, as
-/// `nl_langinfo(CODESET)` names it, never a locale name.
 pub fn is_codeset(output: &str) -> bool {
     output.strip_suffix('\n').is_some_and(|codeset| {
         !codeset.is_empty()
@@ -71,8 +62,6 @@ pub fn is_codeset(output: &str) -> bool {
     })
 }
 
-/// `atuin uuid` output: a UUIDv7 made now, in simple form, with the `uuid`
-/// crate's 42-bit counter in a new process, seeded below 2^41.
 pub fn is_uuid7(output: &str, now: SystemTime) -> bool {
     let Some(id) = output.strip_suffix('\n') else {
         return false;
@@ -97,14 +86,10 @@ pub fn is_uuid7(output: &str, now: SystemTime) -> bool {
         && millis.abs_diff(now) < 60_000
 }
 
-/// `path_helper -s`: `/etc/paths` entries, then those of `/etc/paths.d` in
-/// its sort order, then the current entries not yet listed; the same for
-/// `MANPATH` when it is exported.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PathHelper {
     pub path: Vec<String>,
     pub manpath: Vec<String>,
-    /// Files and directories whose change makes this stale.
     pub sources: Vec<PathBuf>,
 }
 
@@ -120,8 +105,6 @@ impl PathHelper {
         })
     }
 
-    /// Replaces `original`, which still runs when the environment holds
-    /// what `eval` would reinterpret or `path_helper` reads differently.
     pub fn code(&self, original: &str) -> String {
         let original = original.trim_end_matches('\n');
         format!(
@@ -221,8 +204,6 @@ fn is_regular(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|meta| meta.is_file())
 }
 
-/// `path_helper`'s order: by numeric prefix when both names have one, else
-/// bytewise. Names that order inconsistently under it are refused.
 pub fn sort_names(names: &mut [String]) -> Result<(), String> {
     if let Some(name) = names.iter().find(|name| {
         name.starts_with(|c: char| c.is_ascii_whitespace() || c == '+' || c == '-')

@@ -1,4 +1,3 @@
-# `atuin uuid`: UUIDv7 as `uuid`'s now_v7 makes it in a new process; 41-bit counter seed, 32 random bits
 _dot_zsh_uuid7() {
   emulate -L zsh -o no_multibyte
   typeset -g _dot_zsh_uuid=
@@ -7,7 +6,7 @@ _dot_zsh_uuid7() {
   zmodload -F zsh/datetime p:epochtime && zmodload -F zsh/system b:sysread || return
   now=($epochtime)
   sysread -s 10 random </dev/urandom || return
-  for byte in "${(@s::)random}"; do  # shucked: ignore=C001
+  for byte in "${(@s::)random}"; do
     bytes+=($(( #byte )))
   done
   (( $#bytes == 10 )) || return

@@ -1,4 +1,3 @@
-# shuck: disable-file=C001
 typeset -gU path PATH
 typeset -gU plugins
 typeset -gaU zsh_plugin_path
@@ -48,7 +47,7 @@ _b64() {
   local -i i n=${#in} chunk
   for ((i = 1; i <= n; i += 3)); do
     c1=${in[i]} c2=${in[i+1]} c3=${in[i+2]}
-    ((chunk = #c1 << 16 | (${#c2} ? #c2 : 0) << 8 | (${#c3} ? #c3 : 0)))
+    ((chunk =
     out+="${table[(chunk >> 18 & 63) + 1]}${table[(chunk >> 12 & 63) + 1]}"
     out+="${${c2:+${table[(chunk >> 6 & 63)+1]}}:-=}${${c3:+${table[(chunk & 63)+1]}}:-=}"
   done
@@ -85,7 +84,6 @@ typeset -ga _defer_queue
 
 defer() {
   (($#_defer_queue)) || _defer_schedule
-  # Queued by deferred work: runs right after it
   if ((${+_defer_at})); then
     _defer_queue[_defer_at,_defer_at-1]=("$*")
     ((_defer_at++))
@@ -97,7 +95,6 @@ defer() {
 _defer_schedule() {
   local fd
   exec {fd}</dev/null
-  # As a widget, so it sees the keys typed while it runs
   zle -F -w $fd _defer_flush
   autoload -Uz add-zle-hook-widget
   add-zle-hook-widget line-init _defer_typeahead
@@ -109,13 +106,11 @@ _defer_unhook() {
   add-zle-hook-widget -d line-finish _defer_drain
 }
 
-# zle reads keys typed before the prompt ahead of the queue; run it first
 _defer_typeahead() {
   ((KEYS_QUEUED_COUNT || PENDING)) && _defer_drain
   return 0
 }
 
-# A line accepted before the queue empties runs after the rest of it
 _defer_drain() {
   while (($#_defer_queue)); do _defer_next; done
   _defer_unhook
@@ -123,7 +118,6 @@ _defer_drain() {
 
 _defer_next() {
   local -i _defer_at=2
-  # Under job control, each pipeline makes zle redraw the prompt
   if [[ -o monitor ]]; then
     unsetopt monitor
     { eval $_defer_queue[1]; } always { setopt monitor; }

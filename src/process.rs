@@ -17,7 +17,6 @@ use nix::unistd::Pid;
 const STDOUT_LIMIT: usize = 1024 * 1024;
 const STDERR_LIMIT: usize = 64 * 1024;
 
-/// Longest wait between checks on the command's status.
 const TICK: Duration = Duration::from_millis(5);
 
 #[derive(Debug)]
@@ -133,7 +132,6 @@ impl<R: Read + AsFd> Pipe<R> {
         })
     }
 
-    /// Reads what is available; whether anything was.
     fn drain(&mut self) -> io::Result<bool> {
         let mut buffer = [0_u8; 8192];
         let mut progress = false;

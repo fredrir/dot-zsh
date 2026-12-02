@@ -9,45 +9,31 @@ use crate::alias::{Seen, Table};
 use crate::script::Script;
 use crate::state::State;
 
-/// Set by the guard when zsh skips the global startup files; the bundle and
-/// `.zprofile` then run them instead.
 pub const FLAG: &str = "_dot_zsh_rcs";
 
-/// Global files zsh reads before `.zshrc`; `zlogin` and `zlogout` stay with zsh.
 const LOGIN: &str = "zprofile";
 const INTERACTIVE: &str = "zshrc";
-/// Read ahead of `.zshenv`; never compiled.
 const ENV: &str = "zshenv";
 
 pub struct Startup<'a> {
     pub dir: &'a Path,
-    /// `~/.zprofile`, or `$ZDOTDIR/.zprofile`.
     pub link: PathBuf,
-    /// The repo file `~/.zprofile` must link to.
     pub profile: Option<PathBuf>,
     pub env: &'a [PathBuf],
 }
 
 pub enum Outcome {
     Compiled(Section),
-    /// Nothing to compile; zsh keeps its startup files.
     Empty,
-    /// Left to zsh, with the reason and whether the dotfiles can fix it.
-    Kept {
-        reason: String,
-        fixable: bool,
-    },
+    Kept { reason: String, fixable: bool },
 }
 
 pub struct Section {
     pub text: String,
-    /// Changes that make the section stale.
     pub sources: Vec<PathBuf>,
-    /// The repo file `~/.zprofile` links to; `None` when it must not exist.
     pub profile: Option<PathBuf>,
 }
 
-/// Aliases and the `aliases` option a run of startup files changed.
 pub struct AliasChange {
     before: (Table, BTreeSet<String>),
     after: (Table, BTreeSet<String>),
@@ -62,7 +48,6 @@ impl AliasChange {
         }
     }
 
-    /// The same change made to `state`.
     pub fn apply(&self, state: &mut State) {
         state.alias_table.apply(&self.before.0, &self.after.0);
         for name in self.before.1.difference(&self.after.1) {
@@ -74,16 +59,12 @@ impl AliasChange {
     }
 }
 
-/// The alias changes of zsh's own startup files, around the env files.
 pub struct StartupAliases {
-    /// `zshenv`, read before them.
     pub zshenv: AliasChange,
-    /// `zprofile` and `~/.zprofile` in login shells only, then `zshrc`.
     pub rcs: AliasChange,
 }
 
 impl Compiler {
-    /// Compiles the section with `state`, leaving the compiler's state as it was.
     pub fn system(&mut self, state: State, startup: &Startup) -> Result<Outcome, String> {
         let saved = std::mem::replace(&mut self.state, state);
         let snapshot = self.snapshot();
@@ -114,10 +95,6 @@ impl Compiler {
         outcome
     }
 
-    /// What zsh's own startup files do to aliases, read with `state` in
-    /// zsh's order, whether the bundle or zsh runs them; the compiler is
-    /// left as it was, but for the names that may be aliases when zsh
-    /// parses the bundle.
     pub fn startup_aliases(&mut self, state: State, startup: &Startup) -> StartupAliases {
         let saved = std::mem::replace(&mut self.state, state);
         let snapshot = self.snapshot();
@@ -146,7 +123,6 @@ impl Compiler {
         }
         self.analyze_startup(&startup.dir.join(INTERACTIVE));
         let rcs = AliasChange::new(&before, &self.state);
-        // Set when zsh parses the bundle: with the guard current, the bundle runs the files after it
         let mut seen = Seen::from_table(&before.alias_table);
         seen.extend(Seen::from_table(&self.state.alias_table));
         self.restore(snapshot);
@@ -158,8 +134,6 @@ impl Compiler {
         StartupAliases { zshenv, rcs }
     }
 
-    /// Follows a startup file zsh reads for its effect on state; any alias
-    /// may be set by one the build cannot read.
     fn analyze_startup(&mut self, path: &Path) {
         if !path.exists() {
             return;
@@ -219,7 +193,6 @@ impl Compiler {
                 Err(reason) => return Ok(kept(path, reason, *path == startup.link)),
             }
         }
-        // Login shells only set what these files set
         self.state.alias_table.merge(&before_login.0);
         self.state
             .aliases
@@ -252,7 +225,6 @@ impl Compiler {
         }))
     }
 
-    /// The compiled file, or why it stays with zsh.
     fn startup_file(&mut self, path: &Path) -> Result<String, String> {
         let script = super::read_text(path).and_then(Script::parse)?;
         self.stack.push(path.to_path_buf());

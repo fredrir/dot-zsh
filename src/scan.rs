@@ -13,9 +13,7 @@ pub struct Substitution {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZeroForm {
-    /// `$0`, `$0:h`, `${0}`, `${0:A:h}`
     Name { modifiers: String },
-    /// `${(%):-%x}` (`file`) or `${(%):-%N}`
     Prompt { file: bool },
 }
 
@@ -35,17 +33,11 @@ pub struct Word {
 pub struct Scan {
     pub substitutions: Vec<Substitution>,
     pub zero_refs: Vec<ZeroRef>,
-    /// Zero references the rewriter cannot reproduce, such as `${0:#pattern}`.
     pub unsupported_zero: Vec<usize>,
     pub words: Vec<Word>,
-    /// Newlines between the elements of a closed `name=(...)`, outside comments.
     pub array_newlines: Vec<usize>,
-    /// Each `(` of a `(((` zsh reads as a subshell around `((`, as in `((( a )) && b)`.
     pub subshell_parens: Vec<usize>,
-    /// Parameters `${name=word}`, `${name:=word}` and `${name::=word}`
-    /// assign, subscripts kept; outside command substitutions.
     pub assigned: Vec<String>,
-    /// The text inside each `$(( ))`, outside command substitutions.
     pub arithmetic: Vec<Range<usize>>,
     pub unterminated: bool,
 }
@@ -81,7 +73,6 @@ struct Scanner<'a> {
     out: Scan,
     pending_heredocs: Vec<Heredoc>,
     param_depth: usize,
-    /// Command substitutions around the cursor, which run in a subshell.
     substitution_depth: usize,
 }
 
@@ -100,7 +91,6 @@ impl Scanner<'_> {
         word_start(self.bytes, self.pos)
     }
 
-    /// Whether the `(` at the cursor opens `name=(` or `name+=(`.
     fn opens_array(&self) -> bool {
         let Some(head) = self.bytes[..self.pos].strip_suffix(b"=") else {
             return false;
@@ -115,8 +105,6 @@ impl Scanner<'_> {
         name > 0 && !head[start].is_ascii_digit() && word_start(head, start)
     }
 
-    /// Whether the `(` at the cursor starts `(((` at a word, where zsh reads
-    /// `((` as math only when the paren closing it is followed by another.
     fn opens_subshell(&self) -> bool {
         if !self.starts_with(b"(((")
             || !self.at_word_start()
@@ -136,7 +124,6 @@ impl Scanner<'_> {
         false
     }
 
-    /// Unquoted shell text until `stop`; returns whether the stop was found.
     fn normal(&mut self, stop: Stop) -> bool {
         let mut parens = 0usize;
         let mut array: Option<(usize, Vec<usize>)> = None;
@@ -381,8 +368,6 @@ impl Scanner<'_> {
         self.out.unterminated = true;
     }
 
-    /// The parameter a `${...}` past its brace assigns: flags, then a name
-    /// and subscript followed by `=`, `:=` or `::=`.
     fn assigning(&self) -> Option<String> {
         let rest = &self.bytes[self.pos..];
         let mut index = match rest.first() {

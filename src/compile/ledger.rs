@@ -11,27 +11,21 @@ use super::{Compiler, bindkey};
 use crate::expand::{self, Env, Var};
 use crate::{scan, script};
 
-/// Any name of a kind, for names only known at runtime.
 pub(super) const ANY: &str = "*";
 
-/// Filled by `compinit`, read by completion code that runs after it.
 pub(crate) const COMPS: &str = "_comps";
 
 const ZSTYLE: &str = "zstyle";
 
-/// Option names that make settings made in a function revert when it returns.
 const LOCAL_OPTIONS: &[&str] = &["localoptions", "localpatterns", "localtraps"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Touch {
     Define,
     Call,
-    /// A `compdef` queued behind the deferred `compinit` of this unit: a
-    /// definition only when that unit stays in place.
     Queued(usize),
 }
 
-/// A name in one of the shell's tables, such as `alias ll` or `function gcm`.
 pub(crate) type Key = (&'static str, String);
 
 #[derive(Debug, Default, Clone)]
@@ -41,9 +35,6 @@ pub(crate) struct Names {
 }
 
 impl Names {
-    /// Why a later touch changes what this code defines or relies on; a name
-    /// the code only knows at runtime may be any name of its kind, and a
-    /// zstyle read depends on each define whose pattern matches its context.
     pub fn conflict(&self, touch: Touch, (kind, name): &Key) -> Option<String> {
         let found = |set: &BTreeSet<Key>, covers: &dyn Fn(&str) -> bool| {
             set.iter()
@@ -79,45 +70,33 @@ impl Names {
     }
 }
 
-/// What running code touches, and the variables it keeps local, which the
-/// functions it calls see as its own.
 #[derive(Debug, Clone)]
 pub(crate) struct Body {
     pub names: Names,
     pub locals: BTreeSet<String>,
-    /// Anonymous functions it runs, each with locals of its own.
     pub anonymous: Vec<Body>,
-    /// Functions it defines, by name.
     pub functions: BTreeMap<String, Body>,
 }
 
-/// Deferred code: its wrapper text and what it touches.
 #[derive(Debug)]
 pub(crate) struct Unit {
     pub head: String,
     pub tail: String,
     pub place: PathBuf,
     pub names: Names,
-    /// Events recorded before the unit's place.
     pub after: usize,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
-    /// What the deferred code being compiled touches.
     pub collecting: Option<Names>,
-    /// What code that runs in place touches, in order.
     pub events: Vec<(Touch, Key)>,
     pub units: Vec<Unit>,
-    /// What calling each function defined so far touches.
     bodies: BTreeMap<String, Body>,
-    /// Each change to `bodies` with the body it replaced, to roll back.
     replaced: Vec<(String, Option<Body>)>,
-    /// The deferred `compinit` that `compdef` calls queue behind.
     pub compinit: Option<usize>,
 }
 
-/// A ledger position to roll back to after code that never runs.
 pub(crate) struct Mark {
     len: (usize, usize, usize),
     collecting: Option<Names>,
@@ -155,7 +134,6 @@ impl Ledger {
         }
     }
 
-    /// Sets or forgets the body known for function `name`.
     fn set_body(&mut self, name: &str, body: Option<Body>) {
         let previous = match body {
             Some(body) => self.bodies.insert(name.to_string(), body),
@@ -172,8 +150,6 @@ impl Ledger {
         self.events.push((touch, key));
     }
 
-    /// What running `body` touches, through the functions it calls, which
-    /// also see its locals, and the functions it leaves defined.
     fn running(&self, body: &Body) -> (Vec<(Touch, Key)>, BTreeMap<String, Body>) {
         let mut seen = BTreeSet::new();
         let mut defined: BTreeMap<&str, &Body> = BTreeMap::new();
@@ -218,8 +194,6 @@ impl Compiler {
         }
     }
 
-    /// A touch, and when it calls a function, what calling it touches; the
-    /// functions it defines are known to later calls.
     pub(super) fn touch(&mut self, touch: Touch, key: Key) {
         let called = match (touch, &key) {
             (Touch::Call, ("function", name)) => self.ledger.bodies.get(name),
@@ -228,7 +202,6 @@ impl Compiler {
         let (touches, functions) = called
             .map(|body| self.ledger.running(body))
             .unwrap_or_default();
-        // An `alias` or `setopt` run here is read in full by the compiler
         let assigned = key.0 == "var";
         let touches: Vec<(Touch, Key)> = std::iter::once((touch, key)).chain(touches).collect();
         self.alias_touches(&touches[usize::from(!assigned)..]);
@@ -238,9 +211,6 @@ impl Compiler {
         }
     }
 
-    /// Records touches, but for variables local to the function being
-    /// compiled; a function defined or removed by name loses the body known
-    /// for it until a definition is read.
     fn record(&mut self, touches: Vec<(Touch, Key)>) {
         for (touch, key) in touches {
             if key.0 == "var" && self.state.is_local(&key.1) {
@@ -268,15 +238,12 @@ impl Compiler {
         self.ledger.set_body(name, Some(read_body(body, true)));
     }
 
-    /// A global assignment, unless the name is local to a function being compiled.
     pub(super) fn record_assign(&mut self, name: &str, local: bool) {
         if !local && !self.state.is_local(name) {
             self.touch(Touch::Define, assigned(name));
         }
     }
 
-    /// What code the compiler does not follow touches, read from its text;
-    /// the functions it defines are known to later calls.
     pub(super) fn record_unfollowed(&mut self, lists: &[ZshList]) {
         let body = read_body(lists, self.state.in_function());
         let (touches, functions) = self.ledger.running(&body);
@@ -287,14 +254,12 @@ impl Compiler {
         }
     }
 
-    /// The parameters a `for` or `select` loop the compiler follows assigns.
     pub(super) fn record_loop(&mut self, node: &ZshFor) {
         for name in loop_assigned(node) {
             self.record_assign(&name, false);
         }
     }
 
-    /// What a simple command's words and values touch as they expand.
     pub(super) fn record_expansions(&mut self, simple: &ZshSimple) {
         for (touch, key) in expansion_touches(simple) {
             self.touch(touch, key);
@@ -319,7 +284,6 @@ impl Compiler {
 }
 
 impl Compiler {
-    /// Whether `lists` reads, with `zstyle`, a style code before here may have set.
     pub(super) fn reads_set_style(&self, lists: &[ZshList]) -> bool {
         let reads = style_reads(lists, &self.state);
         if reads.is_empty() {
@@ -345,7 +309,6 @@ impl Compiler {
     }
 }
 
-/// The styles `zstyle` calls in `lists` read, anonymous functions included.
 fn style_reads(lists: &[ZshList], state: &crate::state::State) -> Vec<String> {
     let mut visits = Vec::new();
     walk::visit(lists, 0, &mut visits);
@@ -379,7 +342,6 @@ fn style_reads(lists: &[ZshList], state: &crate::state::State) -> Vec<String> {
         .collect()
 }
 
-/// What a simple command with these argument values defines or calls.
 pub(crate) fn command_touches(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
     let flags: String = values
         .iter()
@@ -460,8 +422,6 @@ pub(crate) fn command_touches(name: &str, values: &[String]) -> Vec<(Touch, Key)
     }
 }
 
-/// What `zstyle` with these argument values defines, reads or sets: styles
-/// as `PATTERN STYLE` or `CONTEXT STYLE`, `*` when only known at runtime.
 fn zstyle_touches(values: &[String]) -> Vec<(Touch, Key)> {
     let style = |touch, pair: &[String]| (touch, (ZSTYLE, static_name(&pair.join(" "))));
     let any = |touch| (touch, (ZSTYLE, ANY.to_string()));
@@ -505,9 +465,6 @@ fn zstyle_touches(values: &[String]) -> Vec<(Touch, Key)> {
     }
 }
 
-/// Whether the zstyle define `PATTERN STYLE` applies to the read `CONTEXT
-/// STYLE`: the same style, its pattern matching the context; a pattern
-/// that cannot be read is taken to match.
 fn style_applies(define: &str, read: &str) -> bool {
     let (Some((pattern, style)), Some((context, wanted))) =
         (define.rsplit_once(' '), read.rsplit_once(' '))
@@ -524,9 +481,6 @@ fn style_applies(define: &str, read: &str) -> bool {
             .is_none_or(|pattern| pattern.matches_with(context, options))
 }
 
-/// Options of a builtin and its operands: options in `takes` take an
-/// argument, attached or the next value; options in `numeric` take an
-/// attached number, or the next value when it is one.
 fn options<'a>(
     values: &'a [String],
     takes: &str,
@@ -563,8 +517,6 @@ fn options<'a>(
     (found, rest.collect())
 }
 
-/// The arguments given to option `letter` of a builtin whose options in
-/// `takes` take one.
 fn option_arguments<'a>(
     values: &'a [String],
     takes: &str,
@@ -577,7 +529,6 @@ fn option_arguments<'a>(
         .filter_map(|(_, argument)| argument)
 }
 
-/// The parameters `read` with these argument values sets.
 fn read_targets(values: &[String]) -> Vec<String> {
     let (found, mut names) = options(values, "du", "kt");
     if let Some(first) = names.first_mut() {
@@ -591,8 +542,6 @@ fn read_targets(values: &[String]) -> Vec<String> {
     }
 }
 
-/// The parameters `zparseopts` fills: its `-a` and `-A` names and the
-/// `=name` of each spec.
 fn zparseopts_targets(values: &[String]) -> Vec<String> {
     let mut names = Vec::new();
     let mut rest = values.iter().map(String::as_str);
@@ -629,8 +578,6 @@ fn zparseopts_targets(values: &[String]) -> Vec<String> {
     names.into_iter().map(str::to_string).collect()
 }
 
-/// The parameters a `for` or `select` loop assigns; the parser leaves the
-/// words of `for a b (words)` in its names.
 pub(crate) fn loop_assigned(node: &ZshFor) -> Vec<String> {
     let var = walk::text(&node.var);
     let names = var.split('(').next().unwrap_or_default().split_whitespace();
@@ -643,8 +590,6 @@ pub(crate) fn loop_assigned(node: &ZshFor) -> Vec<String> {
     names
 }
 
-/// The parameters an arithmetic expression assigns, subscripts kept; one
-/// named by an expansion is any parameter.
 pub(crate) fn arithmetic_assigned(expr: &str) -> Vec<String> {
     const ASSIGN: &[&str] = &[
         "<<=", ">>=", "&&=", "||=", "^^=", "**=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
@@ -695,8 +640,6 @@ pub(crate) fn arithmetic_assigned(expr: &str) -> Vec<String> {
     out
 }
 
-/// What a recognized helper sets; the code it loads is compiled and recorded on its
-/// own, and `defer` called by deferred work queues right after it.
 fn helper_vars(name: &str) -> &'static [&'static str] {
     match name {
         "add_path" => &["path"],
@@ -707,14 +650,10 @@ fn helper_vars(name: &str) -> &'static [&'static str] {
     }
 }
 
-/// Whether a name of this code stands for `name` of `kind`.
 fn covers(kind: &str, own: &str, name: &str) -> bool {
     own == name || own == ANY || (kind == bindkey::KIND && bindkey::covers(own, name))
 }
 
-/// What a simple command's words and values touch as they expand: key
-/// bindings `$(bindkey ...)` reads, the table `compinit` fills when they
-/// name it, and what `${name:=word}` forms and `$(( ))` assign.
 pub(crate) fn expansion_touches(simple: &ZshSimple) -> Vec<(Touch, Key)> {
     let mut touches: Vec<(Touch, Key)> = substitution_reads(simple)
         .into_iter()
@@ -735,7 +674,6 @@ pub(crate) fn expansion_touches(simple: &ZshSimple) -> Vec<(Touch, Key)> {
     touches
 }
 
-/// The words and assigned values of a simple command, as written.
 fn texts(simple: &ZshSimple) -> Vec<String> {
     let assigned = simple
         .assigns
@@ -747,7 +685,6 @@ fn texts(simple: &ZshSimple) -> Vec<String> {
     walk::words(simple).into_iter().chain(assigned).collect()
 }
 
-/// Key bindings that `$(bindkey ...)` substitutions in a simple command read.
 fn substitution_reads(simple: &ZshSimple) -> Vec<Key> {
     let mut out = Vec::new();
     for text in texts(simple) {
@@ -784,7 +721,6 @@ fn substitution_reads(simple: &ZshSimple) -> Vec<Key> {
     out
 }
 
-/// A name whose value is unknown until it runs stands for every name of its kind.
 pub(super) fn static_name(name: &str) -> String {
     if name.is_empty() || name.contains(['$', '`', '"', '\'', '(']) {
         ANY.to_string()
@@ -793,9 +729,6 @@ pub(super) fn static_name(name: &str) -> String {
     }
 }
 
-/// What assigning `name` changes: an entry of the function, alias or
-/// completion table, else the parameter, its subscript dropped and tied
-/// names joined; a name only known at runtime stands for any of its kind.
 pub(crate) fn assigned(name: &str) -> Key {
     let name = walk::text(name);
     let (base, subscript) = match name.split_once('[') {
@@ -819,7 +752,6 @@ pub(crate) fn assigned(name: &str) -> Key {
     }
 }
 
-/// An option name as zsh compares them: case, underscores and a `no` prefix ignored.
 pub(crate) fn option_name(name: &str) -> String {
     let name: String = name
         .chars()
@@ -833,7 +765,6 @@ pub(crate) fn local_option(arg: &str) -> bool {
     LOCAL_OPTIONS.contains(&option_name(arg).as_str())
 }
 
-/// Knows nothing: function bodies are read before their arguments exist.
 struct Opaque;
 
 impl Env for Opaque {
@@ -842,8 +773,6 @@ impl Env for Opaque {
     }
 }
 
-/// What running `lists` touches, read from its text; in a function, the
-/// variables and options it declares local stay its own.
 pub(crate) fn read_body(lists: &[ZshList], in_function: bool) -> Body {
     let mut visits = Vec::new();
     walk::visit(lists, 0, &mut visits);

@@ -50,9 +50,7 @@ pub struct Built {
     pub deferred: usize,
     pub warnings: Vec<String>,
     pub skipped: Vec<String>,
-    /// Whether the global startup files were compiled in; `None` when not asked.
     pub system: Option<bool>,
-    /// Completion dumps removed because the completion functions changed.
     pub refreshed: Vec<PathBuf>,
 }
 
@@ -216,8 +214,6 @@ pub fn build(options: &Options) -> Result<Vec<Built>, String> {
     Ok(built)
 }
 
-/// Keeps the completion `fpath` statement only when files were taken; one
-/// that a failed compile attempt lost goes ahead of everything else.
 fn place_completions(completions: &Completions, body: String) -> String {
     match completions.fpath() {
         Some(fpath) if completions.is_empty() => body.replace(&fpath, ""),
@@ -226,8 +222,6 @@ fn place_completions(completions: &Completions, body: String) -> String {
     }
 }
 
-/// zsh-autosuggestions' first binding as code, recorded from a shell started
-/// from `pre`, the bundle without it; empty when it is left to the plugin.
 fn bind_autosuggest(
     compiler: &mut Compiler,
     zsh: &Result<(PathBuf, String), String>,
@@ -271,7 +265,6 @@ fn bind_autosuggest(
     }
 }
 
-/// Compiles the bundle's wordcode unless it is current; returns whether it changed.
 fn compile_wordcode(
     zsh: &Result<(PathBuf, String), String>,
     bundle: &Path,
@@ -329,7 +322,6 @@ fn system(
     })
 }
 
-/// Where each bundled function was defined, across targets.
 pub fn origins(root: &Path) -> Result<BTreeMap<String, String>, String> {
     let config = Config::load(&root.join(config::RELATIVE_PATH))?;
     let mut origins = BTreeMap::new();
@@ -344,7 +336,6 @@ pub fn origins(root: &Path) -> Result<BTreeMap<String, String>, String> {
     Ok(origins)
 }
 
-/// Where zsh reads the user's startup files.
 fn zdotdir() -> Result<PathBuf, String> {
     std::env::var_os("ZDOTDIR")
         .or_else(|| std::env::var_os("HOME"))
@@ -352,7 +343,6 @@ fn zdotdir() -> Result<PathBuf, String> {
         .ok_or_else(|| "HOME is not set".to_string())
 }
 
-/// The dotfiles checkout: `$DOTFILES`, else `~/dotfiles`.
 pub fn default_root() -> Option<PathBuf> {
     std::env::var_os("DOTFILES")
         .map(PathBuf::from)

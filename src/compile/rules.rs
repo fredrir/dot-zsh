@@ -12,7 +12,6 @@ use crate::quote;
 use crate::script::{self, Script};
 use crate::state::State;
 
-/// Helper definitions the rules below reproduce; any other body is left to run.
 const HELPERS: &[(&str, u64)] = &[
     ("add_path", 0x2a20_51ac_049b_befa),
     ("add_plugin_path", 0xc225_d977_0b51_6305),
@@ -31,7 +30,6 @@ pub fn expected(name: &str) -> Option<u64> {
         .map(|(_, fingerprint)| *fingerprint)
 }
 
-/// Statements worth unrolling a loop for.
 pub fn folds(simple: &ZshSimple) -> bool {
     let words = walk::words(simple);
     match words.as_slice() {
@@ -126,8 +124,6 @@ impl Compiler {
         result
     }
 
-    /// Code generated at the current statement, reported as defined there,
-    /// nested definitions the compiler does not follow included.
     fn inline_generated(
         &mut self,
         script: &Script,
@@ -212,15 +208,12 @@ pub fn source(
     (text, false)
 }
 
-/// `source <(command)` for a listed command: its output, inlined.
 fn generated(compiler: &mut Compiler, inner: &str, rewrite: bool, cx: &Cx) -> Option<String> {
     let argv = substituted(compiler, inner)?;
     let script = output(compiler, &argv)?;
     compiler.inline_generated(&script, Mode::Plain, rewrite, cx)
 }
 
-/// `eval` of a command's output: a listed command's output inlined, or
-/// native code for an emulated command.
 pub fn eval(
     compiler: &mut Compiler,
     simple: &ZshSimple,
@@ -244,7 +237,6 @@ pub fn eval(
         return (None, false);
     }
     let text = output(compiler, &argv)
-        // A `return` in eval'd code leaves the caller, not the code.
         .filter(|script| walk::file_returns(&script.program.lists) == Some(0))
         .and_then(|script| {
             compiler.eval_parse = true;
@@ -253,7 +245,6 @@ pub fn eval(
     (text, false)
 }
 
-/// The arguments of a substituted command, when they are fixed.
 fn substituted(compiler: &Compiler, inner: &str) -> Option<Vec<String>> {
     let program = script::parse(inner).ok()?;
     let [list] = program.lists.as_slice() else {
@@ -266,7 +257,6 @@ fn substituted(compiler: &Compiler, inner: &str) -> Option<Vec<String>> {
     compiler.static_args(&walk::words(simple))
 }
 
-/// A listed command's output, parsed.
 fn output(compiler: &mut Compiler, argv: &[String]) -> Option<Script> {
     if !compiler.folder.applies(argv, &compiler.state) {
         return None;
@@ -281,7 +271,6 @@ fn output(compiler: &mut Compiler, argv: &[String]) -> Option<Script> {
     compiler.parse_generated(output).ok()
 }
 
-/// The command in `$(...)`, `"$(...)"` or backquotes, and whether it is quoted.
 fn substitution(arg: &str) -> Option<(&str, bool)> {
     let (arg, quoted) = match arg
         .strip_prefix('"')
@@ -322,17 +311,12 @@ fn emulated(compiler: &mut Compiler, simple: &ZshSimple, rewrite: bool) -> Optio
     rewrite.then_some(text)
 }
 
-/// Where a substitution runs, for expansions that depend on it.
 #[derive(Clone, Copy)]
 pub struct Place {
-    /// Build state holds each time it runs: outside function bodies and loops.
     pub current: bool,
-    /// Runs at top level, outside functions and deferred code.
     pub top_level: bool,
 }
 
-/// What `original`, a substitution of `inner`, prints, as native zsh, and
-/// the helper that code needs.
 pub fn substitute(
     compiler: &mut Compiler,
     inner: &str,
@@ -353,8 +337,6 @@ pub fn substitute(
     }
 }
 
-/// The native expansion for `original` when the command here prints what
-/// its native code makes.
 fn native_substitute(
     compiler: &mut Compiler,
     argv: &[String],
@@ -365,7 +347,6 @@ fn native_substitute(
     let state = match compiler.state.command(&argv[0]) {
         Some(Some(_)) => &compiler.state,
         Some(None) => return None,
-        // Global startup files run before the search path is known.
         None => {
             let path = std::env::var_os("PATH").unwrap_or_default();
             build_path = State::new(
@@ -390,8 +371,6 @@ fn native_substitute(
     Some(((substitute.expansion)(original), substitute.helper))
 }
 
-/// Builtins of zsh and its bundled modules, and reserved words: names
-/// `command -v` prints as they are.
 const SHELL_WORDS: &str = "\
     ! - . : [ [[ { } alias autoload bg bindkey break builtin bye cap case cd chdir chgrp chmod \
     chown clone command compadd comparguments compcall compctl compdescribe compfiles compgroups \
@@ -409,8 +388,6 @@ const SHELL_WORDS: &str = "\
     ztcp ztie zuntie";
 
 impl Compiler {
-    /// What `command -v name` prints, when that is a path on the tracked
-    /// search path: not a function, alias, builtin or reserved word.
     fn command_path(&self, name: &str) -> Option<String> {
         if name.contains('/')
             || !name.bytes().all(quote::is_plain)
@@ -425,7 +402,6 @@ impl Compiler {
             .map(str::to_string)
     }
 
-    /// Whether compiled code may define `name` as a function or alias.
     fn shadowed(&self, name: &str) -> bool {
         let names = self.ledger.units.iter().map(|unit| &unit.names);
         let defined = names
@@ -439,7 +415,6 @@ impl Compiler {
             })
     }
 
-    /// Whether `emulate` prints `zsh` here: no code before changed the emulation.
     fn emulation_is_zsh(&self) -> bool {
         !self.emulation_changed && !self.shadowed("emulate")
     }
@@ -502,8 +477,6 @@ pub fn cached_eval(
     (text, false)
 }
 
-/// `command rm -f FILE...`: runs `rm` only when one of the files is there;
-/// `rm -f` of none succeeds, as the guard does.
 pub fn remove(words: &[String], rewrite: bool) -> Option<String> {
     let [command, rm, flags, rest @ ..] = words else {
         return None;
@@ -527,8 +500,6 @@ pub fn remove(words: &[String], rewrite: bool) -> Option<String> {
     rewrite.then_some(text)
 }
 
-/// A word that expands alike as an argument and in `[[ ]]`, with no side
-/// effects: plain, or double-quoted with only parameter expansions inside.
 fn is_test_word(word: &str) -> bool {
     let plain = |byte: u8| quote::is_plain(byte) && byte != b'=';
     if !word.is_empty() && word.bytes().all(plain) {
@@ -660,7 +631,6 @@ fn evaluate(compiler: &mut Compiler, name: &str, values: &[String]) -> Option<St
     }
 }
 
-/// `add_plugins`: a standalone plugin file when one exists, else an oh-my-zsh plugin.
 fn plugins(compiler: &Compiler, specs: &[String]) -> Option<(Vec<String>, Vec<String>)> {
     let search = match compiler.state.var("zsh_plugin_path") {
         Var::Array(dirs) => dirs,

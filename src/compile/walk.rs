@@ -18,7 +18,6 @@ pub fn text(word: &str) -> String {
     untokenize_preserve_quotes(word)
 }
 
-/// The command a list runs when it is one plain pipeline stage.
 pub fn sole(list: &ZshList) -> Option<&ZshCommand> {
     if list.flags.async_ || list.sublist.next.is_some() || list.sublist.flags.not {
         return None;
@@ -48,7 +47,6 @@ fn pipes(list: &ZshList) -> Vec<&ZshPipe> {
     out
 }
 
-/// Every command in `lists`, with the loop depth it runs at; function bodies excluded.
 pub fn visit<'a>(lists: &'a [ZshList], depth: usize, out: &mut Vec<(usize, Visit<'a>)>) {
     for list in lists {
         for pipe in pipes(list) {
@@ -99,13 +97,10 @@ fn command<'a>(cmd: &'a ZshCommand, depth: usize, out: &mut Vec<(usize, Visit<'a
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Return {
-    /// Loop depth within the file; `None` inside a function body.
     pub depth: Option<usize>,
     pub argument: Option<String>,
 }
 
-/// Every `return` in source order; `None` when one sits where it cannot be
-/// rewritten, such as inside a subshell.
 pub fn returns(lists: &[ZshList]) -> Option<Vec<Return>> {
     let mut out = Vec::new();
     returns_in(lists, Some(0), &mut out)?;
@@ -183,7 +178,6 @@ fn contains_word(lists: &[ZshList], name: &str) -> bool {
     serde_json::to_string(lists).is_ok_and(|json| json.contains(&format!("\"{name}\"")))
 }
 
-/// Named functions `lists` define when run, outside other function bodies.
 pub fn function_names(lists: &[ZshList]) -> Vec<String> {
     let mut visits = Vec::new();
     visit(lists, 0, &mut visits);
@@ -199,7 +193,6 @@ pub fn function_names(lists: &[ZshList]) -> Vec<String> {
         .collect()
 }
 
-/// Whether `line` defines `name` as `function name`, where zsh expands no alias.
 pub fn defines_with_keyword(line: &str, name: &str) -> bool {
     let words: Vec<&str> = line.split_whitespace().collect();
     words
@@ -207,7 +200,6 @@ pub fn defines_with_keyword(line: &str, name: &str) -> bool {
         .any(|pair| pair[0] == "function" && pair[1].split(['(', '{']).next() == Some(name))
 }
 
-/// Function names declared at the start of lines, for code the parser rejects.
 pub fn declared_names(text: &str) -> Vec<String> {
     let is_name = |name: &str| {
         !name.is_empty()
@@ -241,10 +233,6 @@ pub fn contains_loop_control(lists: &[ZshList]) -> bool {
         .any(|word| contains_word(lists, word))
 }
 
-/// Functions whose only run is one call: `(definition, call)` statement
-/// indices where only definitions lie between a function's definition, a
-/// statement starting with its call, and its removal by `unset -f` or
-/// `unfunction`, and `source` names it nowhere else.
 pub fn single_calls(lists: &[ZshList], source: &str) -> Vec<(usize, usize)> {
     let next_run =
         |from: usize| (from..lists.len()).find(|&index| defined(&lists[index]).is_none());
@@ -290,7 +278,6 @@ fn defined(list: &ZshList) -> Option<&ZshFuncDef> {
     }
 }
 
-/// The command a statement runs first, outside a pipeline.
 fn first_command(list: &ZshList) -> Option<String> {
     let pipe = &list.sublist.pipe;
     match &pipe.cmd {
@@ -303,8 +290,6 @@ fn first_command(list: &ZshList) -> Option<String> {
     }
 }
 
-/// How often a statement removing function `name` names it; `None` when it
-/// does not remove it.
 fn removal_mentions(list: &ZshList, name: &str) -> Option<usize> {
     let simple = sole_simple(list).filter(|simple| simple.assigns.is_empty())?;
     let words = words(simple);
@@ -336,7 +321,6 @@ fn removal_mentions(list: &ZshList, name: &str) -> Option<usize> {
         .then(|| words.iter().map(|word| word.matches(name).count()).sum())
 }
 
-/// Names a statement may assign, for constructs the compiler does not model.
 pub fn assigned(lists: &[ZshList]) -> Vec<String> {
     let mut visits = Vec::new();
     visit(lists, 0, &mut visits);
@@ -374,8 +358,6 @@ pub const DECLARATIONS: &[&str] = &[
     "typeset", "local", "declare", "export", "readonly", "integer", "float",
 ];
 
-/// `$+commands[name]` or `${+commands[name]}`, maybe negated with `!`: the
-/// command name and whether the test is negated.
 pub fn command_test(expr: &str) -> Option<(&str, bool)> {
     let expr = expr.trim();
     let (expr, negated) = match expr.strip_prefix('!') {
@@ -396,7 +378,6 @@ pub fn command_test(expr: &str) -> Option<(&str, bool)> {
     plain.then_some((name, negated))
 }
 
-/// The command a simple command runs, past `builtin` and quotes.
 fn command_words(simple: &ZshSimple) -> Vec<String> {
     let words: Vec<String> = words(simple)
         .iter()
@@ -408,7 +389,6 @@ fn command_words(simple: &ZshSimple) -> Vec<String> {
     }
 }
 
-/// Whether a simple command may leave an emulation other than zsh in effect.
 pub fn sets_emulation(simple: &ZshSimple, in_function: bool) -> bool {
     match command_words(simple).split_first() {
         Some((name, args)) if name == "emulate" => changes_emulation(args, in_function),
@@ -417,8 +397,6 @@ pub fn sets_emulation(simple: &ZshSimple, in_function: bool) -> bool {
     }
 }
 
-/// Whether `emulate ARGS` leaves an emulation other than zsh in effect; `-L`
-/// restores it when the function running it returns.
 fn changes_emulation(args: &[String], in_function: bool) -> bool {
     let local = args
         .iter()
@@ -441,7 +419,6 @@ fn changes_emulation(args: &[String], in_function: bool) -> bool {
     mode.is_some_and(|mode| mode != "zsh") && !command && !(local && in_function)
 }
 
-/// Whether running `lists`, or a function they define, may change the emulation.
 pub fn changes_emulation_in(lists: &[ZshList], in_function: bool) -> bool {
     let mut visits = Vec::new();
     visit(lists, 0, &mut visits);
@@ -452,8 +429,6 @@ pub fn changes_emulation_in(lists: &[ZshList], in_function: bool) -> bool {
     })
 }
 
-/// Whether running `lists` makes the options it sets revert when the
-/// function running it returns.
 pub fn sets_local_options(lists: &[ZshList]) -> bool {
     let mut visits = Vec::new();
     visit(lists, 0, &mut visits);
@@ -471,7 +446,6 @@ pub fn sets_local_options(lists: &[ZshList]) -> bool {
     })
 }
 
-/// Whether running `lists` may change an option, outside nested function bodies.
 pub fn sets_options(lists: &[ZshList]) -> bool {
     let mut visits = Vec::new();
     visit(lists, 0, &mut visits);
@@ -489,8 +463,6 @@ pub fn sets_options(lists: &[ZshList]) -> bool {
     })
 }
 
-/// Whether `list`, the first statement of some code, reads the status the
-/// command before it left: `$?`, `$status`, or a bare `return` or `exit`.
 pub fn reads_status(list: &ZshList) -> bool {
     let bare = sole_simple(list).is_some_and(|simple| {
         simple.redirs.is_empty()
@@ -502,7 +474,6 @@ pub fn reads_status(list: &ZshList) -> bool {
         .any(|read| text.contains(read))
 }
 
-/// The words of `lists` outside function bodies, as written.
 pub fn top_level_text(lists: &[ZshList]) -> String {
     fn collect(value: &Value, out: &mut String) {
         match value {
@@ -530,8 +501,6 @@ pub fn top_level_text(lists: &[ZshList]) -> String {
     out
 }
 
-/// `lists` with each simple command in a function body that `replace` maps
-/// replaced by the command it maps to.
 pub fn replace_in_functions(
     lists: &[ZshList],
     replace: &dyn Fn(&ZshSimple) -> Option<ZshCommand>,
@@ -575,7 +544,6 @@ pub fn for_words(list: &ForList) -> Option<Vec<String>> {
     }
 }
 
-/// Stable identity of statements, insensitive to layout and comments.
 pub fn fingerprint_lists(lists: &[ZshList]) -> u64 {
     let mut value = serde_json::to_value(lists).unwrap_or_default();
     strip_positions(&mut value);
@@ -584,7 +552,6 @@ pub fn fingerprint_lists(lists: &[ZshList]) -> u64 {
     crate::script::hash(&canonical)
 }
 
-/// Stable identity of a function body, insensitive to layout and comments.
 pub fn fingerprint(node: &ZshFuncDef) -> u64 {
     let mut value = serde_json::to_value(&node.body).unwrap_or_default();
     strip_positions(&mut value);
@@ -593,7 +560,6 @@ pub fn fingerprint(node: &ZshFuncDef) -> u64 {
     crate::script::hash(&canonical)
 }
 
-/// JSON with sorted keys, whatever map order serde_json was built with.
 fn write_canonical(value: &serde_json::Value, out: &mut String) {
     match value {
         serde_json::Value::Object(map) => {

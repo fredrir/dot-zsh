@@ -37,18 +37,14 @@ impl Folder {
             .any(|allowed| allowed[0] == name && allowed[1..] == *args)
     }
 
-    /// A listed command installed on this host; folds of anything else are skipped.
     pub fn applies(&self, argv: &[String], state: &State) -> bool {
         self.allows(argv) && matches!(state.command(&argv[0]), Some(Some(_)))
     }
 
-    /// Standard output of `argv`, found on the build-time search path; a
-    /// listed command's output is kept between builds.
     pub fn run(&mut self, argv: &[String], state: &State) -> Result<String, String> {
         self.output(argv, state, self.allows(argv))
     }
 
-    /// `run`, keeping the output between builds as `cached_eval` keeps it between shells.
     pub fn run_cached(&mut self, argv: &[String], state: &State) -> Result<String, String> {
         self.output(argv, state, true)
     }
@@ -80,7 +76,6 @@ impl Folder {
     }
 }
 
-/// Folded values, emitted once as globals ahead of the bundle.
 #[derive(Default)]
 pub struct Constants {
     values: Vec<String>,

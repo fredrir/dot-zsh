@@ -10,7 +10,6 @@ use std::process::{Command, ExitStatus};
 
 use tempfile::TempDir;
 
-/// The `defer` and helpers a config is expected to define, as fixtures source them.
 pub const UTILS: &str = include_str!("../fixtures/utils.zsh");
 
 pub struct Bin(Command);
@@ -86,7 +85,6 @@ impl Ran {
     }
 }
 
-/// A scratch directory holding `(path, contents)`; a path ending in `/` is a directory.
 pub fn tree_pairs(entries: &[(&str, &str)]) -> TempDir {
     let root = tempfile::tempdir().unwrap();
     for (path, contents) in entries {

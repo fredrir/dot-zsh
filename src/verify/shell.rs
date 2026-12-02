@@ -19,13 +19,10 @@ use pty_process::blocking::{Command, Pty, open};
 
 use crate::quote;
 
-/// How long a shell may take to reach its first prompt and dump.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Startup files the scratch `ZDOTDIR` links to their copies in `~`.
 const LINKED: &[&str] = &[".zshenv", ".zprofile", ".zlogin", ".zlogout", ".zkbd"];
 
-/// What a terminal hands a new login shell, taken from the caller.
 const TERMINAL: &[&str] = &[
     "HOME",
     "USER",
@@ -52,14 +49,10 @@ const TERMINAL: &[&str] = &[
 
 const TERMINAL_PREFIXES: &[&str] = &["LC_", "WEZTERM_"];
 
-/// A request startup acts on with `cd`, and a dump path compinit would rewrite.
 const WITHHELD: &[&str] = &["WEZTERM_GO_TO", "ZSH_COMPDUMP", "PATH"];
 
-/// The search path launchd gives a terminal on macOS.
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
-/// The environment of both shells: the caller's terminal variables and the
-/// config's ambient ones, which the build read from the same place.
 pub fn environment(ambient: &[String]) -> BTreeMap<OsString, OsString> {
     let mut env: BTreeMap<OsString, OsString> = std::env::vars_os()
         .filter(|(name, _)| {
@@ -80,12 +73,8 @@ pub fn environment(ambient: &[String]) -> BTreeMap<OsString, OsString> {
     env
 }
 
-/// Which startup `~/.zshrc` takes.
 pub enum Startup<'a> {
-    /// The bundle; its completion directories, loaded before the dump, and
-    /// the bundle to source in place of `~/.zshrc`, if any.
     Bundle(&'a [String], Option<&'a Path>),
-    /// The sources, through `DOT_ZSH_SKIP=1`.
     Sources,
 }
 
@@ -98,8 +87,6 @@ impl Startup<'_> {
     }
 }
 
-/// Starts zsh in `scratch` with `hook` and returns what the hook dumps; kills
-/// the shell if it has not exited within `timeout`.
 pub fn run(
     zsh: &Path,
     scratch: &Path,
@@ -154,7 +141,6 @@ pub fn run(
     }
 }
 
-/// A fresh `ZDOTDIR` and hook for `startup`; the dump goes to `scratch/dump`.
 fn prepare(
     scratch: &Path,
     env: &BTreeMap<OsString, OsString>,
@@ -213,7 +199,6 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|error| format!("write {}: {error}", path.display()))
 }
 
-/// Reads what the shell printed, so it never blocks on a full terminal.
 fn drain(pty: &Pty) -> std::io::Result<()> {
     let mut descriptors = [PollFd::new(pty.as_fd(), PollFlags::POLLIN)];
     let _ = poll(&mut descriptors, PollTimeout::from(50_u16));

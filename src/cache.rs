@@ -1,6 +1,5 @@
 //! Command output kept between builds. Like `cached_eval`'s runtime cache,
 //! an entry holds until the program changes, and also until its search path does.
-//! A script's entry also ends with a new commit in the git checkout holding it.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -20,18 +19,14 @@ pub const FILE: &str = "commands.json";
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Key {
     argv: Vec<String>,
-    /// The program with symlinks resolved, so an upgrade changes the key.
     program: PathBuf,
     modified: (u64, u32),
     size: u64,
-    /// For a script, the commit of the git checkout holding it.
     revision: Option<String>,
-    /// `PATH` as passed to the program; `None` when inherited.
     path: Option<String>,
 }
 
 impl Key {
-    /// `None` when a change could go unseen, as for a script outside a git checkout.
     pub fn new(argv: &[String], program: &Path, path: Option<&OsStr>) -> Option<Self> {
         let program = fs::canonicalize(program).ok()?;
         let meta = fs::metadata(&program).ok()?;
@@ -59,7 +54,6 @@ fn is_script(program: &Path) -> bool {
         .is_ok_and(|()| magic == *b"#!")
 }
 
-/// A command's output, or why it failed.
 pub type Outcome = Result<String, String>;
 
 #[derive(Serialize, Deserialize)]
@@ -76,7 +70,6 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// The entries at `path`; none when it is missing or unreadable.
     pub fn load(path: PathBuf) -> Self {
         let stored = fs::read(&path)
             .ok()
@@ -95,8 +88,6 @@ impl Cache {
         }
     }
 
-    /// The outcome stored for `key`, else `run`'s; an `Err` from `run` is
-    /// worth retrying and is not kept.
     pub fn get_or_run(
         &mut self,
         key: Option<Key>,
@@ -115,7 +106,6 @@ impl Cache {
         outcome
     }
 
-    /// Keeps the entries this build used; returns whether the file changed.
     pub fn save(&self) -> Result<bool, String> {
         let Some(path) = &self.path else {
             return Ok(false);
@@ -138,7 +128,6 @@ impl Cache {
     }
 }
 
-/// Runs `program` as `argv`, with `PATH` set to `path` when given.
 pub fn run(
     argv: &[String],
     program: &Path,

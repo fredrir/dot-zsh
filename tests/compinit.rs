@@ -8,7 +8,6 @@ mod support;
 
 use support::{Bin, Ran, tree_pairs};
 
-/// oh-my-zsh's completion setup, verbatim from oh-my-zsh.sh.
 const SECTION: &str = r##"# Check whether the zcompdump file carries the current OMZ metadata lines
 _omz_compdump_has_metadata() {
   local -a lines
@@ -97,7 +96,6 @@ fn build(root: &Path) -> Ran {
         .run()
 }
 
-/// The completion a command gets, and how many audits have run so far.
 fn startup(root: &Path, bundle: bool) -> (String, usize) {
     let mut command = Bin::new("zsh")
         .args([

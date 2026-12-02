@@ -1,12 +1,9 @@
-# Sourced after ~/.zshrc by dot-zsh, aliases off: wraps zsh-autosuggestions' first binding,
-# dumps what it changed as NUL-separated table, name, value records, then kills the shell.
 HISTFILE=@HISTFILE@
 
 __dzc_record() {
   builtin print -rn -- "$1"$'\0'"${2//$'\0'/\\0}"$'\0'"${3//$'\0'/\\0}"$'\0'
 }
 
-# Global parameters by name, as type and value, into the association named $1
 __dzc_snapshot() {
   local __dzc_name __dzc_type __dzc_value
   local -A __dzc_table
@@ -29,7 +26,6 @@ __dzc_capture() {
   local __dzc_key=$REPLY
   local -A __dzc_functions=("${(@kv)functions}") __dzc_widgets=("${(@kv)widgets}")
   local -A __dzc_before __dzc_after
-  # Reading a parameter can load the module behind it; the second pass sees it loaded
   __dzc_snapshot __dzc_before
   __dzc_before=()
   __dzc_snapshot __dzc_before
@@ -81,7 +77,6 @@ elif (( $+functions[defer] )); then
   defer __dzc_install
 fi
 
-# Once the queue is empty without the binding having run
 __dzc_ready() {
   (( $#_defer_queue )) && return
   builtin zle -F $1

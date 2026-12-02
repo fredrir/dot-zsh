@@ -5,7 +5,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-/// Words that are reserved in command position; never expanded by the build.
 const RESERVED: &[&str] = &[
     "!",
     "[[",
@@ -40,7 +39,6 @@ const RESERVED: &[&str] = &[
     "typeset",
 ];
 
-/// Reserved words after which zsh still reads a command name.
 const COMMAND_NEXT: &[&str] = &[
     "!",
     "{",
@@ -59,15 +57,8 @@ const COMMAND_NEXT: &[&str] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
-    Known {
-        text: String,
-        global: bool,
-    },
-    /// Set to an unknown value, or not known on every path; global or
-    /// not, when every path agrees.
-    Unknown {
-        global: Option<bool>,
-    },
+    Known { text: String, global: bool },
+    Unknown { global: Option<bool> },
 }
 
 impl Entry {
@@ -79,15 +70,11 @@ impl Entry {
     }
 }
 
-/// Aliases on every path here; a name absent from both tables is no alias.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
-    /// Regular and global aliases, which share one namespace.
     names: BTreeMap<String, Entry>,
     suffixes: BTreeMap<String, Entry>,
-    /// Code the build does not follow may have set any alias.
     any: bool,
-    /// The `aliases` option; `None` when unknown.
     pub option: Option<bool>,
 }
 
@@ -131,7 +118,6 @@ impl Table {
         };
     }
 
-    /// `unalias -a`, or `unalias -m` with names known only by pattern.
     pub fn remove_where(&mut self, suffix: bool, matches: impl Fn(&str) -> bool) {
         let table = if suffix {
             &mut self.suffixes
@@ -141,7 +127,6 @@ impl Table {
         table.retain(|name, _| !matches(name));
     }
 
-    /// An alias that code may have removed: unknown when it was one.
     pub fn maybe_remove(&mut self, suffix: bool, name: &str) {
         let table = if suffix {
             &mut self.suffixes
@@ -155,7 +140,6 @@ impl Table {
         }
     }
 
-    /// An alias set by code the build does not follow.
     pub fn forget(&mut self, name: &str) {
         self.names
             .insert(name.to_string(), Entry::Unknown { global: None });
@@ -163,12 +147,10 @@ impl Table {
             .insert(name.to_string(), Entry::Unknown { global: None });
     }
 
-    /// Any alias may have been set or removed.
     pub fn forget_all(&mut self) {
         self.any = true;
     }
 
-    /// What holds on both paths.
     pub fn merge(&mut self, other: &Table) {
         merge_entries(&mut self.names, &other.names);
         merge_entries(&mut self.suffixes, &other.suffixes);
@@ -178,7 +160,6 @@ impl Table {
         }
     }
 
-    /// What code changed from `before` to `after`, done here as well.
     pub fn apply(&mut self, before: &Table, after: &Table) {
         apply_entries(&mut self.names, &before.names, &after.names);
         apply_entries(&mut self.suffixes, &before.suffixes, &after.suffixes);
@@ -188,8 +169,6 @@ impl Table {
         }
     }
 
-    /// Known aliases as `alias` commands zsh reads back; unknown ones as a
-    /// global alias to `marker`, so expanding one shows.
     pub fn definitions(&self, marker: &str) -> String {
         let mut out = String::new();
         for (name, entry) in &self.names {
@@ -225,8 +204,6 @@ impl Table {
     }
 }
 
-/// A name that is an alias on one path only keeps the kind it has there,
-/// as no path expands it elsewhere.
 fn merge_entries(left: &mut BTreeMap<String, Entry>, right: &BTreeMap<String, Entry>) {
     let names: BTreeSet<String> = left.keys().chain(right.keys()).cloned().collect();
     for name in names {
@@ -262,8 +239,6 @@ fn apply_entries(
     }
 }
 
-/// Alias names that may be set when zsh parses the bundle body, which it
-/// reads in one piece as text: those set before the body runs.
 #[derive(Debug, Clone, Default)]
 pub struct Seen {
     regular: BTreeSet<String>,
@@ -273,7 +248,6 @@ pub struct Seen {
 }
 
 impl Seen {
-    /// The names that may be aliases with `table` in effect.
     pub fn from_table(table: &Table) -> Self {
         let mut seen = Seen {
             any: table.any,
@@ -308,7 +282,6 @@ impl Seen {
         set.insert(name.to_string());
     }
 
-    /// Each name as an alias of its kind to `marker`, so expanding one shows.
     pub fn definitions(&self, marker: &str) -> String {
         let line = |flag: &str, name: &str| {
             format!(
@@ -334,21 +307,14 @@ impl Seen {
     }
 }
 
-/// A word of a statement, where zsh could expand an alias in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Word {
     pub range: Range<usize>,
-    /// Where zsh reads a command name.
     pub command: bool,
-    /// Unquoted and without expansions: what an alias name can match.
     pub plain: bool,
-    /// Names a function as `name()`, which zsh expands as a command name.
     pub function: bool,
 }
 
-/// The words of `text` that are no assignment, function name, reserved word
-/// or part of a substitution zsh parses when it runs; `None` for syntax this
-/// reader does not follow.
 pub fn words(text: &str) -> Option<Vec<Word>> {
     let mut lexer = Lexer {
         bytes: text.as_bytes(),
@@ -364,7 +330,6 @@ pub fn words(text: &str) -> Option<Vec<Word>> {
     Some(lexer.words)
 }
 
-/// The words of an alias value that is one simple command of plain words.
 fn value_words(text: &str) -> Option<Vec<Word>> {
     let mut lexer = Lexer {
         bytes: text.as_bytes(),
@@ -383,21 +348,12 @@ fn value_words(text: &str) -> Option<Vec<Word>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Normal,
-    /// Inside `[[ ]]`.
     Cond,
-    /// After `for`, `foreach` or `select`, before `in`, `(` or a separator.
     LoopNames,
-    /// A loop's words, up to a separator or `)`.
-    LoopWords {
-        paren: bool,
-    },
-    /// After `case`: its word, then `in`.
+    LoopWords { paren: bool },
     CaseWord,
-    /// A `case` pattern, up to `)`.
     Pattern,
-    /// After `function`: names, up to `{` or `()`.
     FunctionNames,
-    /// After `repeat`: the count.
     Count,
 }
 
@@ -407,10 +363,8 @@ struct Lexer<'a> {
     words: Vec<Word>,
     command: bool,
     mode: Mode,
-    /// `case` statements open around the cursor.
     cases: usize,
     heredocs: Vec<(Vec<u8>, bool)>,
-    /// Only one command of plain words and arguments so far.
     simple: bool,
 }
 
@@ -551,7 +505,6 @@ impl Lexer<'_> {
         while matches!(self.peek(0), Some(b'<' | b'>' | b'&' | b'|' | b'!' | b'-')) {
             self.pos += 1;
         }
-        // `<&-` and `>&-` close a descriptor and take no word
         if self.bytes[..self.pos].ends_with(b"&-") {
             return Some(());
         }
@@ -667,7 +620,6 @@ impl Lexer<'_> {
             }
             Mode::Normal | Mode::Cond => {}
         }
-        // zsh closes a brace group at `}` in any position
         if plain && name == "}" {
             self.simple = false;
             self.command = false;
@@ -725,7 +677,6 @@ impl Lexer<'_> {
         }
     }
 
-    /// Skips `()` after a function name, blanks allowed before it.
     fn skip_parens(&mut self) -> bool {
         let mut at = self.pos;
         while matches!(self.bytes.get(at), Some(b' ' | b'\t')) {
@@ -739,7 +690,6 @@ impl Lexer<'_> {
     }
 }
 
-/// `NAME=`, `NAME+=` or `NAME[...]=` at the start of a word.
 fn assignment(text: &[u8]) -> bool {
     let name = text
         .iter()
@@ -758,8 +708,6 @@ fn assignment(text: &[u8]) -> bool {
     rest.starts_with(b"=") || rest.starts_with(b"+=")
 }
 
-/// The end of the word at `start`, and whether it is plain text; `None` when
-/// a quote or substitution does not close.
 fn word_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
     let mut pos = start;
     let mut plain = true;
@@ -809,7 +757,6 @@ fn word_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
     Some((end, plain && (!special || reserved)))
 }
 
-/// The end of the parenthesized text opening at `open`.
 fn balanced(bytes: &[u8], open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut pos = open;
@@ -908,8 +855,6 @@ fn dollar(bytes: &[u8], at: usize) -> Option<usize> {
     }
 }
 
-/// One alias expansion of a word: its replacement as zsh reads it and as
-/// the bundle spells it, quoted against a second expansion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edit {
     pub range: Range<usize>,
@@ -933,7 +878,6 @@ impl Edit {
     }
 }
 
-/// Why a statement's aliases are left as they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Left {
     pub name: String,
@@ -946,7 +890,6 @@ struct Position {
     eligible: bool,
 }
 
-/// Whether a plain word of `text` names an alias here or one set before.
 pub fn mentioned(text: &str, words: &[Word], table: &Table, seen: &Seen) -> bool {
     table.any
         || seen.any
@@ -962,8 +905,6 @@ pub fn mentioned(text: &str, words: &[Word], table: &Table, seen: &Seen) -> bool
         })
 }
 
-/// Whether any alias name appears in `text` at all, for text the word
-/// reader does not follow.
 pub fn mentioned_anywhere(text: &str, table: &Table, seen: &Seen) -> bool {
     table.any
         || seen.any
@@ -976,7 +917,6 @@ pub fn mentioned_anywhere(text: &str, table: &Table, seen: &Seen) -> bool {
 }
 
 impl Table {
-    /// `definitions`, and the option when it is off.
     pub fn parse_definitions(&self, marker: &str) -> String {
         let mut out = self.definitions(marker);
         if self.option == Some(false) {
@@ -986,8 +926,6 @@ impl Table {
     }
 }
 
-/// The expansions zsh makes in `text`, statements it parses at once with
-/// the aliases in `table`, and the words to quote against `seen`.
 pub fn plan(text: &str, words: &[Word], table: &Table, seen: &Seen) -> Result<Vec<Edit>, Left> {
     let mut edits = Vec::new();
     let mut eligible = false;
@@ -1030,8 +968,6 @@ pub fn plan(text: &str, words: &[Word], table: &Table, seen: &Seen) -> Result<Ve
     Ok(edits)
 }
 
-/// The expansion of `name` here, as zsh reads it, as quoted, and whether
-/// the next word may expand too.
 fn expand(
     name: &str,
     position: Position,
@@ -1150,7 +1086,6 @@ fn expand(
     Ok(Some((expanded, protected, trailing)))
 }
 
-/// Whether a bundle read as text could expand `name` here.
 fn guarded(name: &str, position: Position, seen: &Seen) -> bool {
     let suffix = name
         .rfind('.')
@@ -1161,7 +1096,6 @@ fn guarded(name: &str, position: Position, seen: &Seen) -> bool {
         || (position.command && suffix.is_some_and(|suffix| seen.suffixes.contains(suffix)))
 }
 
-/// `text` with each edit's replacement, `expanded` or `protected`.
 pub fn apply(text: &str, edits: &[Edit], protected: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;

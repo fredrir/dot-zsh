@@ -13,7 +13,6 @@ use similar::TextDiff;
 
 const PROGRAM: &str = "dot-zsh";
 
-/// Characters of each value `verify` shows.
 const EXCERPT: usize = 60;
 
 #[derive(Parser)]
@@ -23,19 +22,15 @@ const EXCERPT: usize = 60;
     max_term_width = 100
 )]
 struct Cli {
-    /// Show whether the bundle would change without writing it
     #[arg(short = 'n', long)]
     dry_run: bool,
 
-    /// Root holding config/zsh/build.toml [default: $DOTFILES, then ~/dotfiles]
     #[arg(long, global = true, value_hint = ValueHint::DirPath)]
     root: Option<PathBuf>,
 
-    /// Print the results as JSON
     #[arg(long)]
     json: bool,
 
-    /// Print shell completions
     #[arg(long, value_name = "SHELL", exclusive = true)]
     completions: Option<Shell>,
 
@@ -45,22 +40,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Print where bundled shell functions were defined
     Where {
         #[arg(required = true)]
         names: Vec<String>,
     },
-    /// Compare a shell started from the bundle with one started from the sources
     Verify {
-        /// Show differing values in full
         #[arg(short, long)]
         verbose: bool,
 
-        /// Source the bundle in place of ~/.zshrc
         #[arg(short, long)]
         direct: bool,
 
-        /// Print the results as JSON
         #[arg(long, conflicts_with = "verbose")]
         json: bool,
     },

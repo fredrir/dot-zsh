@@ -95,7 +95,6 @@ fn subshells_around_double_parens_are_respelled_with_a_space() {
     assert_eq!(respace("(((a + 1) * 2)) && :\n"), None);
 }
 
-/// The else body of the `if` that `text` starts with.
 fn else_body(text: &str) -> Vec<ZshList> {
     let program = parse(text).unwrap();
     let ZshCommand::If(node) = &program.lists[0].sublist.pipe.cmd else {
@@ -148,7 +147,6 @@ fn statements_around_an_else_block_keep_their_lines() {
     assert_eq!(owned(text), vec![Some((1, 5)), Some((6, 6))]);
 }
 
-/// The kind of each statement in the then and else bodies of the `if` in `list`.
 fn arms(list: &ZshList) -> (Vec<&'static str>, Vec<&'static str>) {
     let ZshCommand::If(node) = &list.sublist.pipe.cmd else {
         panic!("if expected");

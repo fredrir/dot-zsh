@@ -3,8 +3,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The git directory of the checkout holding `path`; `None` outside one, or
-/// when the nearest `.git` is a file, as in a linked worktree or submodule.
 pub fn dir(path: &Path) -> Option<PathBuf> {
     let git = path
         .ancestors()
@@ -13,7 +11,6 @@ pub fn dir(path: &Path) -> Option<PathBuf> {
     git.is_dir().then_some(git)
 }
 
-/// The commit `HEAD` names in the git directory `git`.
 pub fn revision(git: &Path) -> Option<String> {
     let head = fs::read_to_string(git.join("HEAD")).ok()?;
     let head = head.trim();

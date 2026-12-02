@@ -11,7 +11,6 @@ use support::{Bin, Ran, executable, tree_pairs};
 const ENVTOOL: &str =
     "#!/bin/sh\necho envtool >> \"$PROBE_LOG\"\nprintf 'export TOOL_HOME=/tool\\ntool_seen=1\\n'\n";
 
-/// zsh's startup order, with the global files in `sys` and `$0` naming the shell.
 const DRIVER: &str = r#"setopt no_function_argzero
 source zsh/env.zsh
 if [[ -o login ]]; then
@@ -123,7 +122,6 @@ fn guard(root: &Path) -> std::path::PathBuf {
     root.join(".cache/build/zshrc.rcs.zsh")
 }
 
-/// Waits out the background `zcompile`, so a rebuild is newer than its wordcode.
 fn settle_wordcode(root: &Path) {
     let wordcode = root.join(".cache/build/zshrc.zsh.zwc");
     for _ in 0..50 {
@@ -262,7 +260,6 @@ fn append(path: &Path, text: &str) {
     fs::write(path, current + text).unwrap();
 }
 
-/// `same` with the bundle read as text, its wordcode gone.
 fn same_as_text(root: &Path, flags: &str) -> String {
     let _ = fs::remove_file(root.join(".cache/build/zshrc.zsh.zwc"));
     same(root, flags, &[])

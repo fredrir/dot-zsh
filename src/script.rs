@@ -1,8 +1,4 @@
 //! Parsed source text, and the line ranges each statement owns.
-//!
-//! The parser records the starting line of every pipeline but no byte spans,
-//! so a statement owns the lines that, parsed alone, reproduce exactly that
-//! statement. Edits are only ever applied to owned lines.
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -54,7 +50,6 @@ impl Script {
         self.line_starts.len()
     }
 
-    /// Byte range of 1-based, inclusive lines, including the final newline.
     pub fn byte_range(&self, lines: &RangeInclusive<usize>) -> std::ops::Range<usize> {
         let start = self.line_starts[lines.start() - 1];
         let end = self
@@ -69,8 +64,6 @@ impl Script {
         &self.text[self.byte_range(lines)]
     }
 
-    /// Owned line ranges for `lists`, which end by line `last`; statements
-    /// sharing lines form one segment.
     pub fn segments(&self, lists: &[ZshList], last: usize) -> Vec<Option<Segment>> {
         let starts: Vec<usize> = lists.iter().map(start_line).collect();
         let mut segments = Vec::new();
@@ -132,29 +125,21 @@ pub fn start_line(list: &ZshList) -> usize {
     list.sublist.pipe.lineno.max(1) as usize
 }
 
-/// The parser names anonymous functions from a process-wide counter.
 pub const ANONYMOUS: &str = "_zshrs_anon_";
 
-/// Statements that may share lines with the one before them.
 const MAX_JOINED: usize = 4;
 
 thread_local! {
     static QUIET: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Parses complete input only, as written or else read around the parser's misreadings.
 pub fn parse(text: &str) -> Result<ZshProgram, String> {
     parse_either(text).map(|(program, _)| program)
 }
 
-/// What the parser needed to read a text as zsh does.
 #[derive(Clone, Copy, Default)]
 struct Reading {
-    /// The parser lexes a line inside `name=(...)` from command position, so
-    /// a reserved word or `name=` there ends the array; line continuations don't.
     joined: bool,
-    /// The parser reads `else {` as the brace form, which zsh only takes
-    /// after `if ... {`; a command marked in between keeps `{` in the body.
     else_blocks: bool,
 }
 
@@ -173,7 +158,6 @@ const READINGS: [Reading; 3] = [
     },
 ];
 
-/// Stands between `else` and a `{` block while the parser reads them.
 const ELSE_MARK: &str = "__dz_else";
 
 fn parse_either(text: &str) -> Result<(ZshProgram, Reading), String> {
@@ -203,21 +187,14 @@ fn parse_as(text: &str, reading: Reading) -> Result<ZshProgram, String> {
     }
 }
 
-/// Ambiguous `else`s past which only marking all or none of them is tried.
 const MAX_UNSURE: usize = 8;
 
-/// Where an `else` in reserved-word position stands.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ElseAfter {
-    /// First on its line or after `;`, where zsh reads only the then form.
     Separator,
-    /// Right after `}` on its line: the brace form, or a then body ending in a block.
     Brace,
 }
 
-/// `text` parsed with `ELSE_MARK` after each then-form `else` a `{` block
-/// follows, then without the marks; an `else` right after `}` is marked as
-/// its `if` reads, then as the parser needs, fewest marks first.
 fn parse_else_blocks(text: &str) -> Option<ZshProgram> {
     let bytes = text.as_bytes();
     let reserved: Vec<(&str, usize)> = scan(text)
@@ -263,7 +240,6 @@ fn parse_else_blocks(text: &str) -> Option<ZshProgram> {
         })
 }
 
-/// `text` parsed with `ELSE_MARK` after each of `ends`, then without the marks.
 fn parse_marked(text: &str, ends: &[usize]) -> Option<ZshProgram> {
     if ends.is_empty() {
         return None;
@@ -281,8 +257,6 @@ fn parse_marked(text: &str, ends: &[usize]) -> Option<ZshProgram> {
     unmark(program, &mark, ends.len())
 }
 
-/// The `else` at `start` by what precedes it on its line; `None` when it is a word
-/// after others, not the reserved word.
 fn else_after(bytes: &[u8], start: usize) -> Option<ElseAfter> {
     match bytes[..start]
         .iter()
@@ -295,8 +269,6 @@ fn else_after(bytes: &[u8], start: usize) -> Option<ElseAfter> {
     }
 }
 
-/// Whether a word at `start` may be a reserved word: first on its line, after
-/// an operator or brace, or after a reserved word that a command follows.
 fn command_position(bytes: &[u8], start: usize) -> bool {
     let before = bytes[..start]
         .iter()
@@ -320,8 +292,6 @@ fn command_position(bytes: &[u8], start: usize) -> bool {
     )
 }
 
-/// Whether the `if` an `else` after `reserved` belongs to took `then`: a
-/// `then` before that `if`, walking back past whole nested `if ... fi`s.
 fn takes_then(reserved: &[(&str, usize)]) -> bool {
     let mut depth = 0usize;
     for &(word, _) in reserved.iter().rev() {
@@ -336,8 +306,6 @@ fn takes_then(reserved: &[(&str, usize)]) -> bool {
     false
 }
 
-/// Which of `count` ambiguous `else`s to mark, per attempt: fewest marks first,
-/// or past `MAX_UNSURE` none and then all.
 fn mark_choices(count: usize) -> Vec<Vec<bool>> {
     if count > MAX_UNSURE {
         return vec![vec![false; count], vec![true; count]];
@@ -350,7 +318,6 @@ fn mark_choices(count: usize) -> Vec<Vec<bool>> {
         .collect()
 }
 
-/// Whether a `{` token follows `end` past blanks, separators and comments.
 fn opens_block(bytes: &[u8], end: usize) -> bool {
     let mut position = end;
     while let Some(byte) = bytes.get(position) {
@@ -372,7 +339,6 @@ fn opens_block(bytes: &[u8], end: usize) -> bool {
     false
 }
 
-/// `program` without its `marks` mark commands, each the first of a body.
 fn unmark(program: ZshProgram, mark: &str, marks: usize) -> Option<ZshProgram> {
     fn walk(value: &mut Value, mark: &str, removed: &mut usize) {
         match value {
@@ -407,7 +373,6 @@ fn unmark(program: ZshProgram, mark: &str, marks: usize) -> Option<ZshProgram> {
     serde_json::from_value(value).ok()
 }
 
-/// Same lines and array elements; zsh reads ` \<newline>` there as a newline.
 fn join_array_lines(text: &str) -> Cow<'_, str> {
     let newlines = scan(text).array_newlines;
     if newlines.is_empty() {
@@ -424,8 +389,6 @@ fn join_array_lines(text: &str) -> Cow<'_, str> {
     Cow::Owned(joined)
 }
 
-/// The parser accepts unterminated constructs, so a sentinel command must
-/// still parse as its own final statement.
 fn parse_complete(text: &str) -> Result<ZshProgram, String> {
     let mut program = parse_raw(&format!("{text}\n:\n"))?;
     let sentinel = program
@@ -439,7 +402,6 @@ fn parse_complete(text: &str) -> Result<ZshProgram, String> {
     }
 }
 
-/// Whether `list` is the command `word` alone.
 fn sole_word(list: &ZshList, word: &str) -> bool {
     !list.flags.async_
         && list.sublist.next.is_none()
@@ -449,7 +411,6 @@ fn sole_word(list: &ZshList, word: &str) -> bool {
                 && simple.words.len() == 1 && untokenize_preserve_quotes(&simple.words[0]) == word)
 }
 
-/// Parses with the parser's panics on malformed input turned into errors.
 fn parse_raw(text: &str) -> Result<ZshProgram, String> {
     static HOOK: Once = Once::new();
     HOOK.call_once(|| {
@@ -473,8 +434,6 @@ fn parse_raw(text: &str) -> Result<ZshProgram, String> {
     }
 }
 
-/// `text` with a space after each `(` zsh reads as a subshell around `((`, a
-/// spelling the parser rejects; `None` when there is none.
 pub fn respace(text: &str) -> Option<String> {
     let opens = scan(text).subshell_parens;
     if opens.is_empty() {
@@ -491,7 +450,6 @@ pub fn respace(text: &str) -> Option<String> {
     Some(out)
 }
 
-/// FNV-1a: stable across builds and platforms, unlike `std`'s hasher.
 pub fn hash(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
@@ -506,14 +464,12 @@ pub fn same_lists(left: &[ZshList], right: &[ZshList]) -> bool {
             .all(|(left, right)| structure(left) == structure(right))
 }
 
-/// The list without source positions.
 pub fn structure(list: &ZshList) -> Value {
     let mut value = serde_json::to_value(list).unwrap_or(Value::Null);
     strip(&mut value, false);
     value
 }
 
-/// The list without positions or words: what an in-place word rewrite keeps.
 pub fn shape(list: &ZshList) -> Value {
     let mut value = serde_json::to_value(list).unwrap_or(Value::Null);
     strip(&mut value, true);
@@ -537,7 +493,6 @@ fn strip(value: &mut Value, text: bool) {
     }
 }
 
-/// Source text for a simple command without redirections.
 pub fn reprint(simple: &ZshSimple) -> Option<String> {
     if !simple.redirs.is_empty() {
         return None;

@@ -95,7 +95,6 @@ fn startup(root: &Path, bundle: bool, extra: &[(&str, &str)]) -> Ran {
     shell(root, bundle, REPORT, extra)
 }
 
-/// `script` after the startup files, from the bundle or the sources.
 fn shell(root: &Path, bundle: bool, script: &str, extra: &[(&str, &str)]) -> Ran {
     let mut command = Bin::new("zsh")
         .args([
@@ -530,7 +529,6 @@ fn bundled_functions_report_where_they_were_defined() {
     assert!(bundle.ends_with("nosuch not found\nstatus=1\n"), "{bundle}");
 }
 
-/// Prints the form `atuin uuid` prints, made now, with a fixed random part.
 const ATUIN: &str = "#!/bin/sh\necho atuin >> \"$PROBE_LOG\"\nprintf '%012x712389abcdef01234567\\n' $(( $(date +%s) * 1000 ))\n";
 
 const SESSIONS: &str =
@@ -709,7 +707,6 @@ fn bundle_text(root: &Path) -> String {
     fs::read_to_string(root.join(".cache/build/zshrc.zsh")).unwrap()
 }
 
-/// `report` after startup from the bundle and from the sources, which must match.
 fn same(root: &Path, report: &str) -> String {
     let sources = shell(root, false, report, &[]);
     let bundle = shell(root, true, report, &[]);

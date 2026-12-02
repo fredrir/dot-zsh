@@ -19,12 +19,10 @@ use crate::script::{self, Script};
 
 const TARGET: &str = "\"$ZSH_CACHE_DIR/completions/_";
 
-/// What a plugin loads at its top level for the job.
 const PRELUDE: &str = "zmodload -F zsh/files b:zf_mv\nautoload -Uz is-at-least\n";
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A completion file the build writes in place of a plugin's job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Generated {
     pub path: PathBuf,
@@ -32,8 +30,6 @@ pub struct Generated {
 }
 
 impl Compiler {
-    /// The background job at `lines`, when it writes one completion file:
-    /// the code that runs it only when that file is missing.
     pub(super) fn regenerated(
         &mut self,
         script: &Script,
@@ -95,7 +91,6 @@ impl Compiler {
     }
 }
 
-/// Writes the files whose text changed; returns whether any did.
 pub fn write(files: &[Generated], dry_run: bool) -> Result<bool, String> {
     let mut changed = false;
     for file in files {
@@ -110,7 +105,6 @@ pub fn write(files: &[Generated], dry_run: bool) -> Result<bool, String> {
     Ok(changed)
 }
 
-/// The one completion function every target in `text` names.
 fn target(text: &str) -> Option<String> {
     let mut names = text.match_indices(TARGET).map(|(at, _)| {
         let rest = &text[at + TARGET.len()..];
@@ -121,7 +115,6 @@ fn target(text: &str) -> Option<String> {
     (plain && names.all(|name| name == Some(first))).then(|| first.to_string())
 }
 
-/// `text` up to its last line that is neither blank nor a comment.
 fn without_trailing_comments(text: &str) -> &str {
     let mut end = text.trim_end();
     while let Some((head, last)) = end.rsplit_once('\n') {
@@ -133,7 +126,6 @@ fn without_trailing_comments(text: &str) -> &str {
     end
 }
 
-/// The job as a script for `zsh -f`, with what it reads of the plugin.
 fn sandbox(origin: &Path, zsh: &Var, job: &str) -> Option<String> {
     let origin = quote::word(origin.to_str()?);
     let zsh = match zsh {
@@ -143,7 +135,6 @@ fn sandbox(origin: &Path, zsh: &Var, job: &str) -> Option<String> {
     Some(format!("0={origin}\n{zsh}{PRELUDE}{job}\n"))
 }
 
-/// Runs `code` with a scratch `ZSH_CACHE_DIR`; the file it wrote for `name`.
 fn run(
     zsh: &Path,
     code: &str,

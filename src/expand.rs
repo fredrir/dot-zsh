@@ -17,9 +17,7 @@ pub trait Env {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Command arguments and `for` lists: braces, arrays and globs expand.
     Args,
-    /// Assignment values and `[[ ]]` operands: one string.
     Scalar,
 }
 
@@ -51,7 +49,6 @@ struct Char {
     quoted: bool,
 }
 
-/// A `[[ == ]]` pattern; quoted parts match literally.
 pub fn pattern(word: &str, env: &dyn Env) -> Option<glob::Pattern> {
     let (chars, _) = characters(word, env)?;
     if chars
@@ -100,7 +97,6 @@ fn one(word: &str, env: &dyn Env, mode: Mode) -> Option<Vec<String>> {
     Some(vec![out.iter().map(|c| c.value).collect()])
 }
 
-/// `$name`, `${name}`, `"${name[@]}"`, `"${(@)name}"`: one word per element.
 fn whole_array(word: &str, env: &dyn Env, mode: Mode) -> Option<Vec<String>> {
     let (name, quoted) = if let Some(inner) = word
         .strip_prefix("\"${")
@@ -418,7 +414,6 @@ fn absolute(value: &str) -> Option<String> {
     Some(out.to_string_lossy().into_owned())
 }
 
-/// Brace expansion of unquoted `{a,b}` and `{1..3}`, outermost first.
 fn braces(word: &str) -> Option<Vec<String>> {
     let chars: Vec<char> = word.chars().collect();
     let mut quote: Option<char> = None;
@@ -450,7 +445,6 @@ fn braces(word: &str) -> Option<Vec<String>> {
     Some(vec![word.to_string()])
 }
 
-/// `None` when the word cannot be expanded, `Some(None)` for a literal brace.
 fn alternatives(chars: &[char], open: usize) -> Option<Option<(usize, Vec<String>)>> {
     let mut depth = 0usize;
     let mut parts = Vec::new();
@@ -493,7 +487,6 @@ fn alternatives(chars: &[char], open: usize) -> Option<Option<(usize, Vec<String
     Some(None)
 }
 
-/// `Some(Some(paths))` when the word is a pattern, `Some(None)` when literal.
 fn glob(chars: &[Char]) -> Option<Option<Vec<String>>> {
     let mut chars = chars.to_vec();
     let mut null_glob = false;

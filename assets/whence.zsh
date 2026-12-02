@@ -32,7 +32,6 @@ _dot_zsh_whence() {
   return $code
 }
 
-# A copy of these without the helper, as in a shell snapshot, runs the builtins
 whence() {
   (( $+functions[_dot_zsh_whence] )) || { builtin whence "$@"; return }
   _dot_zsh_whence "$@"

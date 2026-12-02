@@ -73,13 +73,10 @@ fn build(root: &Path) -> Ran {
         .run()
 }
 
-/// The `f_*` functions startup leaves, from the bundle or the sources.
 fn functions(root: &Path, bundle: bool) -> String {
     shell(root, bundle, None, DUMP)
 }
 
-/// `script` after startup, from the bundle or the sources, in VS Code's
-/// terminal when `terminal` says so.
 fn shell(root: &Path, bundle: bool, terminal: Option<&str>, script: &str) -> String {
     let ran = run(root, bundle, terminal, script);
     assert!(ran.success(), "{ran:?}");
@@ -105,8 +102,6 @@ fn run(root: &Path, bundle: bool, terminal: Option<&str>, script: &str) -> Ran {
     command.run()
 }
 
-/// `text` without a backslash before a plain word, which the build adds so a
-/// bundle read as text expands no alias twice; a parsed body runs the same.
 fn unquoted(text: &str) -> String {
     let bytes = text.as_bytes();
     text.char_indices()
@@ -216,7 +211,6 @@ source "$CONF/late.zsh"
 source "$CONF/use.zsh"
 "#;
 
-/// Aliases set only outside VS Code's terminal, as `30-aliases.zsh` sets them.
 fn paths_fixture(late: &str, use_file: &str) -> tempfile::TempDir {
     tree_pairs(&[
         (

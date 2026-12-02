@@ -35,42 +35,28 @@ use ledger::Ledger;
 
 const OMIT: &str = "# dot-zsh: omit";
 
-/// Clears the error that stopped a `{ } always` block, as `source` and
-/// `eval` clear one that stopped their code, so what follows still runs.
 pub(crate) const RESUME: &str = "TRY_BLOCK_ERROR=0";
 
-/// Records whether an error stopped a `{ } always` block, for the helper after it.
 const STOPPED: &str = "typeset -g _dot_zsh_stopped=$TRY_BLOCK_ERROR";
 
-/// Called after a block that stands for `source`: its status.
 const STATUS: &str = include_str!("../../assets/status.zsh");
 
-/// Called after `eval` of a statement: stops what runs it, as an error does.
 const RAISE: &str = include_str!("../../assets/raise.zsh");
 
-/// `code` in a block an error stops no further than, as it stops a file
-/// zsh sources or code it evaluates.
 fn contained(code: &str) -> String {
     block(code, RESUME)
 }
 
-/// `code` as a `{ } always` block running `always` after it.
 fn block(code: &str, always: &str) -> String {
     let newline = if code.ends_with('\n') { "" } else { "\n" };
     format!("{{\n{code}{newline}}} always {{ {always} }}")
 }
 
-/// How inlined code keeps the meaning of `return` and local declarations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// The bundle itself; `return` leaves the bundle as it left `.zshrc`.
     Root,
-    /// A sourced file; `return` leaves only that file.
     Plain,
-    /// Code a helper function sourced; it runs in a function scope.
     Function,
-    /// A startup file zsh reads itself: `return` leaves only that file and
-    /// `$0` names the shell.
     Startup,
 }
 
@@ -80,12 +66,9 @@ impl Mode {
     }
 }
 
-/// Where function definitions in compiled code are reported as coming from.
 #[derive(Clone, Copy, Debug)]
 pub enum Origin<'a> {
-    /// At their own line in this file.
     File(&'a str),
-    /// All at this `file:line`, such as the `eval` that ran them.
     Fixed(&'a str),
 }
 
@@ -101,65 +84,39 @@ pub struct Compiler {
     pub state: State,
     pub folder: Folder,
     pub constants: Constants,
-    /// Problems the dotfiles can fix.
     pub warnings: Vec<String>,
-    /// Third-party code left to runtime.
     pub skipped: Vec<String>,
-    /// `name()` definitions after an alias of that name.
     pub redefined: Vec<String>,
     pub inlined: usize,
     pub folded: usize,
-    /// `PATH_HELPER_ROOT` for the `path_helper` emulation.
     pub path_helper_root: String,
-    /// System files that native emulations read.
     pub dependencies: Vec<PathBuf>,
-    /// Function name to the `file:line` it was defined at before bundling.
     pub origins: BTreeMap<String, String>,
-    /// Definitions native expansions call, emitted ahead of the bundle.
     pub helpers: Vec<&'static str>,
-    /// What runs after the first prompt.
     pub deferral: Deferral,
-    /// Completion files plugins regenerate on each start, written by the build instead.
     pub generated: Vec<regenerate::Generated>,
-    /// The zsh that checks code the parser needs respelled.
     pub zsh: Option<PathBuf>,
     pub deferred: usize,
     ledger: Ledger,
-    /// Files `defer source` queues, compiled once startup is done.
     queued: Vec<defer::Queued>,
-    /// Queued files compiled into the bundle.
     queued_units: usize,
-    /// Above zero inside deferred code and loop bodies, where nothing more is deferred.
     defer_suspended: usize,
-    /// Above zero inside loop bodies, where build state may not hold on each pass.
     loops: usize,
-    /// `loops` where the file being compiled starts; its returns also leave the loops above.
     loop_floor: usize,
-    /// Whether compiled code may leave an emulation other than zsh.
     emulation_changed: bool,
     stack: Vec<PathBuf>,
     line: usize,
     root: PathBuf,
     startup: bool,
     refusals: Vec<String>,
-    /// The aliases zsh parses the statement being compiled with.
     alias_parse: alias::Table,
-    /// Alias names that may be set when zsh parses the bundle body, in one
-    /// piece, as text: those set by the startup code that runs before it.
     alias_seen: alias::Seen,
-    /// The alias table at each `return` of each file or function being compiled.
     alias_exits: Vec<Vec<alias::Table>>,
-    /// The next `lists` starts statements zsh parses one at a time.
     events: bool,
-    /// The next script compiled is `eval` output, which zsh parses at once.
     eval_parse: bool,
-    /// Above zero inside code that never runs.
     dead: usize,
-    /// Alias problems reported, by name or place and reason.
     alias_notes: BTreeSet<(String, &'static str)>,
-    /// `alias` and `unalias` commands in function bodies, by function.
     alias_bodies: BTreeMap<String, Vec<Vec<String>>>,
-    /// The call being recorded set its aliases by name already.
     alias_call_handled: bool,
 }
 
@@ -222,7 +179,6 @@ impl Compiler {
         }
     }
 
-    /// Runs a startup file for its effect on state only.
     pub fn analyze(&mut self, path: &Path) -> Result<(), String> {
         let script = read(path)?;
         self.compile(
@@ -260,7 +216,6 @@ impl Compiler {
         }
     }
 
-    /// Code that stays a runtime `source`: a warning when it is the dotfiles' own.
     pub fn left_to_runtime(&mut self, origin: Option<&Path>, reason: &str) {
         let place = origin.map_or_else(
             || "generated code".to_string(),
@@ -310,7 +265,6 @@ impl Compiler {
         }
     }
 
-    /// The `file:line` of the statement being compiled.
     pub(crate) fn location(&self, cx: &Cx) -> Option<String> {
         match cx.source? {
             Origin::File(file) => Some(format!("{file}:{}", self.line)),
@@ -389,7 +343,6 @@ impl Compiler {
         let saved = (zero.is_some() && cx.mode != Mode::Function)
             .then(|| format!("__dz0_{}", self.stack.len()));
         let restore = saved.as_ref().map(|saved| format!("0=${saved}"));
-        // `eval` gives 1 after an error, as the block does; `source` gives 126
         let sourced = matches!(cx.mode, Mode::Plain | Mode::Function) && !whole;
         if cx.mode != Mode::Root && !text.trim().is_empty() {
             let always: Vec<&str> = restore
@@ -413,21 +366,18 @@ impl Compiler {
         })
     }
 
-    /// Whether `text`, parsed with the bundle, could expand an alias set before it runs.
     pub fn mentions_alias_set_before(&self, text: &str) -> bool {
         alias::words(text).is_none_or(|words| {
             alias::mentioned(text, &words, &alias::Table::default(), &self.alias_seen)
         })
     }
 
-    /// Emits `helper` ahead of the bundle, once.
     pub(crate) fn use_helper(&mut self, helper: &'static str) {
         if !self.helpers.contains(&helper) {
             self.helpers.push(helper);
         }
     }
 
-    /// The script's statements; `events` when zsh parses them one at a time.
     fn compile_lists(&mut self, script: &Script, edits: &mut Edits, cx: &Cx, events: bool) {
         let lists = &script.program.lists;
         match (self.compinit_window(script, cx), cx.origin) {
@@ -451,7 +401,6 @@ impl Compiler {
         }
     }
 
-    /// Returns whether every path through `lists` ends in `return` or `exit`.
     fn lists(
         &mut self,
         script: &Script,
@@ -476,7 +425,6 @@ impl Compiler {
         let mut ended = false;
         let mut index = 0;
         let events = std::mem::take(&mut self.events);
-        // Run-once bodies are parsed with their definition
         let mut bodies: BTreeMap<usize, alias::Table> = BTreeMap::new();
         for (position, segment) in segments.into_iter().enumerate() {
             if let Some(section) = section
@@ -561,8 +509,6 @@ impl Compiler {
         ended
     }
 
-    /// Functions in `lists` whose only run is one call there: definition and
-    /// call indices, with the lines the definition owns.
     fn single_calls(
         &self,
         script: &Script,
@@ -599,8 +545,6 @@ impl Compiler {
             .collect()
     }
 
-    /// The body of a function whose only run is the call about to run,
-    /// compiled as code running here; like any call, it leaves state as it was.
     fn single_call(
         &mut self,
         script: &Script,
@@ -690,7 +634,6 @@ impl Compiler {
         }
     }
 
-    /// `test && command` and `test || command`, where the test may be decided now.
     fn chain(
         &mut self,
         script: &Script,
@@ -755,7 +698,6 @@ impl Compiler {
         }
     }
 
-    /// An `if` chain; only the arm that runs when the build decides which.
     fn branch(
         &mut self,
         script: &Script,
@@ -766,7 +708,6 @@ impl Compiler {
     ) -> (Option<String>, bool) {
         let last = lines.map_or(0, |lines| *lines.end());
         let owned = lines.is_some();
-        // Conditions that run set what they assign before any arm.
         let conds = std::iter::once(&*node.cond).chain(node.elif.iter().map(|(cond, _)| cond));
         for cond in conds {
             self.forget(&cond.lists);
@@ -837,7 +778,6 @@ impl Compiler {
         (Some(text), ends)
     }
 
-    /// An arm that never runs, compiled for what it rewrites only.
     fn dead_arm(
         &mut self,
         script: &Script,
@@ -858,14 +798,10 @@ impl Compiler {
         self.ledger.reset(mark);
     }
 
-    /// Whether decisions made here may drop code: they hold each time it runs.
     fn eliminates(&self, cx: &Cx) -> bool {
         !cx.analysis && self.loops == 0
     }
 
-    /// The arm of an `if` chain ending at line `last` that runs, decided from
-    /// the search path and constants, when its body owns whole lines and
-    /// reads no status its test left.
     fn kept_arm(
         &self,
         script: &Script,
@@ -915,8 +851,6 @@ impl Compiler {
         })
     }
 
-    /// Drops a decided test from `list`, `test && command` or `test || command`,
-    /// keeping the command and folding its substitutions.
     fn strip_test(
         &mut self,
         script: &Script,
@@ -983,7 +917,6 @@ impl Compiler {
         (None, false)
     }
 
-    /// A loop over known words whose body sources or helpers fold, as straight-line code.
     fn unroll(&mut self, node: &ZshFor, values: &[String], cx: &Cx) -> Option<String> {
         let body = &node.body.lists;
         if walk::contains_loop_control(body) {
@@ -1161,7 +1094,6 @@ impl Compiler {
         }
     }
 
-    /// Aliases set in place; deferred code sets them after the bundle is parsed.
     fn track_aliases(&mut self, command: &str, args: &[String]) {
         let values: Vec<String> = args
             .iter()
@@ -1186,7 +1118,6 @@ impl Compiler {
         }
     }
 
-    /// Parsed from source, zsh expands an alias in `name()`; `zcompile -U` wordcode does not.
     fn check_aliases(&mut self, script: &Script, node: &ZshFuncDef, cx: &Cx) {
         let line = script.text.lines().nth(self.line.saturating_sub(1));
         for name in node.names.iter().map(|name| walk::text(name)) {
@@ -1271,7 +1202,6 @@ impl Compiler {
         self.state.set(&assign.name, next);
     }
 
-    /// Code that runs here without the compiler following it.
     fn forget(&mut self, lists: &[ZshList]) {
         self.record_unfollowed(lists);
         self.alias_unfollowed(lists);
@@ -1281,7 +1211,6 @@ impl Compiler {
         self.emulation_changed |= walk::changes_emulation_in(lists, self.state.in_function());
     }
 
-    /// Whether a condition succeeds, when the build decides it from what `decide` allows.
     fn program_truth(&self, program: &ZshProgram, decide: Decide) -> Option<bool> {
         let [list] = program.lists.as_slice() else {
             return None;
@@ -1377,7 +1306,6 @@ impl Compiler {
         }
     }
 
-    /// The parameters a decision may read.
     fn env(&self, decide: Decide) -> &dyn Env {
         match decide {
             Decide::State => &self.state,
@@ -1392,9 +1320,6 @@ impl Compiler {
             .is_some_and(|function| rules::expected(name) == Some(function.fingerprint))
     }
 
-    /// Folds substitutions and keeps `$0` and `return` meaning what they did
-    /// in the file this code came from, within `range`, whole statements
-    /// starting at line `line`.
     fn text_layer(
         &mut self,
         script: &Script,
@@ -1423,8 +1348,6 @@ impl Compiler {
         }
     }
 
-    /// The text layer's edits, with `eval` of folded output in function
-    /// bodies inlined when `inline`; false when inlined code did not check.
     fn text_edits(
         &mut self,
         script: &Script,
@@ -1608,9 +1531,6 @@ impl Compiler {
         true
     }
 
-    /// `eval "$(command)"` in the function body `body`, for a listed command:
-    /// the statement and the code to run in its place, parsed with the bundle
-    /// rather than on each call, when that code means the same either way.
     fn inline_eval(
         &mut self,
         text: &str,
@@ -1635,7 +1555,6 @@ impl Compiler {
         let aliased = walk::function_names(&program.lists)
             .iter()
             .any(|name| self.state.aliases.contains(name))
-            // zsh expands aliases in it when the function runs
             || alias::words(&value).is_none_or(|words| {
                 alias::mentioned(&value, &words, &self.state.alias_table, &self.alias_seen)
             });
@@ -1646,8 +1565,6 @@ impl Compiler {
         Some((statement, value, program))
     }
 
-    /// Generated code, parsed; respelled where zsh reads `((( a )) && b)` as
-    /// a subshell and the parser does not, once zsh reads both alike.
     pub(crate) fn parse_generated(&mut self, text: String) -> Result<Script, String> {
         let error = match Script::parse(text.clone()) {
             Ok(script) => return Ok(script),
@@ -1664,7 +1581,6 @@ impl Compiler {
         }
     }
 
-    /// Whether startup code before here may have changed how zsh parses code.
     fn parse_options_changed(&self) -> bool {
         self.emulation_changed
             || self.ledger.events.iter().any(|(_, (kind, name))| {
@@ -1672,7 +1588,6 @@ impl Compiler {
             })
     }
 
-    /// Functions a folded value defines when evaluated, reported where it is evaluated.
     fn define_evaluated(&mut self, value: &str, cx: &Cx) {
         let Some(location) = self.location(cx) else {
             return;
@@ -1684,7 +1599,6 @@ impl Compiler {
         self.define(names, &location);
     }
 
-    /// `${__dzN}` and the value, for a listed command's output.
     fn fold(&mut self, inner: &str, substitution: &scan::Substitution) -> Option<(String, String)> {
         let value = self.fold_output(inner)?;
         if !substitution.quoted && !substitution.in_param && value.contains([' ', '\t', '\n', '\0'])
@@ -1697,7 +1611,6 @@ impl Compiler {
         ))
     }
 
-    /// A listed command's output, as its substitution `inner` expands.
     fn fold_output(&mut self, inner: &str) -> Option<String> {
         let program = script::parse(inner).ok()?;
         let [list] = program.lists.as_slice() else {
@@ -1725,8 +1638,6 @@ impl Compiler {
     }
 }
 
-/// What `eval` changes about the code it runs: the call frames it adds and
-/// line numbers relative to its string.
 const EVAL_FRAMES: &[&str] = &[
     "funcstack",
     "functrace",
@@ -1740,7 +1651,6 @@ const EVAL_FRAMES: &[&str] = &[
     "%I",
 ];
 
-/// Options that change how zsh parses code, as `option_name` spells them.
 const PARSE_OPTIONS: &[&str] = &[
     "aliases",
     "cshjunkieloops",
@@ -1758,17 +1668,12 @@ const PARSE_OPTIONS: &[&str] = &[
     "shortrepeat",
 ];
 
-/// What a build-time decision may read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Decide {
-    /// Tracked state and files: enough to follow what code sets.
     State,
-    /// The search path and constants: enough to drop code, as tracked
-    /// variables miss what functions, `read` and runtime code set.
     Commands,
 }
 
-/// No parameter is known.
 struct Unknown;
 
 impl Env for Unknown {
@@ -1777,7 +1682,6 @@ impl Env for Unknown {
     }
 }
 
-/// Statements of one text layer pass.
 struct Layer<'a> {
     range: Range<usize>,
     line: usize,
@@ -1785,8 +1689,6 @@ struct Layer<'a> {
     definition: bool,
 }
 
-/// The arm of a decided `if` chain that runs, if any, and the file-level
-/// returns of the code dropped with the rest.
 struct Kept {
     index: Option<usize>,
     body: Option<Range<usize>>,
@@ -1796,14 +1698,12 @@ struct Kept {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Fold,
-    /// `eval` of folded output, as the code itself.
     Inline,
     Zero,
     Return,
     Native(Option<&'static str>),
 }
 
-/// The `eval "$(...)"` statement around a quoted substitution.
 pub(crate) fn eval_statement(
     text: &str,
     substitution: &scan::Substitution,
@@ -1819,8 +1719,6 @@ pub(crate) fn eval_statement(
     (bounded && head.len() < before.len() && text[end..].starts_with('"')).then_some(start..end + 1)
 }
 
-/// Where `command` starts in `text`, the source of `list`: `test && command`
-/// or `test || command`, found where both halves parse back alone.
 fn test_end(text: &str, list: &ZshList, command: &ZshList) -> Option<usize> {
     let mut test = list.clone();
     test.sublist.next = None;
@@ -1847,8 +1745,6 @@ fn test_end(text: &str, list: &ZshList, command: &ZshList) -> Option<usize> {
     Some(text.len() - rest.len())
 }
 
-/// Accounts for code in `range` a decided test drops, all but `kept`: its
-/// `returns` file-level returns and its `$0` references are gone.
 fn drop_code(
     script: &Script,
     range: Range<usize>,
@@ -1865,7 +1761,6 @@ fn drop_code(
     }
 }
 
-/// File-level returns of dropped code, which only file-scoped code rewrites.
 fn dropped_returns(lists: &[ZshList], cx: &Cx) -> usize {
     match cx.mode.file_scoped() {
         true => walk::file_returns(lists).unwrap_or_default(),
@@ -1927,7 +1822,6 @@ fn access(path: &str, mode: nix::unistd::AccessFlags) -> bool {
     nix::unistd::access(path, mode).is_ok()
 }
 
-/// `%x` and `%N` name the original file once its code runs from the bundle.
 fn prompt_replacement(origin: &Path, zero: &ZeroRef) -> Option<String> {
     let origin = origin
         .to_str()
@@ -1939,7 +1833,6 @@ fn prompt_replacement(origin: &Path, zero: &ZeroRef) -> Option<String> {
     })
 }
 
-/// `break` for each file-level return; `loops` are its file's loops around `text`.
 fn return_edits(
     text: &str,
     scan: &scan::Scan,

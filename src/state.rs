@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use crate::expand::{Env, Var};
 
-/// Lowercase parameters zsh itself provides; never assumed unset.
 const SPECIAL: &[&str] = &[
     "argv",
     "aliases",
@@ -64,9 +63,7 @@ pub struct State {
     host: String,
     path: Option<Vec<PathBuf>>,
     pub functions: BTreeMap<String, Function>,
-    /// Names that are aliases on every path here; `name()` after one fails to parse.
     pub aliases: BTreeSet<String>,
-    /// Alias values and the `aliases` option, deferred code's included.
     pub alias_table: crate::alias::Table,
     pub omz_alias_styles: bool,
     frames: Vec<BTreeMap<String, Var>>,
@@ -121,7 +118,6 @@ impl State {
         }
     }
 
-    /// `None` when the search path is unknown.
     pub fn command(&self, name: &str) -> Option<Option<PathBuf>> {
         if name.contains('/') {
             let path = PathBuf::from(name);
@@ -162,7 +158,6 @@ impl State {
         }
     }
 
-    /// Facts that hold on every path: the join of two branches.
     pub fn merge(&mut self, other: &State) {
         let names: BTreeSet<String> = self.vars.keys().chain(other.vars.keys()).cloned().collect();
         for name in names {

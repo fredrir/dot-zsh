@@ -9,14 +9,10 @@ use std::time::{Duration, SystemTime};
 
 use crate::git;
 
-/// Written next to a dump by the bundle: the `fpath` it was built for.
 const STAMP: &str = ".fpath";
 
-/// Age past which a `compdump` staging file, `<dump>.<host>.<pid>`, was left behind.
 const ABANDONED: Duration = Duration::from_secs(60);
 
-/// Removes stale dumps under `dir`, and dumps whose `fpath` holds a
-/// directory in `rebound`, whose files bind other commands now; returns the removed dumps.
 pub fn refresh(
     dir: &Path,
     omz: Option<&Path>,
@@ -67,8 +63,6 @@ pub fn refresh(
     Ok(removed)
 }
 
-/// A file `compdump` writes as `<dump>.$HOST.$$` and renames over the dump,
-/// left when its shell exited before the rename.
 fn is_abandoned(path: &Path, host: &str) -> bool {
     let staging = path
         .file_name()
@@ -99,8 +93,6 @@ fn remove(path: &Path) -> Result<(), String> {
     }
 }
 
-/// compinit's own test (the number of completion files), plus renamed or
-/// removed functions, rebound directories and a changed oh-my-zsh revision.
 fn is_stale(dump: &Path, stamp: &Path, omz: Option<&Path>, rebound: &[&Path]) -> bool {
     let (Ok(text), Ok(fpath)) = (fs::read(dump), fs::read_to_string(stamp)) else {
         return true;
@@ -139,7 +131,6 @@ fn is_stale(dump: &Path, stamp: &Path, omz: Option<&Path>, rebound: &[&Path]) ->
     }
 }
 
-/// Names compinit counts: `$^fpath/^([^_]*|*~|*.zwc)(N)`, one per file.
 fn completion_files<'a>(fpath: impl Iterator<Item = &'a Path>) -> Vec<String> {
     let mut files = Vec::new();
     for dir in fpath.filter(|dir| !dir.as_os_str().is_empty()) {
@@ -158,7 +149,6 @@ fn completion_files<'a>(fpath: impl Iterator<Item = &'a Path>) -> Vec<String> {
     files
 }
 
-/// Functions in the dump's first `autoload -Uz` statement.
 fn dumped_functions(text: &str) -> Vec<&str> {
     let Some(start) = text.find("\nautoload -Uz ") else {
         return Vec::new();

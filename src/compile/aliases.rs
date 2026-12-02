@@ -16,17 +16,14 @@ use crate::scan;
 use crate::script::{self, Script};
 use crate::wordcode::{self, Expansion};
 
-/// Reasons a statement may be left that zsh settles when it parses the statement as it runs.
 const PATH_DEPENDENT: &[&str] = &[
     "not known on every path",
     "aliases option not known on every path",
     "names a function",
 ];
 
-/// What an alias expands to where a test shows zsh expanding one.
 const MARKER: &str = "__dzv_alias";
 
-/// Tables holding aliases; assigning one sets aliases the build cannot name.
 const TABLES: &[&str] = &[
     "aliases",
     "galiases",
@@ -37,7 +34,6 @@ const TABLES: &[&str] = &[
 ];
 
 impl Compiler {
-    /// `alias`, `unalias`, `disable -a` and `enable -a`, as the alias table sees them.
     pub(super) fn alias_command(&mut self, command: &str, args: &[String]) {
         let mut flags = String::new();
         let mut operands = Vec::new();
@@ -106,7 +102,6 @@ impl Compiler {
         }
     }
 
-    /// The `alias` and `unalias` commands in the body of functions `names`.
     pub(super) fn record_alias_body(&mut self, names: &[String], body: &[ZshList]) {
         let commands = alias_commands(body);
         for name in names {
@@ -117,10 +112,7 @@ impl Compiler {
         }
     }
 
-    /// A call of a function that sets aliases, such as one naming them by
-    /// its arguments; false when a name cannot be told.
     pub(super) fn alias_call(&mut self, name: &str, args: &[String]) -> bool {
-        // Inlined by the build, which follows the aliases the file sets
         if name == "_omz_source" && self.helper_ok("_omz_source") && !self.state.omz_alias_styles {
             return true;
         }
@@ -136,7 +128,6 @@ impl Compiler {
         })
     }
 
-    /// `alias` and `unalias` in code the compiler does not follow.
     pub(super) fn alias_unfollowed(&mut self, lists: &[ZshList]) {
         let commands = alias_commands(lists);
         if !commands.is_empty()
@@ -146,8 +137,6 @@ impl Compiler {
         }
     }
 
-    /// What `commands` may set, each named by `resolve`, as unknown: code
-    /// may run them or not; false when a name cannot be told.
     fn alias_effects(
         &mut self,
         commands: &[Vec<String>],
@@ -198,7 +187,6 @@ impl Compiler {
         true
     }
 
-    /// `setopt`, `unsetopt` and `emulate`, for the `aliases` option.
     pub(super) fn alias_option(&mut self, command: &str, args: &[String]) {
         let values: Vec<Option<String>> = args
             .iter()
@@ -252,8 +240,6 @@ impl Compiler {
         }
     }
 
-    /// Aliases and the `aliases` option code may change that the build reads
-    /// only from its text: a call, or code it does not follow.
     pub(super) fn alias_touches(&mut self, touches: &[(Touch, Key)]) {
         for (touch, (kind, name)) in touches {
             if *touch == Touch::Call {
@@ -272,17 +258,12 @@ impl Compiler {
         }
     }
 
-    /// Joins the alias tables a file or function left through `return`.
     pub(super) fn join_alias_exits(&mut self) {
         for table in self.alias_exits.pop().unwrap_or_default() {
             self.state.alias_table.merge(&table);
         }
     }
 
-    /// Expands the aliases zsh would in the statements at `range`, outside
-    /// what was replaced or handled since `mark`, and quotes words a bundle
-    /// read as text could expand again; leaves them when zsh reads the
-    /// result otherwise.
     pub(super) fn alias_segment(
         &mut self,
         script: &Script,
@@ -331,9 +312,6 @@ impl Compiler {
         }
     }
 
-    /// Whether a statement left for an alias that differs between paths may
-    /// run as `eval` of its text instead: in place, outside deferred code and
-    /// loops, and reading nothing `eval` changes.
     fn runtime_parse_fits(&self, text: &str, left: &Left) -> bool {
         if !PATH_DEPENDENT.contains(&left.reason) || self.defer_suspended > 0 || self.loops > 0 {
             return false;
@@ -348,16 +326,11 @@ impl Compiler {
         if walk::file_returns(&program.lists) != Some(0) {
             return false;
         }
-        // A function defined by `eval` runs as one defined in place
         let definition = matches!(program.lists.as_slice(), [list]
             if matches!(walk::sole(list), Some(ZshCommand::FuncDef(node)) if node.auto_call_args.is_none()));
         definition || !EVAL_FRAMES.iter().any(|name| text.contains(name))
     }
 
-    /// The statement as `eval` of its text, which zsh parses when it runs,
-    /// with the aliases then in effect, and an error in it stopping its file
-    /// as in the sources; deferred code that sets or removes an alias named
-    /// by a word of it stays in place.
     fn runtime_parse(&mut self, text: &str, range: Range<usize>, edits: &mut Edits) {
         let words: BTreeSet<String> = alias::words(text)
             .unwrap_or_default()
@@ -368,7 +341,6 @@ impl Compiler {
         for word in words {
             self.touch(Touch::Call, ("alias", word));
         }
-        // On the first line of the `eval`, so an error in it reports `(eval):1`
         let statement = format!(
             "{{ {}\n}} always {{ {STOPPED} }}",
             text.trim_end_matches('\n')
@@ -381,7 +353,6 @@ impl Compiler {
         );
     }
 
-    /// `text`, a statement generated from source words, with its aliases expanded.
     pub(super) fn alias_piece(&mut self, text: String, cx: &Cx) -> String {
         if cx.analysis || self.dead > 0 {
             return text;
@@ -396,8 +367,6 @@ impl Compiler {
         }
     }
 
-    /// The expansions to add to `text`, statements zsh parses at once, past
-    /// the `nested` ones already in it and those `keep` rejects.
     pub(super) fn alias_rewrite(
         &mut self,
         text: &str,
@@ -464,7 +433,6 @@ impl Compiler {
         Ok(found)
     }
 
-    /// Reports aliases left as they are, once per alias or place and reason.
     fn alias_left(&mut self, cx: &Cx, line: usize, left: Left) {
         let place = match cx.source {
             Some(Origin::File(file)) => format!("{file}:{line}"),
@@ -501,7 +469,6 @@ impl Compiler {
     }
 }
 
-/// An alias operand's name before `=`, when it is written literally.
 fn literal_name(operand: &str) -> Option<&str> {
     let (name, _) = operand.split_once('=')?;
     (!name.is_empty()
@@ -511,7 +478,6 @@ fn literal_name(operand: &str) -> Option<&str> {
     .then_some(name)
 }
 
-/// The text before the first unquoted `=` of an alias operand.
 fn unquoted_split(operand: &str) -> Option<&str> {
     let mut quote = None;
     for (index, byte) in operand.bytes().enumerate() {
@@ -525,7 +491,6 @@ fn unquoted_split(operand: &str) -> Option<&str> {
     None
 }
 
-/// `$N`, `${N}` or either in double quotes, as the call's argument `N`.
 fn positional(raw: &str, values: &[Option<String>]) -> Option<String> {
     let raw = raw
         .strip_prefix('"')
@@ -543,7 +508,6 @@ fn positional(raw: &str, values: &[Option<String>]) -> Option<String> {
     }
 }
 
-/// The words of each `alias` and `unalias` command `lists` run, outside nested function bodies.
 fn alias_commands(lists: &[ZshList]) -> Vec<Vec<String>> {
     let mut visits = Vec::new();
     walk::visit(lists, 0, &mut visits);

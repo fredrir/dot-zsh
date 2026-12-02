@@ -7,8 +7,6 @@ use zshrs_parse::parser::ZshList;
 use super::walk;
 use crate::script::{Script, Segment};
 
-/// oh-my-zsh's dump check and `compinit` call, from `zcompdump_refresh=0`
-/// through `unset -f _omz_compdump_has_metadata`.
 const SECTION: u64 = 0x59ca_f595_845c_10b3;
 
 pub struct Section {
@@ -54,8 +52,6 @@ pub fn find(lists: &[ZshList], segments: &[Option<Segment>]) -> Option<Section> 
     })
 }
 
-/// The section as written, run only when the stamp next to the dump shows
-/// it was built for a different `fpath`, or the dump was rebuilt since.
 pub fn text(script: &Script, section: &Section) -> String {
     let original = script.lines(&section.lines);
     let newline = if original.ends_with('\n') { "" } else { "\n" };

@@ -20,13 +20,10 @@ const HOOK: &str = include_str!("../../assets/verify.zsh");
 
 #[derive(Debug)]
 pub struct Verified {
-    /// Bundles a build would rewrite.
     pub stale: Vec<PathBuf>,
     pub differences: Vec<Difference>,
 }
 
-/// Verifies the bundles under `root`; `direct` sources the first one in place
-/// of `~/.zshrc`, for a bundle built elsewhere.
 pub fn verify(root: &Path, direct: bool) -> Result<Verified, String> {
     let config = Config::load(&root.join(config::RELATIVE_PATH))?;
     let output = root.join(&config.output);
@@ -52,7 +49,6 @@ pub fn verify(root: &Path, direct: bool) -> Result<Verified, String> {
         if !bundle.is_file() {
             return Err(format!("{}: not built", bundle.display()));
         }
-        // Older wordcode would have the bundle recompile it in place
         if !wordcode::current(bundle, &wordcode, &version) {
             return Err(format!("{}: stale", wordcode.display()));
         }
@@ -96,12 +92,10 @@ pub fn verify(root: &Path, direct: bool) -> Result<Verified, String> {
     })
 }
 
-/// Every bundle defines the helper behind its `type` and `whence`.
 fn loaded(dump: &Dump) -> bool {
     dump.function("_dot_zsh_whence").is_some()
 }
 
-/// The zsh a terminal starts, as the build picks it to compile wordcode.
 fn shell_path() -> Result<PathBuf, String> {
     let path: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
@@ -110,7 +104,6 @@ fn shell_path() -> Result<PathBuf, String> {
         .ok_or_else(|| "zsh not found".to_string())
 }
 
-/// Modification time and size of each bundle and its wordcode.
 fn stamps(bundles: &[PathBuf]) -> Vec<Option<(SystemTime, u64)>> {
     bundles
         .iter()

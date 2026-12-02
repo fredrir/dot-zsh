@@ -1,10 +1,6 @@
 //! Code run after the first prompt through the dotfiles' `defer`: oh-my-zsh
 //! plugins, `cached_eval` output, sourced files and oh-my-zsh's compinit
 //! section, each wrapped in a function and queued at its original place.
-//!
-//! Queued code runs after the rest of startup, so a unit stays in place when
-//! that code changes or calls what it defines, or when it would mean something
-//! else inside a function.
 
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
@@ -23,27 +19,21 @@ use crate::expand;
 use crate::scan;
 use crate::script::{self, Script};
 
-/// True when a prompt follows; otherwise deferred code runs in place.
 const PROMPT: &str = "[[ -o zle && ! -v ZSH_EXECUTION_STRING && ! -v ZSH_SCRIPT ]]";
 
-/// Before a deferred `compinit`: the `fpath` it sees, and `compdef` queued in
-/// order with the deferred code until `compinit` defines it.
 const QUEUE: &str = "typeset -ga __dz_fpath=(\"${fpath[@]}\")\n\
 compdef() { defer \"compdef ${(j: :)${(@q)@}}\" }\n";
 
 const FPATH: &str = "local -a fpath=(\"${__dz_fpath[@]}\")\nunset __dz_fpath\n";
 
-/// Without a `compdef` from `compinit`, queued calls fail as they did before it.
 const UNQUEUE: &str = "[[ $functions[compdef] == *'defer \"compdef '* ]] && unfunction compdef\n";
 
-/// What `[defer]` selects.
 #[derive(Debug, Default)]
 pub struct Deferral {
     compinit: bool,
     plugins: Vec<Pattern>,
     evals: Vec<Pattern>,
     files: Vec<Pattern>,
-    /// Completion scripts left for compinit to load, on `fpath` ahead of a deferred `compinit`.
     pub completions: Completions,
 }
 
@@ -70,7 +60,6 @@ impl Deferral {
         })
     }
 
-    /// An `_omz_source` path, `plugins/<name>/<name>.plugin.zsh`.
     pub fn plugin(&self, relative: &str) -> bool {
         relative
             .strip_prefix("plugins/")
@@ -87,17 +76,13 @@ impl Deferral {
     }
 }
 
-/// A file `defer source FILE` queues; it runs once startup is done.
 #[derive(Debug)]
 pub(crate) struct Queued {
     path: PathBuf,
-    /// Stands for the compiled code in the bundle until it is known.
     token: String,
-    /// The statement, for a file left to runtime.
     original: String,
 }
 
-/// oh-my-zsh's compinit section: top-level statements by index and the lines they own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
     pub lists: Range<usize>,
@@ -105,7 +90,6 @@ pub struct Window {
 }
 
 impl Compiler {
-    /// Compiles a unit with nested deferral off, then queues it when `wanted`.
     pub(super) fn deferred(
         &mut self,
         wanted: bool,
@@ -140,8 +124,6 @@ impl Compiler {
         Some(format!("{head}{text}{tail}"))
     }
 
-    /// `defer source FILE`, at top level with `defer` defined as expected:
-    /// a placeholder for the file's compiled code, which `compile_queued` fills.
     pub(super) fn queue_source(
         &mut self,
         args: &[String],
@@ -176,8 +158,6 @@ impl Compiler {
         Some(token)
     }
 
-    /// Compiles each queued file with the state startup leaves, in queue
-    /// order, as a function the queue runs; a file that does not compile stays queued.
     pub(super) fn compile_queued(&mut self, mut text: String, cx: &Cx) -> String {
         for (index, queued) in std::mem::take(&mut self.queued).into_iter().enumerate() {
             let collecting = self.ledger.collecting.replace(Names::default());
@@ -208,7 +188,6 @@ impl Compiler {
         text
     }
 
-    /// Top-level code outside other deferred code, with `defer` defined as expected.
     fn may_defer(&mut self, cx: &Cx) -> bool {
         if cx.analysis
             || cx.mode == Mode::Function
@@ -232,8 +211,6 @@ impl Compiler {
         false
     }
 
-    /// The function header and the closing text that queues it; a `compinit`
-    /// unit's header follows completion `fpath`, which stays when it is unwrapped.
     fn wrapper(
         &mut self,
         body: &str,
@@ -277,8 +254,6 @@ impl Compiler {
         }
     }
 
-    /// Unwraps each unit that code running before it depends on, until none
-    /// does, and counts what stays deferred.
     pub fn settle_deferral(&mut self, mut text: String) -> String {
         let units = std::mem::take(&mut self.ledger.units);
         let mut kept = vec![false; units.len()];
@@ -320,8 +295,6 @@ impl Compiler {
         text
     }
 
-    /// The statements between oh-my-zsh's compdump path and `_omz_source`,
-    /// when `[defer] compinit` asks for them and they own whole lines.
     pub(super) fn compinit_window(&mut self, script: &Script, cx: &Cx) -> Option<Window> {
         let origin = cx.origin?;
         if !self.deferral.compinit
@@ -350,14 +323,11 @@ impl Compiler {
         })
     }
 
-    /// Starts compiling a window's statements as deferred code.
     pub(super) fn open_window(&mut self) {
         self.defer_suspended += 1;
         self.ledger.collecting = Some(Names::default());
     }
 
-    /// Wraps a compiled window, unless its compiled text would mean something
-    /// else inside a function.
     pub(super) fn wrap_window(
         &mut self,
         script: &Script,
@@ -386,8 +356,6 @@ impl Compiler {
     }
 }
 
-/// What deferral itself would break: the first prompt's hooks, or the
-/// `fpath` a deferred `compinit` sees.
 fn scope_hazard(names: &Names, lists: &[ZshList]) -> Option<&'static str> {
     if names.defines_var("precmd_functions") {
         return Some("precmd hook");
@@ -395,7 +363,6 @@ fn scope_hazard(names: &Names, lists: &[ZshList]) -> Option<&'static str> {
     (names.defines_var("fpath") && calls_compinit(lists)).then_some("fpath set with compinit")
 }
 
-/// From the statement after the last top-level `ZSH_COMPDUMP` assignment to `_omz_source`.
 pub fn window_lists(lists: &[ZshList]) -> Option<Range<usize>> {
     let end = lists.iter().position(|list| {
         matches!(walk::sole(list), Some(ZshCommand::FuncDef(node))
@@ -409,7 +376,6 @@ pub fn window_lists(lists: &[ZshList]) -> Option<Range<usize>> {
     (start < end).then_some(start..end)
 }
 
-/// The lines `range` owns when its statements start and end whole segments.
 fn owned_lines(script: &Script, range: &Range<usize>) -> Option<RangeInclusive<usize>> {
     let mut index = 0;
     let mut first = None;
@@ -432,7 +398,6 @@ fn owned_lines(script: &Script, range: &Range<usize>) -> Option<RangeInclusive<u
     Some(first?..=last?)
 }
 
-/// Why top-level code would mean something else inside a function, if it would.
 pub fn hazard(lists: &[ZshList]) -> Option<&'static str> {
     let mut visits = Vec::new();
     walk::visit(lists, 0, &mut visits);
@@ -472,7 +437,6 @@ fn names_zero(text: &str) -> Option<&'static str> {
     (!scan.zero_refs.is_empty() || !scan.unsupported_zero.is_empty()).then_some("$0 reference")
 }
 
-/// Whether running `lists` calls `compinit`, anonymous functions included.
 pub fn calls_compinit(lists: &[ZshList]) -> bool {
     let mut visits = Vec::new();
     walk::visit(lists, 0, &mut visits);

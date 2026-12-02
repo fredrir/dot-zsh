@@ -6,7 +6,6 @@ use super::ledger::{ANY, Key, Touch, static_name};
 
 pub(crate) const KIND: &str = "bindkey";
 
-/// What `bindkey` with these argument values binds, removes or reads.
 pub(crate) fn touches(values: &[String]) -> Vec<(Touch, Key)> {
     let mut flags = String::new();
     let mut keymap = None;
@@ -87,7 +86,6 @@ pub(crate) fn touches(values: &[String]) -> Vec<(Touch, Key)> {
     out
 }
 
-/// Whether binding name `own` stands for `name`, through a `*` keymap or key.
 pub(crate) fn covers(own: &str, name: &str) -> bool {
     match (own.split_once(' '), name.split_once(' ')) {
         (Some((own_map, own_key)), Some((map, key))) => {
@@ -104,7 +102,6 @@ fn group(keymap: &str) -> String {
     }
 }
 
-/// The key sequence bindkey reads from `spec`, in one spelling.
 pub(crate) fn key_name(spec: &str) -> String {
     if static_name(spec) == ANY {
         return ANY.to_string();
@@ -127,7 +124,6 @@ pub(crate) fn key_name(spec: &str) -> String {
     out
 }
 
-/// Bytes of a key spec, with bindkey's `\` escapes, `\M-`, `\C-` and `^X` read.
 fn key_bytes(spec: &str) -> Vec<u8> {
     let bytes = spec.as_bytes();
     let (mut out, mut meta, mut control, mut index) = (Vec::new(), false, false, 0);

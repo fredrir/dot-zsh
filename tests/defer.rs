@@ -80,8 +80,6 @@ precmd_functions+=(_first)
 PROMPT='READY> '
 "#;
 
-/// What ran in which order, logged to a file the compiler does not track, and
-/// what startup left defined.
 const REPORT: &str = r#"print -r -- "order=${(j: :)${(f)"$(<$HOME/order.log)"}} alias=$+aliases[al] fns=$+functions[alpha_fn]$+functions[tool_fn]$+functions[late_fn] hidden=${hidden-unset} locals=${locals_var-unset} comp=$_comps[shared-cmd] left=${(k)functions[(I)__dz_*]}${+__dz_fpath}" >| $HOME/report"#;
 
 const TOOL: &str = "#!/bin/sh\nprintf 'mark tool\\ntool_fn() { print tool }\\n'\n";
@@ -141,7 +139,6 @@ fn build(root: &Path) -> Ran {
         .run()
 }
 
-/// An interactive zsh on a pty, with its rc files and history in `root`.
 struct Shell {
     child: Child,
     master: Pty,
@@ -186,14 +183,12 @@ impl Shell {
         self.master.write_all(keys.as_bytes()).unwrap();
     }
 
-    /// Waits for `file`, reading the pty so the shell never blocks on output.
     fn wait_for_file(&mut self, file: &Path) -> String {
         self.wait_until(|_| file.exists() && fs::metadata(file).is_ok_and(|meta| meta.len() > 0));
         std::thread::sleep(Duration::from_millis(50));
         fs::read_to_string(file).unwrap()
     }
 
-    /// Runs until the shell exits on its own.
     fn finish(mut self) -> String {
         let deadline = Instant::now() + Duration::from_secs(20);
         while self.child.try_wait().unwrap().is_none() {
@@ -333,7 +328,6 @@ fn keys_typed_before_the_prompt_see_deferred_key_bindings() {
     shell.wait_until(|_| fs::read_to_string(&log).is_ok_and(|log| log.contains("widget")));
 }
 
-/// A clap-style completion script: autoloadable, or sourced to bind itself.
 const COMPLETION: &str = "#!/bin/sh\nprintf '%s\\n' '#compdef comptool' '' '_comptool() { print -r -- completing }' '' 'if [ \"$funcstack[1]\" = \"_comptool\" ]; then' '    _comptool \"$@\"' 'else' '    compdef _comptool comptool' 'fi'\n";
 
 const COMPLETED: &str = "print -r -- comp=$_comps[comptool] fpath=${fpath[(I)*zshrc.completions]}; _comptool; print -r -- source=${functions_source[_comptool]:t}";

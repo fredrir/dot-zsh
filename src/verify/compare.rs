@@ -12,15 +12,12 @@ use crate::compile::{RESUME, eval_statement};
 use crate::native;
 use crate::scan::{self, Substitution};
 
-/// Parameters whose value is new in each shell.
 const SESSION: &[&str] = &["ATUIN_SESSION"];
 
-/// Table, then name, to value.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Dump(pub BTreeMap<String, BTreeMap<String, String>>);
 
 impl Dump {
-    /// NUL-separated table, name and value records, up to an `end` record.
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let mut fields = bytes
             .split(|byte| *byte == 0)
@@ -44,10 +41,8 @@ impl Dump {
     }
 }
 
-/// What the build adds to the bundle's state on purpose.
 #[derive(Debug, Default)]
 pub struct Expected {
-    /// Directories of completion scripts the bundle puts first on `fpath`.
     pub completions: Vec<String>,
 }
 
@@ -59,12 +54,9 @@ pub struct Difference {
     pub sources: Option<String>,
 }
 
-/// Characters kept ahead of where two excerpts part.
 const CONTEXT: usize = 20;
 
 impl Difference {
-    /// The first line where the values part, from shortly before the first
-    /// character that differs, each cut to `width` characters.
     pub fn excerpt(&self, width: usize) -> (String, String) {
         let (Some(bundle), Some(sources)) = (&self.bundle, &self.sources) else {
             let side = |value: &Option<String>| {
@@ -105,7 +97,6 @@ impl Difference {
     }
 }
 
-/// Control characters but tabs as escapes, so they print as text.
 pub fn visible(text: &str) -> String {
     text.chars()
         .flat_map(|character| match character {
@@ -123,7 +114,6 @@ fn cut(text: &str, width: usize) -> String {
     }
 }
 
-/// Entries the two dumps disagree on, by table and name.
 pub fn differences(bundle: &Dump, sources: &Dump, expected: &Expected) -> Vec<Difference> {
     let bundle = normalize(bundle, Some(expected));
     let sources = normalize(sources, None);
@@ -151,23 +141,19 @@ pub fn differences(bundle: &Dump, sources: &Dump, expected: &Expected) -> Vec<Di
     found
 }
 
-/// The dump without what only one side has by design; `expected` for the bundle's.
 fn normalize(dump: &Dump, expected: Option<&Expected>) -> Dump {
     let mut tables = BTreeMap::new();
     for (table, entries) in &dump.0 {
         let mut kept = BTreeMap::new();
         for (name, value) in entries.iter().filter(|(name, _)| !own(name)) {
             let value = match (table.as_str(), expected) {
-                // The bundle's `type` and `whence` that report where functions came from
                 ("functions", Some(_))
                     if matches!(name.as_str(), "type" | "whence")
                         && value.contains("_dot_zsh_whence") =>
                 {
                     continue;
                 }
-                // The switch that makes `~/.zshrc` load the sources
                 ("parameters" | "types", None) if name == "DOT_ZSH_SKIP" => continue,
-                // The bundle's completion scripts come first on `fpath`
                 ("parameters", Some(expected)) if name == "fpath" || name == "FPATH" => {
                     let separator = if name == "fpath" { '\n' } else { ':' };
                     value
@@ -176,7 +162,6 @@ fn normalize(dump: &Dump, expected: Option<&Expected>) -> Dump {
                         .collect::<Vec<_>>()
                         .join(&separator.to_string())
                 }
-                // Hook indices follow what was added and removed before; the order counts
                 ("zstyles", _) if name.starts_with("zle-") && name.ends_with(" widgets") => {
                     hook_order(value)
                 }
@@ -189,8 +174,6 @@ fn normalize(dump: &Dump, expected: Option<&Expected>) -> Dump {
     Dump(tables)
 }
 
-/// dot-zsh's helpers, folded values and saved `$0`s, and the verify hook;
-/// leftover deferred units are not its own.
 fn own(name: &str) -> bool {
     name.starts_with("_dot_zsh_")
         || name.starts_with("__dzv_")
@@ -223,21 +206,15 @@ fn hook_order(value: &str) -> String {
 fn same(table: &str, name: &str, bundle: Option<&String>, sources: Option<&String>) -> bool {
     match (bundle, sources) {
         (Some(bundle), Some(sources)) if bundle == sources => true,
-        // A missing parameter shows under parameters
         (None, _) | (_, None) if table == "types" => true,
-        // Present in both, new in each shell
         (Some(_), Some(_)) if table == "parameters" && SESSION.contains(&name) => true,
         (Some(bundle), None) if queue_residue(table, name, bundle) => true,
-        // Deferred compinit runs after `zsh/complist` loads, so it wraps `menu-select` too
         _ if complist_wrapped(table, name, bundle, sources) => true,
         (Some(bundle), Some(sources)) if table == "functions" => rewritten(bundle, sources),
         _ => false,
     }
 }
 
-/// What `_defer_schedule` leaves once the queue drained: `add-zle-hook-widget`,
-/// its dispatchers and the queue's widgets, only in the bundle when the sources
-/// queue nothing.
 fn queue_residue(table: &str, name: &str, value: &str) -> bool {
     match table {
         "functions" => name == "add-zle-hook-widget" || name.starts_with("azhw:"),
@@ -250,8 +227,6 @@ fn queue_residue(table: &str, name: &str, value: &str) -> bool {
     }
 }
 
-/// `menu-select`, or zsh-autosuggestions' copy of it, as the completion widget
-/// compinit makes in the bundle and as complist's builtin in the sources.
 fn complist_wrapped(
     table: &str,
     name: &str,
@@ -278,10 +253,6 @@ fn complist_wrapped(
     }
 }
 
-/// Whether a function body from the bundle is the sources' as the build
-/// rewrites it: native expansions, folded `$(cmd)` and `eval "$(cmd)"`
-/// inlined as a block. Both are zsh's own listing, so layout and quoting
-/// alike; what zsh read as aliases in the sources stays a difference.
 fn rewritten(bundle: &str, sources: &str) -> bool {
     let (bundle, sources) = (unquoted(&unwrap_natives(bundle)), unquoted(sources));
     let sources = sources.as_str();
@@ -296,7 +267,6 @@ fn rewritten(bundle: &str, sources: &str) -> bool {
         })
 }
 
-/// A line of the sources' body and where it starts.
 struct Line<'a> {
     text: &'a str,
     start: usize,
@@ -314,7 +284,6 @@ fn lines(text: &str) -> Vec<Line<'_>> {
         .collect()
 }
 
-/// Line ranges where the two bodies differ, adjacent changes merged.
 fn hunks(old: &[&str], new: &[&str]) -> Vec<(Range<usize>, Range<usize>)> {
     let mut hunks: Vec<(Range<usize>, Range<usize>)> = Vec::new();
     for op in capture_diff_slices(Algorithm::Myers, old, new) {
@@ -351,7 +320,6 @@ fn aligned(old: &[&str], new: &[Line], text: &str, substitutions: &[Substitution
     at_old == old.len() && at_new == new.len()
 }
 
-/// Whether `line` is `old` with a command substitution at each `${__dzN}`.
 fn folded(old: &str, line: &Line, substitutions: &[Substitution]) -> bool {
     let pieces = constant_pieces(old);
     if pieces.len() < 2 {
@@ -377,7 +345,6 @@ fn folded(old: &str, line: &Line, substitutions: &[Substitution]) -> bool {
     false
 }
 
-/// The text around each `${__dzN}` in `line`.
 fn constant_pieces(line: &str) -> Vec<&str> {
     let mut pieces = Vec::new();
     let mut start = 0;
@@ -399,7 +366,6 @@ fn constant_pieces(line: &str) -> Vec<&str> {
     pieces
 }
 
-/// The end of the outermost command substitution starting at `start`.
 fn substitution_at(substitutions: &[Substitution], start: usize) -> Option<usize> {
     substitutions
         .iter()
@@ -408,9 +374,6 @@ fn substitution_at(substitutions: &[Substitution], start: usize) -> Option<usize
         .max()
 }
 
-/// Lines of the `{ } always` block opening `old` that stands for the
-/// `eval "$(cmd)"` in `line`: it opens where the `eval` stood and closes at
-/// the same indent, ahead of what followed it.
 fn inlined(old: &[&str], line: &Line, text: &str, substitutions: &[Substitution]) -> Option<usize> {
     let end = line.start + line.text.len();
     substitutions
@@ -438,9 +401,6 @@ fn inlined(old: &[&str], line: &Line, text: &str, substitutions: &[Substitution]
         })
 }
 
-/// `body` without a backslash before a plain character starting a word, which
-/// the build adds so a bundle read as text expands no alias twice; a parsed
-/// body runs the same either way.
 fn unquoted(body: &str) -> String {
     let bytes = body.as_bytes();
     let mut out = String::with_capacity(body.len());
@@ -460,7 +420,6 @@ fn unquoted(body: &str) -> String {
     out
 }
 
-/// `body` with each native expansion back to the substitution it stands for.
 fn unwrap_natives(body: &str) -> String {
     let mut body = body.to_string();
     for substitute in native::substitutes() {

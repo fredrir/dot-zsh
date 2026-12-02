@@ -10,21 +10,16 @@ use crate::quote;
 use crate::script;
 use crate::verify::shell::{self, Startup};
 
-/// The function whose first run is recorded.
 pub const BIND: &str = "_zsh_autosuggest_bind_widgets";
 
-/// Stands for the binding code after a compiled zsh-autosuggestions.
 pub const PLACEHOLDER: &str = ": __dz_autosuggest\n";
 
-/// `_dot_zsh_autosuggest_key`: what the binding reads, as one string.
 const KEY: &str = include_str!("../assets/autosuggest.zsh");
 
 const HOOK: &str = include_str!("../assets/capture.zsh");
 
-/// The one parameter the binding sets.
 const COUNTS: &str = "_ZSH_AUTOSUGGEST_BIND_COUNTS";
 
-/// What the first binding changed, from a shell whose key was `key`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Binding {
     pub key: String,
@@ -34,8 +29,6 @@ pub struct Binding {
 }
 
 impl Binding {
-    /// The records `assets/capture.zsh` dumps; an error for a change the
-    /// code cannot make.
     pub fn parse(dump: &str) -> Result<Self, String> {
         let mut fields = dump.split('\0');
         let mut binding = Binding::default();
@@ -61,8 +54,6 @@ impl Binding {
         }
     }
 
-    /// The bundle's code after zsh-autosuggestions: its first binding makes
-    /// these changes while the key holds, then the plugin's own binding is back.
     pub fn code(&self) -> Result<String, String> {
         let mut definitions = String::new();
         for (name, body) in &self.functions {
@@ -121,8 +112,6 @@ impl Binding {
     }
 }
 
-/// What a shell started from `bundle` binds; kept between builds by the
-/// bundle's text. `record` runs the shell, after `prepare` puts the bundle in place.
 pub fn binding(
     cache: &mut Cache,
     zsh: &Path,

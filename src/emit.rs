@@ -3,13 +3,8 @@ use std::path::{Path, PathBuf};
 use crate::fold::Constants;
 use crate::quote;
 
-/// `type` and `whence` that report where bundled functions were defined.
 const WHENCE: &str = include_str!("../assets/whence.zsh");
 
-/// The bundle: a background `zcompile` when zsh read it as text, as it does
-/// when its wordcode is older or from another zsh version, kept only if the
-/// bundle it compiled is still current, folded values, helpers, then the code
-/// in one block, which zsh parses before any of it runs, read as text or as wordcode.
 pub fn bundle(
     path: &Path,
     source: &Path,
@@ -55,8 +50,6 @@ pub fn bundle(
     Ok(prelude + &body)
 }
 
-/// Sourced by `.zshenv` in interactive shells: skips the global startup
-/// files the bundle runs, unless anything they depend on changed since.
 pub fn guard(
     path: &Path,
     bundle: &Path,
@@ -93,7 +86,6 @@ pub fn guard(
     Ok(text)
 }
 
-/// Removes a guard whose section is gone; returns whether one existed.
 pub fn remove_guard(path: &Path, dry_run: bool) -> Result<bool, String> {
     if path.symlink_metadata().is_err() {
         return Ok(false);
@@ -105,7 +97,6 @@ pub fn remove_guard(path: &Path, dry_run: bool) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Writes the guard when its text changed or a source is newer than it.
 pub fn write_guard(
     path: &Path,
     text: &str,
@@ -146,7 +137,6 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     })
 }
 
-/// `name<TAB>file:line` per bundled function; returns whether it changed.
 pub fn write_origins(
     path: &Path,
     origins: &std::collections::BTreeMap<String, String>,

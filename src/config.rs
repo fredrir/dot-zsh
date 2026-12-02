@@ -27,9 +27,7 @@ pub struct Target {
     pub source: PathBuf,
     #[serde(default)]
     pub env: Vec<PathBuf>,
-    /// Linked as `~/.zprofile`; compiled in with the global startup files.
     pub profile: Option<PathBuf>,
-    /// Compiles the global startup files zsh reads before `.zshrc` into this target.
     #[serde(default)]
     pub system: bool,
 }
@@ -39,10 +37,8 @@ pub struct Target {
 pub struct System {
     #[serde(default = "default_global_dir")]
     pub dir: PathBuf,
-    /// Variables known while the global startup files run.
     #[serde(default)]
     pub ambient: Vec<String>,
-    /// Prefix for `path_helper`'s `/etc/paths` and `/etc/manpaths` data, as `PATH_HELPER_ROOT`.
     #[serde(default)]
     pub path_helper_root: String,
 }
@@ -57,7 +53,6 @@ impl Default for System {
     }
 }
 
-/// Where zsh was built to read `zprofile` and `zshrc`.
 fn default_global_dir() -> PathBuf {
     PathBuf::from(if cfg!(target_os = "macos") {
         "/etc"
@@ -88,20 +83,15 @@ fn default_timeout() -> u64 {
     5000
 }
 
-/// Code run after the first prompt, through the dotfiles' `defer`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Defer {
-    /// oh-my-zsh's compinit section.
     #[serde(default)]
     pub compinit: bool,
-    /// oh-my-zsh plugin names; glob patterns.
     #[serde(default)]
     pub plugins: Vec<String>,
-    /// `cached_eval` names; glob patterns.
     #[serde(default)]
     pub evals: Vec<String>,
-    /// Sourced files relative to the root; glob patterns.
     #[serde(default)]
     pub files: Vec<String>,
 }

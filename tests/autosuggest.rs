@@ -22,7 +22,6 @@ for file in $zsh_plugin_sources; do
 done
 "#;
 
-/// zsh-autosuggestions' binding, which logs each widget it binds through `eval`.
 const PLUGIN: &str = r#"typeset -g ZSH_AUTOSUGGEST_ORIGINAL_WIDGET_PREFIX=autosuggest-orig-
 typeset -ga ZSH_AUTOSUGGEST_CLEAR_WIDGETS=(history-search-forward)
 typeset -ga ZSH_AUTOSUGGEST_IGNORE_WIDGETS=('orig-*' beep 'zle-*')

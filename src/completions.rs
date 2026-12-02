@@ -14,18 +14,14 @@ use crate::script::{self, Script};
 
 #[derive(Debug, Default)]
 pub struct Completions {
-    /// Where the files go; `None` keeps completion scripts inlined.
     dir: Option<PathBuf>,
-    /// Whether the directory was put on `fpath` ahead of a `compinit`.
     placed: bool,
     files: BTreeMap<String, String>,
 }
 
-/// What writing the files changed.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Written {
     pub changed: bool,
-    /// A file was added, removed or bound to other commands.
     pub bindings: bool,
 }
 
@@ -41,22 +37,17 @@ impl Completions {
         self.dir.as_deref()
     }
 
-    /// The statement that puts the directory first on `fpath`.
     pub fn fpath(&self) -> Option<String> {
         let dir = self.dir.as_ref()?.to_str()?;
         Some(format!("fpath=({} \"${{fpath[@]}}\")\n", quote::word(dir)))
     }
 
-    /// The `fpath` statement for code ahead of a `compinit`; from then on
-    /// scripts are taken as files.
     pub fn place(&mut self) -> String {
         let text = self.fpath().unwrap_or_default();
         self.placed |= !text.is_empty();
         text
     }
 
-    /// Takes `script` as a file when it is a clean autoloadable `#compdef`
-    /// script; returns the file and the line of each function it defines.
     pub fn take(&mut self, script: &Script) -> Option<(PathBuf, Vec<(String, usize)>)> {
         if !self.placed {
             return None;
@@ -83,7 +74,6 @@ impl Completions {
         self.files.is_empty()
     }
 
-    /// Writes the files and removes the ones no longer produced.
     pub fn write(&self, dry_run: bool) -> Result<Written, String> {
         let Some(dir) = &self.dir else {
             return Ok(Written::default());
@@ -127,10 +117,6 @@ impl Completions {
     }
 }
 
-/// The function a clean autoloadable `#compdef` script is named for: after
-/// a `#compdef` line of plain names, only function definitions, `autoload`,
-/// `compdef` of that function to those names, and a last
-/// `if [ "$funcstack[1]" = "_NAME" ]` that calls it when autoloaded.
 pub fn autoloadable(script: &Script) -> Option<String> {
     let names: Vec<String> = script
         .text
@@ -170,8 +156,6 @@ pub fn autoloadable(script: &Script) -> Option<String> {
     defines.then_some(function)
 }
 
-/// Functions a definition statement defines: `name() {...}`, optionally
-/// guarded as `(( $+functions[name] )) || name() {...}`.
 fn defined(list: &ZshList) -> Option<Vec<String>> {
     if list.flags.async_ || list.sublist.flags.not || list.sublist.pipe.next.is_some() {
         return None;
@@ -197,12 +181,10 @@ fn defined(list: &ZshList) -> Option<Vec<String>> {
     })
 }
 
-/// `compdef FUNCTION NAMES...`, binding exactly the `#compdef` names.
 fn binds(words: &[String], function: &str, names: &[String]) -> bool {
     words.len() > 2 && words[1] == function && words[2..] == *names
 }
 
-/// The function in `if [ "$funcstack[1]" = "_NAME" ]; then _NAME ...; [else compdef ...;] fi`.
 fn dispatch(list: &ZshList, names: &[String]) -> Option<String> {
     let ZshCommand::If(node) = walk::sole(list)? else {
         return None;

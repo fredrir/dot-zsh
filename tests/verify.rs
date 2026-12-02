@@ -57,7 +57,6 @@ fn dot_zsh(root: &Path, args: &[&str]) -> Ran {
     in_terminal(root, args, None)
 }
 
-/// `dot-zsh` run from a terminal that sets `TERM_PROGRAM`, if any.
 fn in_terminal(root: &Path, args: &[&str], terminal: Option<&str>) -> Ran {
     let command = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
         .arg("--root")

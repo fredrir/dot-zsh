@@ -15,33 +15,23 @@ use crate::state::State;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Prints `same` when `$1` and `$2`, as function bodies, print back alike.
 const SAME_CODE: &str = "eval \"__dz_left() {\n$1\n}\" && eval \"__dz_right() {\n$2\n}\" && \
 [[ $functions[__dz_left] == \"$functions[__dz_right]\" ]] && print same";
 
-/// Prints `same` when zsh reads `$2` with the aliases `$1` sets as it reads
-/// `$3` without aliases, and reads `$5` alike with the aliases `$4` sets.
 const SAME_EXPANSION: &str = "eval \"$1\" && eval \"__dz_left() {\n$2\n}\" && setopt no_aliases && \
 eval \"__dz_right() {\n$3\n}\" && [[ $functions[__dz_left] == \"$functions[__dz_right]\" ]] || exit\n\
 unalias -m '*' 2>/dev/null; unalias -s -m '*' 2>/dev/null; setopt aliases\n\
 eval \"$4\" && eval \"__dz_text() {\n$5\n}\" && setopt no_aliases && \
 eval \"__dz_code() {\n$5\n}\" && [[ $functions[__dz_text] == \"$functions[__dz_code]\" ]] && print same";
 
-/// What zsh is asked to confirm about one statement's alias expansion.
 pub struct Expansion<'a> {
-    /// `alias` commands for the aliases zsh parses the statement with.
     pub aliases: &'a str,
     pub original: &'a str,
-    /// The statement with its expansions, unquoted.
     pub expanded: &'a str,
-    /// `alias` commands for every name a bundle read as text may have set.
     pub seen: &'a str,
-    /// The statement as the bundle spells it.
     pub protected: &'a str,
 }
 
-/// Whether zsh expands `original` as `expanded`, and reads `protected` the
-/// same with or without the aliases in `seen`; kept between builds.
 pub fn same_expansion(zsh: &Path, expansion: &Expansion, cache: &mut Cache) -> bool {
     let program = zsh.to_string_lossy().into_owned();
     let parts = [
@@ -75,7 +65,6 @@ pub fn same_expansion(zsh: &Path, expansion: &Expansion, cache: &mut Cache) -> b
         .is_ok_and(|output| output.trim() == "same")
 }
 
-/// `$SHELL` when it is a zsh, else the first `zsh` on the search path.
 pub fn shell(search: &State) -> Option<PathBuf> {
     std::env::var_os("SHELL")
         .map(PathBuf::from)
@@ -88,7 +77,6 @@ pub fn shell(search: &State) -> Option<PathBuf> {
         .or_else(|| search.command("zsh").flatten())
 }
 
-/// The `ZSH_VERSION` of `zsh`, as its wordcode records it.
 pub fn shell_version(zsh: &Path, cache: &mut Cache) -> Result<String, String> {
     let argv = [
         zsh.to_string_lossy().into_owned(),
@@ -104,8 +92,6 @@ pub fn shell_version(zsh: &Path, cache: &mut Cache) -> Result<String, String> {
     }
 }
 
-/// Whether `zsh` reads `left` and `right` as the same code; kept between
-/// builds by the texts' hashes.
 pub fn same_code(zsh: &Path, left: &str, right: &str, cache: &mut Cache) -> bool {
     let program = zsh.to_string_lossy().into_owned();
     let identity = [
@@ -133,7 +119,6 @@ pub fn path(source: &Path) -> PathBuf {
     PathBuf::from(format!("{}.zwc", source.display()))
 }
 
-/// The `ZSH_VERSION` a `.zwc` header records.
 pub fn version(wordcode: &Path) -> Option<String> {
     let mut header = Vec::new();
     fs::File::open(wordcode)
@@ -149,7 +134,6 @@ pub fn version(wordcode: &Path) -> Option<String> {
     String::from_utf8(version[..end].to_vec()).ok()
 }
 
-/// Whether zsh `version` would load `wordcode` in place of `source`.
 pub fn current(source: &Path, wordcode: &Path, version: &str) -> bool {
     let newer = match (modified(wordcode), modified(source)) {
         (Some(wordcode), Some(source)) => wordcode > source,
@@ -158,8 +142,6 @@ pub fn current(source: &Path, wordcode: &Path, version: &str) -> bool {
     newer && self::version(wordcode).as_deref() == Some(version)
 }
 
-/// `zcompile -U` into a staging file, renamed over the source's `.zwc` once
-/// it is strictly newer than the source.
 pub fn compile(zsh: &Path, source: &Path) -> Result<(), String> {
     let wordcode = path(source);
     let staging = PathBuf::from(format!("{}.{}.zwc", source.display(), std::process::id()));
