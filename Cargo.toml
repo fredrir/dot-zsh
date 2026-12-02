@@ -8,8 +8,31 @@ repository   = "https://github.com/fredrir/dot-zsh"
 rust-version = "1.97"
 publish      = false
 
+[package.metadata.cargo-shear]
+ignored-paths = ["tests/unit/**/*.rs"]
+
 [lints.rust]
-unsafe_code = "forbid"
+unreachable_pub = "warn"
+unsafe_code     = "forbid"
+
+[lints.clippy]
+pedantic                = { level = "warn", priority = -1 }
+assert_is_empty         = "allow"
+format_collect          = "allow"
+format_push_string      = "allow"
+match_bool              = "allow"
+missing_errors_doc      = "allow"
+missing_panics_doc      = "allow"
+module_name_repetitions = "allow"
+must_use_candidate      = "allow"
+similar_names           = "allow"
+single_match_else       = "allow"
+dbg_macro               = "deny"
+expect_used             = "deny"
+print_stderr            = "deny"
+print_stdout            = "deny"
+todo                    = "deny"
+unwrap_used             = "deny"
 
 [lib]
 name = "dot_zsh"
@@ -28,6 +51,7 @@ serde         = { version = "1.0.229", features = ["derive"] }
 serde_json    = "1.0.154"
 similar       = "3.2.1"
 tempfile      = "3.27.0"
+thiserror     = "2.0.21"
 toml          = "1.2.3"
 zshrs-parse   = "0.10.9"
 

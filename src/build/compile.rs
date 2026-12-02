@@ -1,0 +1,156 @@
+use std::time::Duration;
+
+use super::artifacts::{File, Guard};
+use super::plan::{Plan, System, Target};
+use crate::compile::completions::Completions;
+use crate::compile::defer::Deferral;
+use crate::compile::system::{Outcome, Startup, StartupAliases};
+use crate::compile::{self, Compiler, Output, Settings};
+use crate::diag::{Diagnostic, Result};
+use crate::emit;
+use crate::eval::state::State;
+use crate::exec::cache::Cache;
+use crate::exec::fold::Folder;
+
+pub(super) struct Compiled {
+    pub output: Output,
+    pub guard: Option<Guard>,
+    pub system: Option<bool>,
+}
+
+enum Section {
+    Compiled { text: String, guard: Guard },
+    Kept,
+}
+
+impl Compiled {
+    pub(super) fn bundle(&self, target: &Target) -> Result<String> {
+        emit::bundle(
+            &target.bundle,
+            &target.source,
+            &target.origins,
+            &self.output.constants,
+            &self.output.helpers,
+            &self.output.body,
+        )
+    }
+}
+
+pub(super) fn compile(plan: &Plan, target: &Target, cache: Cache) -> Result<Compiled> {
+    let mut compiler = Compiler::new(settings(plan, target, cache)?);
+    let (section, aliases) = match &target.system {
+        Some(system) => {
+            let (section, aliases) = startup(&mut compiler, plan, target, system)?;
+            (Some(section), Some(aliases))
+        }
+        None => (None, None),
+    };
+    let system = section
+        .as_ref()
+        .map(|section| matches!(section, Section::Compiled { .. }));
+    let (text, guard) = match section {
+        Some(Section::Compiled { text, guard }) => (text, Some(guard)),
+        _ => (String::new(), None),
+    };
+    if let Some(aliases) = &aliases {
+        compiler.apply_aliases(&aliases.zshenv);
+    }
+    for env in &target.env {
+        compiler.analyze(env)?;
+    }
+    if let Some(aliases) = &aliases {
+        compiler.apply_aliases(&aliases.rcs);
+    }
+    let body = compiler.root(&target.entry)?;
+    let mut output = compiler.finish(text + &body)?;
+    place_completions(&mut output);
+    Ok(Compiled {
+        output,
+        guard,
+        system,
+    })
+}
+
+fn settings(plan: &Plan, target: &Target, cache: Cache) -> Result<Settings> {
+    let config = &plan.config;
+    Ok(Settings {
+        root: plan.root.clone(),
+        state: State::new(plan.ambient.clone(), plan.host.clone(), plan.path.clone()),
+        folder: Folder::new(
+            config.fold_commands(),
+            Duration::from_millis(config.fold.timeout_ms),
+            cache,
+        ),
+        path_helper_root: config.system.path_helper_root.clone(),
+        zsh: plan.zsh.as_ref().ok().map(|zsh| zsh.path.clone()),
+        deferral: Deferral::new(&config.defer, &plan.root)?,
+        completions: Completions::new(target.completions.clone()),
+        build_path: plan.build_path.clone(),
+    })
+}
+
+fn startup(
+    compiler: &mut Compiler,
+    plan: &Plan,
+    target: &Target,
+    system: &System,
+) -> Result<(Section, StartupAliases)> {
+    let startup = Startup {
+        dir: &plan.config.system.dir,
+        link: plan.zdotdir()?.join(".zprofile"),
+        profile: system.profile.clone(),
+        env: &target.env,
+    };
+    let state = State::new(plan.system_ambient.clone(), plan.host.clone(), Vec::new());
+    let aliases = compiler.startup_aliases(state.clone(), &startup);
+    let mut state = state;
+    aliases.zshenv.apply(&mut state);
+    let section = section(compiler, state, &startup, target)?;
+    Ok((section, aliases))
+}
+
+fn section(
+    compiler: &mut Compiler,
+    state: State,
+    startup: &Startup,
+    target: &Target,
+) -> Result<Section> {
+    Ok(match compiler.system(state, startup)? {
+        Outcome::Compiled(compiled) => {
+            let sources = compile::unique_paths(compiled.sources);
+            let text = emit::guard(
+                &target.guard,
+                &target.bundle,
+                &sources,
+                compiled.profile.as_deref(),
+            )?;
+            let file = File {
+                path: target.guard.clone(),
+                text,
+            };
+            Section::Compiled {
+                text: compiled.text,
+                guard: Guard::Write { file, sources },
+            }
+        }
+        Outcome::Empty => Section::Kept,
+        Outcome::Kept {
+            path,
+            reason,
+            fixable,
+        } => {
+            compiler.report(Diagnostic::GlobalRcsKept { path, reason }, fixable);
+            Section::Kept
+        }
+    })
+}
+
+fn place_completions(output: &mut Output) {
+    match output.completions.fpath() {
+        Some(fpath) if output.completions.is_empty() => {
+            output.body = output.body.replace(&fpath, "");
+        }
+        Some(fpath) if !output.body.contains(&fpath) => output.body.insert_str(0, &fpath),
+        _ => {}
+    }
+}

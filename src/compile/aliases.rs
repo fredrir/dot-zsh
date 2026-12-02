@@ -4,17 +4,21 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use zshrs_parse::parser::{ZshCommand, ZshList};
+use crate::syntax::{Command, List};
 
-use super::edits::Edits;
-use super::ledger::{ANY, Key, Touch};
-use super::walk::{self, Visit};
-use super::{Compiler, Cx, EVAL_FRAMES, Origin, RAISE, STOPPED};
-use crate::alias::{self, Kind, Left};
-use crate::expand;
-use crate::scan;
-use crate::script::{self, Script};
-use crate::wordcode::{self, Expansion};
+use super::ledger::{ANY, Key, Namespace, Touch};
+use super::rules::Helper;
+use super::text::EVAL_FRAMES;
+use super::{Compiler, Cx, Origin, RAISE, STOPPED};
+use crate::diag::Diagnostic;
+use crate::eval::alias::{self, Kind, Left};
+use crate::eval::expand;
+use crate::exec::probe::{self, Expansion};
+use crate::syntax::edits::{Edit, Edits};
+use crate::syntax::known::Known;
+use crate::syntax::script::{self, Script};
+use crate::syntax::walk::{self, Visit};
+use crate::syntax::{self, lexer, scan};
 
 const PATH_DEPENDENT: &[&str] = &[
     "not known on every path",
@@ -34,7 +38,7 @@ const TABLES: &[&str] = &[
 ];
 
 impl Compiler {
-    pub(super) fn alias_command(&mut self, command: &str, args: &[String]) {
+    pub(super) fn alias_command(&mut self, command: Known, args: &[String]) {
         let mut flags = String::new();
         let mut operands = Vec::new();
         let mut ended = false;
@@ -53,11 +57,11 @@ impl Compiler {
         let suffix = flags.contains('s');
         let values: Vec<Option<String>> = operands
             .iter()
-            .map(|operand| expand::scalar(operand, &self.state))
+            .map(|operand| expand::scalar(operand, &self.progress.state))
             .collect();
-        let table = &mut self.state.alias_table;
+        let table = &mut self.progress.state.alias_table;
         match command {
-            "alias" if !flags.contains('L') => {
+            Known::Alias if !flags.contains('L') => {
                 let kind = match (suffix, flags.contains('g')) {
                     (true, _) => Kind::Suffix,
                     (false, true) => Kind::Global,
@@ -77,8 +81,8 @@ impl Compiler {
                     }
                 }
             }
-            "unalias" if flags.contains('a') => table.remove_where(suffix, |_| true),
-            "unalias" => {
+            Known::Unalias if flags.contains('a') => table.remove_where(suffix, |_| true),
+            Known::Unalias => {
                 for value in values {
                     match (value, flags.contains('m')) {
                         (Some(pattern), true) => match glob::Pattern::new(&pattern) {
@@ -90,7 +94,7 @@ impl Compiler {
                     }
                 }
             }
-            "disable" | "enable" if flags.contains('a') => {
+            Known::Disable | Known::Enable if flags.contains('a') => {
                 for value in values {
                     match value {
                         Some(name) => table.forget(&name),
@@ -102,51 +106,58 @@ impl Compiler {
         }
     }
 
-    pub(super) fn record_alias_body(&mut self, names: &[String], body: &[ZshList]) {
+    pub(super) fn record_alias_body(&mut self, names: &[String], body: &[List]) {
         let commands = alias_commands(body);
         for name in names {
             match commands.is_empty() {
-                true => self.alias_bodies.remove(name),
-                false => self.alias_bodies.insert(name.clone(), commands.clone()),
+                true => self.sticky.alias_bodies.remove(name),
+                false => self
+                    .sticky
+                    .alias_bodies
+                    .insert(name.clone(), commands.clone()),
             };
         }
     }
 
     pub(super) fn alias_call(&mut self, name: &str, args: &[String]) -> bool {
-        if name == "_omz_source" && self.helper_ok("_omz_source") && !self.state.omz_alias_styles {
+        if Helper::parse(name) == Some(Helper::OmzSource)
+            && self.helper_ok(Helper::OmzSource)
+            && !self.progress.state.omz_alias_styles
+        {
             return true;
         }
-        let Some(commands) = self.alias_bodies.get(name).cloned() else {
+        let Some(commands) = self.sticky.alias_bodies.get(name).cloned() else {
             return false;
         };
         let values: Vec<Option<String>> = args
             .iter()
-            .map(|arg| expand::scalar(arg, &self.state))
+            .map(|arg| expand::scalar(arg, &self.progress.state))
             .collect();
         self.alias_effects(&commands, |raw, state| {
             positional(raw, &values).or_else(|| expand::scalar(raw, state))
         })
     }
 
-    pub(super) fn alias_unfollowed(&mut self, lists: &[ZshList]) {
+    pub(super) fn alias_unfollowed(&mut self, lists: &[List]) {
         let commands = alias_commands(lists);
         if !commands.is_empty()
             && !self.alias_effects(&commands, |raw, state| expand::scalar(raw, state))
         {
-            self.state.alias_table.forget_all();
+            self.progress.state.alias_table.forget_all();
         }
     }
 
     fn alias_effects(
         &mut self,
         commands: &[Vec<String>],
-        resolve: impl Fn(&str, &crate::state::State) -> Option<String>,
+        resolve: impl Fn(&str, &crate::eval::state::State) -> Option<String>,
     ) -> bool {
         let mut names = Vec::new();
         for words in commands {
             let Some((command, operands)) = words.split_first() else {
                 continue;
             };
+            let command = Known::parse(command);
             let mut flags = String::new();
             let mut ended = false;
             for operand in operands {
@@ -156,29 +167,29 @@ impl Compiler {
                     continue;
                 }
                 ended = true;
-                let raw = match command.as_str() {
+                let raw = match command {
                     _ if flags.contains('L') => continue,
-                    "alias" => match unquoted_split(operand) {
+                    Some(Known::Alias) => match unquoted_split(operand) {
                         Some(raw) => raw,
                         None => continue,
                     },
                     _ if flags.contains(['a', 'm']) => return false,
                     _ => operand.as_str(),
                 };
-                let kind = match (command.as_str(), flags.contains('s'), flags.contains('g')) {
-                    ("unalias", suffix, _) => Err(suffix),
+                let kind = match (command, flags.contains('s'), flags.contains('g')) {
+                    (Some(Known::Unalias), suffix, _) => Err(suffix),
                     (_, true, _) => Ok(Kind::Suffix),
                     (_, false, true) => Ok(Kind::Global),
                     _ => Ok(Kind::Regular),
                 };
-                match resolve(raw, &self.state) {
+                match resolve(raw, &self.progress.state) {
                     Some(alias) => names.push((alias, kind)),
                     None => return false,
                 }
             }
         }
         for (alias, kind) in names {
-            let table = &mut self.state.alias_table;
+            let table = &mut self.progress.state.alias_table;
             match kind {
                 Ok(kind) => table.define(kind, &alias, None),
                 Err(suffix) => table.maybe_remove(suffix, &alias),
@@ -187,14 +198,14 @@ impl Compiler {
         true
     }
 
-    pub(super) fn alias_option(&mut self, command: &str, args: &[String]) {
+    pub(super) fn alias_option(&mut self, command: Option<Known>, args: &[String]) {
         let values: Vec<Option<String>> = args
             .iter()
-            .map(|arg| expand::scalar(arg, &self.state))
+            .map(|arg| expand::scalar(arg, &self.progress.state))
             .collect();
-        let option = &mut self.state.alias_table.option;
+        let option = &mut self.progress.state.alias_table.option;
         match command {
-            "setopt" | "unsetopt" => {
+            Some(command @ (Known::Setopt | Known::Unsetopt)) => {
                 for value in &values {
                     let Some(value) = value else {
                         *option = None;
@@ -213,10 +224,10 @@ impl Compiler {
                         "noaliases" => false,
                         _ => continue,
                     };
-                    *option = Some(set == (command == "setopt"));
+                    *option = Some(set == (command == Known::Setopt));
                 }
             }
-            "emulate" => {
+            Some(Known::Emulate) => {
                 let words: Vec<&str> = values.iter().flatten().map(String::as_str).collect();
                 if words.len() != values.len() || words.contains(&"-c") {
                     return;
@@ -240,27 +251,37 @@ impl Compiler {
         }
     }
 
-    pub(super) fn alias_touches(&mut self, touches: &[(Touch, Key)]) {
+    pub(super) fn alias_touches(&mut self, touches: &[(Touch, Key)], applied: bool) {
         for (touch, (kind, name)) in touches {
             if *touch == Touch::Call {
                 continue;
             }
-            let table = &mut self.state.alias_table;
+            let table = &mut self.progress.state.alias_table;
             match *kind {
-                "alias" if self.alias_call_handled => {}
-                "alias" if name == ANY => table.forget_all(),
-                "alias" => table.forget(name),
-                "option" if name == ANY || name == "aliases" => table.option = None,
-                "var" if TABLES.contains(&name.as_str()) => table.forget_all(),
-                "var" if name == "options" => table.option = None,
+                Namespace::Alias if applied => {}
+                Namespace::Alias if name == ANY => table.forget_all(),
+                Namespace::Alias => table.forget(name),
+                Namespace::Option if name == ANY || name == "aliases" => table.option = None,
+                Namespace::Var if TABLES.contains(&name.as_str()) => table.forget_all(),
+                Namespace::Var if name == "options" => table.option = None,
                 _ => {}
             }
         }
     }
 
-    pub(super) fn join_alias_exits(&mut self) {
-        for table in self.alias_exits.pop().unwrap_or_default() {
-            self.state.alias_table.merge(&table);
+    pub(super) fn alias_exit_frame<R>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> R,
+    ) -> (R, Vec<alias::Table>) {
+        self.progress.alias_exits.push(Vec::new());
+        let result = run(self);
+        let exits = self.progress.alias_exits.pop().unwrap_or_default();
+        (result, exits)
+    }
+
+    pub(super) fn join_alias_exits(&mut self, exits: Vec<alias::Table>) {
+        for table in exits {
+            self.progress.state.alias_table.merge(&table);
         }
     }
 
@@ -273,7 +294,7 @@ impl Compiler {
         edits: &mut Edits,
         cx: &Cx,
     ) {
-        if cx.analysis || self.dead > 0 {
+        if cx.analysis || cx.scope.dead {
             return;
         }
         let handled = edits.handled_since(script, mark);
@@ -284,62 +305,43 @@ impl Compiler {
         {
             return;
         }
-        let nested: Vec<alias::Edit> = edits
+        let nested: Vec<Edit> = edits
             .aliases
             .iter()
             .filter(|edit| range.start <= edit.range.start && edit.range.end <= range.end)
             .map(|edit| edit.shifted_back(range.start))
             .collect();
         let text = &script.text[range.clone()];
-        let outside = |edit: &alias::Edit| {
+        let outside = |edit: &Edit| {
             let edit = edit.range.start + range.start..edit.range.end + range.start;
             !handled
                 .iter()
                 .any(|done| done.start < edit.end && edit.start < done.end)
         };
         let replaced = edits.replaced_since(mark);
-        match self.alias_rewrite(text, &nested, outside) {
+        match self.alias_rewrite(text, &nested, outside, cx.parse) {
             Ok(found) => edits
                 .aliases
                 .extend(found.iter().map(|edit| edit.shifted(range.start))),
-            Err(left) if event && !replaced && self.runtime_parse_fits(text, &left) => {
+            Err(left) if event && !replaced && runtime_parse_fits(text, &left, cx) => {
                 self.runtime_parse(text, range, edits);
             }
             Err(left) => {
                 let line = script.text[..range.start].matches('\n').count() + 1;
-                self.alias_left(cx, line, left);
+                self.alias_left(cx, line, &left);
             }
         }
     }
 
-    fn runtime_parse_fits(&self, text: &str, left: &Left) -> bool {
-        if !PATH_DEPENDENT.contains(&left.reason) || self.defer_suspended > 0 || self.loops > 0 {
-            return false;
-        }
-        let (Ok(program), Some(_)) = (script::parse(text), alias::words(text)) else {
-            return false;
-        };
-        let scan = scan::scan(text);
-        if scan.unterminated || !scan.zero_refs.is_empty() || !scan.unsupported_zero.is_empty() {
-            return false;
-        }
-        if walk::file_returns(&program.lists) != Some(0) {
-            return false;
-        }
-        let definition = matches!(program.lists.as_slice(), [list]
-            if matches!(walk::sole(list), Some(ZshCommand::FuncDef(node)) if node.auto_call_args.is_none()));
-        definition || !EVAL_FRAMES.iter().any(|name| text.contains(name))
-    }
-
     fn runtime_parse(&mut self, text: &str, range: Range<usize>, edits: &mut Edits) {
-        let words: BTreeSet<String> = alias::words(text)
+        let words: BTreeSet<String> = lexer::words(text)
             .unwrap_or_default()
             .into_iter()
             .filter(|word| word.plain)
             .map(|word| text[word.range].to_string())
             .collect();
         for word in words {
-            self.touch(Touch::Call, ("alias", word));
+            self.touch(Touch::Call, (Namespace::Alias, word));
         }
         let statement = format!(
             "{{ {}\n}} always {{ {STOPPED} }}",
@@ -354,47 +356,47 @@ impl Compiler {
     }
 
     pub(super) fn alias_piece(&mut self, text: String, cx: &Cx) -> String {
-        if cx.analysis || self.dead > 0 {
+        if cx.analysis || cx.scope.dead {
             return text;
         }
-        match self.alias_rewrite(&text, &[], |_| true) {
+        match self.alias_rewrite(&text, &[], |_| true, cx.parse) {
             Ok(found) => alias::apply(&text, &found, true),
             Err(left) => {
-                let line = self.line;
-                self.alias_left(cx, line, left);
+                self.alias_left(cx, cx.line, &left);
                 text
             }
         }
     }
 
-    pub(super) fn alias_rewrite(
+    fn alias_rewrite(
         &mut self,
         text: &str,
-        nested: &[alias::Edit],
-        keep: impl Fn(&alias::Edit) -> bool,
-    ) -> Result<Vec<alias::Edit>, Left> {
-        let words = alias::words(text);
+        nested: &[Edit],
+        keep: impl Fn(&Edit) -> bool,
+        parse: &alias::Table,
+    ) -> Result<Vec<Edit>, Left> {
+        let words = lexer::words(text);
         let mentioned = match &words {
-            Some(words) => alias::mentioned(text, words, &self.alias_parse, &self.alias_seen),
-            None => alias::mentioned_anywhere(text, &self.alias_parse, &self.alias_seen),
+            Some(words) => alias::mentioned(text, words, parse, &self.sticky.alias_seen),
+            None => alias::mentioned_anywhere(text, parse, &self.sticky.alias_seen),
         };
         if !mentioned && nested.is_empty() {
             return Ok(Vec::new());
         }
-        let Some(zsh) = self.zsh.clone() else {
+        let Some(zsh) = self.inputs.zsh() else {
             return Err(Left {
                 name: String::new(),
                 reason: "zsh not found",
             });
         };
-        let found: Vec<alias::Edit> = match &words {
-            Some(words) => alias::plan(text, words, &self.alias_parse, &self.alias_seen)?
+        let found: Vec<Edit> = match &words {
+            Some(words) => alias::plan(text, words, parse, &self.sticky.alias_seen)?
                 .into_iter()
                 .filter(|edit| keep(edit))
                 .collect(),
             None => Vec::new(),
         };
-        let mut all: Vec<alias::Edit> = nested
+        let mut all: Vec<Edit> = nested
             .iter()
             .cloned()
             .chain(found.iter().cloned())
@@ -404,23 +406,17 @@ impl Compiler {
         let protected = alias::apply(text, &all, true);
         let reparses = protected == text
             || script::parse(&protected).is_ok_and(|program| {
-                script::parse(text).is_ok_and(|original| {
-                    program.lists.len() == original.lists.len()
-                        && program
-                            .lists
-                            .iter()
-                            .zip(&original.lists)
-                            .all(|(left, right)| script::shape(left) == script::shape(right))
-                })
+                script::parse(text)
+                    .is_ok_and(|original| syntax::same_shape(&program.lists, &original.lists))
             });
         let expansion = Expansion {
-            aliases: &self.alias_parse.parse_definitions(MARKER),
+            aliases: &parse.parse_definitions(MARKER),
             original: text,
             expanded: &expanded,
-            seen: &self.alias_seen.definitions(MARKER),
+            seen: &self.sticky.alias_seen.definitions(MARKER),
             protected: &protected,
         };
-        if !reparses || !wordcode::same_expansion(&zsh, &expansion, &mut self.folder.cache) {
+        if !reparses || !probe::same_expansion(zsh, &expansion, &mut self.folder.cache) {
             let reason = match words {
                 Some(_) => "zsh reads the expansion otherwise",
                 None => "statement not read by the build",
@@ -433,7 +429,7 @@ impl Compiler {
         Ok(found)
     }
 
-    fn alias_left(&mut self, cx: &Cx, line: usize, left: Left) {
+    fn alias_left(&mut self, cx: &Cx, line: usize, left: &Left) {
         let place = match cx.source {
             Some(Origin::File(file)) => format!("{file}:{line}"),
             Some(Origin::Fixed(location)) => location.to_string(),
@@ -449,24 +445,42 @@ impl Compiler {
             true => file.to_string(),
             false => left.name.clone(),
         };
-        if !self.alias_notes.insert((key, left.reason)) {
+        if !self.sticky.alias_notes.insert((key, left.reason)) {
             return;
         }
-        let subject = match left.name.is_empty() {
-            true => "aliases".to_string(),
-            false => format!("alias {}", left.name),
-        };
-        let note = format!("{place}: {subject}: {}; not expanded", left.reason);
         let own = match cx.origin {
-            Some(origin) => origin.starts_with(&self.root),
-            None => !file.starts_with('/') || std::path::Path::new(file).starts_with(&self.root),
+            Some(origin) => origin.starts_with(self.inputs.root()),
+            None => {
+                !file.starts_with('/') || std::path::Path::new(file).starts_with(self.inputs.root())
+            }
         };
-        if own {
-            self.note(note);
-        } else if !self.skipped.contains(&note) {
-            self.skipped.push(note);
-        }
+        let alias = (!left.name.is_empty()).then(|| left.name.clone());
+        let diagnostic = Diagnostic::AliasNotExpanded {
+            place,
+            alias,
+            reason: left.reason,
+        };
+        self.progress.diagnostics.push(diagnostic, own);
     }
+}
+
+fn runtime_parse_fits(text: &str, left: &Left, cx: &Cx) -> bool {
+    if !PATH_DEPENDENT.contains(&left.reason) || cx.scope.deferral_suspended || cx.scope.loops > 0 {
+        return false;
+    }
+    let (Ok(program), Some(_)) = (script::parse(text), lexer::words(text)) else {
+        return false;
+    };
+    let scan = scan::scan(text);
+    if scan.unterminated || !scan.zero_refs.is_empty() || !scan.unsupported_zero.is_empty() {
+        return false;
+    }
+    if walk::file_returns(&program.lists) != Some(0) {
+        return false;
+    }
+    let definition = matches!(program.lists.as_slice(), [list]
+        if matches!(walk::sole(list), Some(Command::Function(node)) if !node.is_anonymous()));
+    definition || !EVAL_FRAMES.iter().any(|name| text.contains(name))
 }
 
 fn literal_name(operand: &str) -> Option<&str> {
@@ -508,15 +522,20 @@ fn positional(raw: &str, values: &[Option<String>]) -> Option<String> {
     }
 }
 
-fn alias_commands(lists: &[ZshList]) -> Vec<Vec<String>> {
+fn alias_commands(lists: &[List]) -> Vec<Vec<String>> {
     let mut visits = Vec::new();
     walk::visit(lists, 0, &mut visits);
     visits
         .iter()
         .filter_map(|(_, visit)| match visit {
-            Visit::Command(ZshCommand::Simple(simple)) => Some(walk::words(simple)),
+            Visit::Command(Command::Simple(simple)) => Some(walk::words(simple)),
             _ => None,
         })
-        .filter(|words| matches!(words.first().map(String::as_str), Some("alias" | "unalias")))
+        .filter(|words| {
+            matches!(
+                words.first().and_then(|word| Known::parse(word)),
+                Some(Known::Alias | Known::Unalias)
+            )
+        })
         .collect()
 }

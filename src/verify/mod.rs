@@ -3,18 +3,20 @@
 //! prompt. Uses the bundle as built and runs no command line.
 
 pub mod compare;
-pub(crate) mod shell;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::cache::Cache;
+use crate::build::{self, Environment, Options};
 use crate::config::{self, Config};
-use crate::state::State;
-use crate::{Options, wordcode};
+use crate::diag::{Error, Result, ZshError};
+use crate::emit::wordcode;
+use crate::eval::state::State;
+use crate::exec::cache::Cache;
+use crate::exec::probe;
+use crate::exec::shell::{self, Startup};
 use compare::{Difference, Dump, Expected};
-use shell::Startup;
 
 const HOOK: &str = include_str!("../../assets/verify.zsh");
 
@@ -24,7 +26,8 @@ pub struct Verified {
     pub differences: Vec<Difference>,
 }
 
-pub fn verify(root: &Path, direct: bool) -> Result<Verified, String> {
+pub fn verify(root: &Path, direct: bool) -> Result<Verified> {
+    let environment = Environment::capture();
     let config = Config::load(&root.join(config::RELATIVE_PATH))?;
     let output = root.join(&config.output);
     let bundles: Vec<PathBuf> = config
@@ -42,21 +45,24 @@ pub fn verify(root: &Path, direct: bool) -> Result<Verified, String> {
                 .into_owned()
         })
         .collect();
-    let zsh = shell_path()?;
-    let version = wordcode::shell_version(&zsh, &mut Cache::default())?;
+    let zsh = shell_path(&environment)?;
+    let version = probe::shell_version(&zsh, &mut Cache::default())?;
     for bundle in &bundles {
         let wordcode = wordcode::path(bundle);
         if !bundle.is_file() {
-            return Err(format!("{}: not built", bundle.display()));
+            return Err(Error::NotBuilt(bundle.clone()));
         }
         if !wordcode::current(bundle, &wordcode, &version) {
-            return Err(format!("{}: stale", wordcode.display()));
+            return Err(Error::Stale(wordcode));
         }
     }
-    let stale = crate::build(&Options {
-        root: root.to_path_buf(),
-        dry_run: true,
-    })?
+    let stale = build::run(
+        &environment,
+        &Options {
+            root: root.to_path_buf(),
+            dry_run: true,
+        },
+    )?
     .into_iter()
     .filter(|built| built.changed)
     .map(|built| built.path)
@@ -65,26 +71,29 @@ pub fn verify(root: &Path, direct: bool) -> Result<Verified, String> {
     let scratch = tempfile::Builder::new()
         .prefix("dot-zsh-verify.")
         .tempdir()
-        .map_err(|error| format!("scratch directory: {error}"))?;
+        .map_err(Error::Scratch)?;
     let mut ambient = config.ambient.clone();
     ambient.extend(config.system.ambient.iter().cloned());
     let env = shell::environment(&ambient);
     let sourced = bundles.first().filter(|_| direct).map(PathBuf::as_path);
     let dump = |startup: &Startup| {
         shell::run(&zsh, scratch.path(), &env, startup, HOOK, shell::TIMEOUT).and_then(|dump| {
-            Dump::parse(&dump).map_err(|error| format!("{}: {error}", startup.label()))
+            Dump::parse(&dump).map_err(|source| Error::Dump {
+                label: startup.label(),
+                source,
+            })
         })
     };
     let bundle = dump(&Startup::Bundle(&completions, sourced))?;
     let sources = dump(&Startup::Sources)?;
     if stamps(&bundles) != before {
-        return Err("bundle changed while verifying".to_string());
+        return Err(Error::ChangedWhileVerifying);
     }
     if !loaded(&bundle) {
-        return Err("~/.zshrc did not load the bundle".to_string());
+        return Err(Error::BundleNotLoaded);
     }
     if loaded(&sources) {
-        return Err("~/.zshrc loaded the bundle with DOT_ZSH_SKIP=1".to_string());
+        return Err(Error::BundleLoadedWhenSkipped);
     }
     Ok(Verified {
         stale,
@@ -96,12 +105,9 @@ fn loaded(dump: &Dump) -> bool {
     dump.function("_dot_zsh_whence").is_some()
 }
 
-fn shell_path() -> Result<PathBuf, String> {
-    let path: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
-    wordcode::shell(&State::new(BTreeMap::new(), String::new(), path))
-        .ok_or_else(|| "zsh not found".to_string())
+pub(crate) fn shell_path(environment: &Environment) -> Result<PathBuf, ZshError> {
+    let search = State::new(BTreeMap::new(), String::new(), environment.path());
+    probe::shell(environment.shell(), &search).ok_or(ZshError::NotFound)
 }
 
 fn stamps(bundles: &[PathBuf]) -> Vec<Option<(SystemTime, u64)>> {

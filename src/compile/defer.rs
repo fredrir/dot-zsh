@@ -5,19 +5,21 @@
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 
+use crate::syntax::{Command, List};
 use glob::Pattern;
-use zshrs_parse::parser::{ZshCommand, ZshList};
 
-use super::edits::Edits;
-use super::ledger::{COMPS, Names, Touch, Unit, local_option};
-use super::walk::{self, Visit};
-use super::{Compiler, Cx, Mode, rules};
-use crate::autosuggest;
-use crate::completions::Completions;
+use super::ledger::{COMPS, Names, Namespace, Touch, Unit};
+use super::rules::Helper;
+use super::{Compiler, Cx, Mode};
 use crate::config;
-use crate::expand;
-use crate::scan;
-use crate::script::{self, Script};
+use crate::diag::{Diagnostic, Error, Result};
+use crate::eval::expand;
+use crate::integrations::autosuggest;
+use crate::syntax::edits::Edits;
+use crate::syntax::known::Known;
+use crate::syntax::scan;
+use crate::syntax::script::{self, Script};
+use crate::syntax::walk::{self, Visit, local_option};
 
 const PROMPT: &str = "[[ -o zle && ! -v ZSH_EXECUTION_STRING && ! -v ZSH_SCRIPT ]]";
 
@@ -29,16 +31,15 @@ const FPATH: &str = "local -a fpath=(\"${__dz_fpath[@]}\")\nunset __dz_fpath\n";
 const UNQUEUE: &str = "[[ $functions[compdef] == *'defer \"compdef '* ]] && unfunction compdef\n";
 
 #[derive(Debug, Default)]
-pub struct Deferral {
+pub(crate) struct Deferral {
     compinit: bool,
     plugins: Vec<Pattern>,
     evals: Vec<Pattern>,
     files: Vec<Pattern>,
-    pub completions: Completions,
 }
 
 impl Deferral {
-    pub fn new(config: &config::Defer, root: &Path) -> Result<Self, String> {
+    pub(crate) fn new(config: &config::Defer, root: &Path) -> Result<Self> {
         let patterns = |values: &[String], root: Option<&Path>| {
             values
                 .iter()
@@ -47,44 +48,46 @@ impl Deferral {
                         || value.clone(),
                         |root| root.join(value).to_string_lossy().into_owned(),
                     );
-                    Pattern::new(&value).map_err(|error| format!("defer: {value}: {error}"))
+                    Pattern::new(&value).map_err(|source| Error::DeferPattern {
+                        pattern: value,
+                        source,
+                    })
                 })
-                .collect::<Result<Vec<_>, String>>()
+                .collect::<Result<Vec<_>>>()
         };
         Ok(Self {
             compinit: config.compinit,
             plugins: patterns(&config.plugins, None)?,
             evals: patterns(&config.evals, None)?,
             files: patterns(&config.files, Some(root))?,
-            completions: Completions::default(),
         })
     }
 
-    pub fn plugin(&self, relative: &str) -> bool {
+    pub(super) fn plugin(&self, relative: &str) -> bool {
         relative
             .strip_prefix("plugins/")
             .and_then(|rest| rest.split('/').next())
             .is_some_and(|name| self.plugins.iter().any(|pattern| pattern.matches(name)))
     }
 
-    pub fn eval(&self, name: &str) -> bool {
+    pub(super) fn eval(&self, name: &str) -> bool {
         self.evals.iter().any(|pattern| pattern.matches(name))
     }
 
-    pub fn file(&self, path: &Path) -> bool {
+    pub(super) fn file(&self, path: &Path) -> bool {
         self.files.iter().any(|pattern| pattern.matches_path(path))
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct Queued {
+pub(super) struct Queued {
     path: PathBuf,
     token: String,
     original: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Window {
+pub(super) struct Window {
     pub lists: Range<usize>,
     pub lines: RangeInclusive<usize>,
 }
@@ -95,16 +98,12 @@ impl Compiler {
         wanted: bool,
         place: &Path,
         cx: &Cx,
-        inline: impl FnOnce(&mut Self) -> Option<String>,
+        inline: impl FnOnce(&mut Self, &Cx) -> Option<String>,
     ) -> Option<String> {
         if !(wanted && self.may_defer(cx)) {
-            return inline(self);
+            return inline(self, cx);
         }
-        self.defer_suspended += 1;
-        self.ledger.collecting = Some(Names::default());
-        let text = inline(self);
-        let names = self.ledger.collecting.take().unwrap_or_default();
-        self.defer_suspended -= 1;
+        let (text, names) = self.collect_unit(cx, inline);
         let Some(text) = text else {
             self.record_in_place(&names);
             return None;
@@ -133,24 +132,25 @@ impl Compiler {
         let [source, file] = args else {
             return None;
         };
-        let top_level = cx.mode != Mode::Function && !self.state.in_function();
-        let open = self.dead == 0 && self.loops == 0 && self.defer_suspended == 0;
-        if !matches!(source.as_str(), "source" | ".")
+        let top_level = cx.mode != Mode::Function && !self.progress.state.in_function();
+        let open = !cx.scope.dead && cx.scope.loops == 0 && !cx.scope.deferral_suspended;
+        if Known::parse(source) != Some(Known::Source)
             || !rewrite
             || cx.analysis
             || !top_level
             || !open
-            || !self.helper_matches("defer")
+            || !self.helper_matches(Helper::Defer)
         {
             return None;
         }
-        let path = expand::scalar(file, &self.state).filter(|path| path.starts_with('/'))?;
+        let path =
+            expand::scalar(file, &self.progress.state).filter(|path| path.starts_with('/'))?;
         let path = PathBuf::from(path);
         if !path.is_file() {
             return None;
         }
-        let token = format!(": __dz_queued_{}\n", self.queued.len() + 1);
-        self.queued.push(Queued {
+        let token = format!(": __dz_queued_{}\n", self.progress.queued.len() + 1);
+        self.progress.queued.push(Queued {
             path,
             token: token.clone(),
             original: format!("defer {source} {file}\n"),
@@ -159,21 +159,26 @@ impl Compiler {
     }
 
     pub(super) fn compile_queued(&mut self, mut text: String, cx: &Cx) -> String {
-        for (index, queued) in std::mem::take(&mut self.queued).into_iter().enumerate() {
-            let collecting = self.ledger.collecting.replace(Names::default());
-            let bind = self.origins.get(autosuggest::BIND).cloned();
-            self.defer_suspended += 1;
-            let compiled = self.inline_file(&queued.path, Mode::Function, true, cx);
-            self.defer_suspended -= 1;
-            self.ledger.collecting = collecting;
-            let binds = self.origins.get(autosuggest::BIND).is_some_and(|location| {
-                Some(location) != bind.as_ref()
-                    && Path::new(location.rsplit_once(':').map_or("", |(file, _)| file))
-                        == queued.path
+        for (index, queued) in std::mem::take(&mut self.progress.queued)
+            .into_iter()
+            .enumerate()
+        {
+            let bind = self.progress.origins.get(autosuggest::BIND).cloned();
+            let (compiled, _) = self.collect_unit(cx, |this, cx| {
+                this.inline_file(&queued.path, Mode::Function, true, cx)
             });
+            let binds = self
+                .progress
+                .origins
+                .get(autosuggest::BIND)
+                .is_some_and(|location| {
+                    Some(location) != bind.as_ref()
+                        && Path::new(location.rsplit_once(':').map_or("", |(file, _)| file))
+                            == queued.path
+                });
             let replacement = match compiled {
                 Some(body) => {
-                    self.queued_units += 1;
+                    self.sticky.queued_units += 1;
                     let name = format!("__dz_queued_{}", index + 1);
                     let newline = if body.ends_with('\n') { "" } else { "\n" };
                     let binding = if binds { autosuggest::PLACEHOLDER } else { "" };
@@ -191,24 +196,12 @@ impl Compiler {
     fn may_defer(&mut self, cx: &Cx) -> bool {
         if cx.analysis
             || cx.mode == Mode::Function
-            || self.state.in_function()
-            || self.defer_suspended > 0
+            || self.progress.state.in_function()
+            || cx.scope.deferral_suspended
         {
             return false;
         }
-        let Some(function) = self.state.functions.get("defer") else {
-            self.note("defer: not defined; [defer] code runs in place".to_string());
-            return false;
-        };
-        if rules::expected("defer") == Some(function.fingerprint) {
-            return true;
-        }
-        let note = format!(
-            "defer: unrecognized definition {:#018x}; [defer] code runs in place",
-            function.fingerprint
-        );
-        self.note(note);
-        false
+        self.defer_ok()
     }
 
     fn wrapper(
@@ -218,16 +211,16 @@ impl Compiler {
         place: &Path,
         mut names: Names,
     ) -> (String, String) {
-        let name = format!("__dz_defer_{}", self.ledger.units.len() + 1);
+        let name = format!("__dz_defer_{}", self.progress.ledger.units.len() + 1);
         let newline = if body.is_empty() || body.ends_with('\n') {
             ""
         } else {
             "\n"
         };
         let (fpath, unqueue, queue, completions) = if compinit {
-            self.ledger.compinit = Some(self.ledger.units.len());
-            names.defined.insert(("var", COMPS.to_string()));
-            (FPATH, UNQUEUE, QUEUE, self.deferral.completions.place())
+            self.progress.ledger.compinit = Some(self.progress.ledger.units.len());
+            names.defined.insert((Namespace::Var, COMPS.to_string()));
+            (FPATH, UNQUEUE, QUEUE, self.sticky.completions.place())
         } else {
             ("", "", "", String::new())
         };
@@ -235,27 +228,27 @@ impl Compiler {
         let tail = format!(
             "{newline}{unqueue}}}\n{queue}if {PROMPT}; then\n  defer '{name}; unfunction {name}'\nelse\n  {name}; unfunction {name}\nfi\n"
         );
-        self.ledger.units.push(Unit {
+        self.progress.ledger.units.push(Unit {
             head: head.clone(),
             tail: tail.clone(),
             place: place.to_path_buf(),
             names,
-            after: self.ledger.events.len(),
+            after: self.progress.ledger.events.len(),
         });
         (completions + &head, tail)
     }
 
     fn kept_in_place(&mut self, place: &Path, reason: &str) {
-        let note = format!("{}: {reason}; not deferred", place.display());
-        if place.starts_with(&self.root) {
-            self.note(note);
-        } else if !self.skipped.contains(&note) {
-            self.skipped.push(note);
-        }
+        let own = place.starts_with(self.inputs.root());
+        let diagnostic = Diagnostic::NotDeferred {
+            place: place.to_path_buf(),
+            reason: reason.to_string(),
+        };
+        self.progress.diagnostics.push(diagnostic, own);
     }
 
-    pub fn settle_deferral(&mut self, mut text: String) -> String {
-        let units = std::mem::take(&mut self.ledger.units);
+    pub(super) fn settle_deferral(&mut self, mut text: String) -> (String, usize) {
+        let units = std::mem::take(&mut self.progress.ledger.units);
         let mut kept = vec![false; units.len()];
         let mut changed = true;
         while changed {
@@ -269,13 +262,14 @@ impl Compiler {
                     .zip(&kept)
                     .filter(|(other, kept)| **kept && other.after > unit.after)
                     .flat_map(|(other, _)| other.names.touches());
-                let later_events = self.ledger.events[unit.after..].iter().filter_map(
-                    |(touch, key)| match touch {
-                        Touch::Queued(compinit) if !kept[*compinit] => None,
-                        Touch::Queued(_) => Some((Touch::Define, key)),
-                        touch => Some((*touch, key)),
-                    },
-                );
+                let later_events =
+                    self.progress.ledger.events[unit.after..]
+                        .iter()
+                        .filter_map(|(touch, key)| match touch {
+                            Touch::Queued(compinit) if !kept[*compinit] => None,
+                            Touch::Queued(_) => Some((Touch::Define, key)),
+                            touch => Some((*touch, key)),
+                        });
                 let conflict = later_events
                     .chain(later_units)
                     .find_map(|(touch, key)| unit.names.conflict(touch, key));
@@ -291,13 +285,13 @@ impl Compiler {
                 text = text.replacen(&unit.head, "", 1).replacen(&unit.tail, "", 1);
             }
         }
-        self.deferred = kept.iter().filter(|kept| !**kept).count() + self.queued_units;
-        text
+        let deferred = kept.iter().filter(|kept| !**kept).count() + self.sticky.queued_units;
+        (text, deferred)
     }
 
     pub(super) fn compinit_window(&mut self, script: &Script, cx: &Cx) -> Option<Window> {
         let origin = cx.origin?;
-        if !self.deferral.compinit
+        if !self.inputs.deferral().compinit
             || origin.file_name().is_none_or(|name| name != "oh-my-zsh.sh")
             || !self.may_defer(cx)
         {
@@ -323,20 +317,14 @@ impl Compiler {
         })
     }
 
-    pub(super) fn open_window(&mut self) {
-        self.defer_suspended += 1;
-        self.ledger.collecting = Some(Names::default());
-    }
-
     pub(super) fn wrap_window(
         &mut self,
         script: &Script,
         window: &Window,
         edits: &mut Edits,
         origin: &Path,
+        names: Names,
     ) {
-        self.defer_suspended -= 1;
-        let names = self.ledger.collecting.take().unwrap_or_default();
         let bytes = script.byte_range(&window.lines);
         let text = edits.render_within(script, bytes.clone());
         let reason = match script::parse(&text) {
@@ -356,17 +344,17 @@ impl Compiler {
     }
 }
 
-fn scope_hazard(names: &Names, lists: &[ZshList]) -> Option<&'static str> {
+fn scope_hazard(names: &Names, lists: &[List]) -> Option<&'static str> {
     if names.defines_var("precmd_functions") {
         return Some("precmd hook");
     }
     (names.defines_var("fpath") && calls_compinit(lists)).then_some("fpath set with compinit")
 }
 
-pub fn window_lists(lists: &[ZshList]) -> Option<Range<usize>> {
+fn window_lists(lists: &[List]) -> Option<Range<usize>> {
     let end = lists.iter().position(|list| {
-        matches!(walk::sole(list), Some(ZshCommand::FuncDef(node))
-            if node.names.iter().any(|name| walk::text(name) == "_omz_source"))
+        matches!(walk::sole(list), Some(Command::Function(node))
+            if node.names.iter().any(|name| name.text() == "_omz_source"))
     })?;
     let start = lists[..end].iter().rposition(|list| {
         walk::assigned(std::slice::from_ref(list))
@@ -398,11 +386,11 @@ fn owned_lines(script: &Script, range: &Range<usize>) -> Option<RangeInclusive<u
     Some(first?..=last?)
 }
 
-pub fn hazard(lists: &[ZshList]) -> Option<&'static str> {
+fn hazard(lists: &[List]) -> Option<&'static str> {
     let mut visits = Vec::new();
     walk::visit(lists, 0, &mut visits);
     visits.into_iter().find_map(|(depth, visit)| {
-        let Visit::Command(ZshCommand::Simple(simple)) = visit else {
+        let Visit::Command(Command::Simple(simple)) = visit else {
             return None;
         };
         let words = walk::words(simple);
@@ -413,20 +401,20 @@ pub fn hazard(lists: &[ZshList]) -> Option<&'static str> {
             .flat_map(|arg| arg.chars().skip(1))
             .collect();
         let named = args.iter().any(|arg| !arg.starts_with(['-', '+']));
-        match name.as_str() {
-            "local" => Some("local outside a function"),
-            "typeset" | "declare" | "readonly" | "integer" | "float"
-                if named && !flags.contains(['g', 'f', 'p']) =>
-            {
-                Some("declaration without -g")
-            }
-            "trap" if named => Some("trap"),
-            "emulate" if flags.contains('L') => Some("local options"),
-            "setopt" | "unsetopt" if args.iter().any(|arg| local_option(arg)) => {
+        match Known::parse(name) {
+            Some(Known::Local) => Some("local outside a function"),
+            Some(
+                Known::Typeset | Known::Declare | Known::Readonly | Known::Integer | Known::Float,
+            ) if named && !flags.contains(['g', 'f', 'p']) => Some("declaration without -g"),
+            Some(Known::Trap) if named => Some("trap"),
+            Some(Known::Emulate) if flags.contains('L') => Some("local options"),
+            Some(Known::Setopt | Known::Unsetopt) if args.iter().any(|arg| local_option(arg)) => {
                 Some("local options")
             }
-            "return" => Some("return"),
-            "break" | "continue" if depth == 0 => Some("loop control outside a loop"),
+            Some(Known::Return) => Some("return"),
+            Some(Known::Break | Known::Continue) if depth == 0 => {
+                Some("loop control outside a loop")
+            }
             _ => None,
         }
     })
@@ -437,14 +425,17 @@ fn names_zero(text: &str) -> Option<&'static str> {
     (!scan.zero_refs.is_empty() || !scan.unsupported_zero.is_empty()).then_some("$0 reference")
 }
 
-pub fn calls_compinit(lists: &[ZshList]) -> bool {
+fn calls_compinit(lists: &[List]) -> bool {
     let mut visits = Vec::new();
     walk::visit(lists, 0, &mut visits);
     visits.iter().any(|(_, visit)| match visit {
-        Visit::Command(ZshCommand::Simple(simple)) => walk::words(simple)
-            .first()
-            .is_some_and(|word| word == "compinit"),
-        Visit::Command(ZshCommand::FuncDef(node)) if node.auto_call_args.is_some() => {
+        Visit::Command(Command::Simple(simple)) => {
+            walk::words(simple)
+                .first()
+                .and_then(|word| Known::parse(word))
+                == Some(Known::Compinit)
+        }
+        Visit::Command(Command::Function(node)) if node.is_anonymous() => {
             calls_compinit(&node.body.lists)
         }
         _ => false,

@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-pub mod pty;
+pub(crate) mod pty;
 
 use std::ffi::OsStr;
 use std::fs;
@@ -10,21 +10,21 @@ use std::process::{Command, ExitStatus};
 
 use tempfile::TempDir;
 
-pub const UTILS: &str = include_str!("../fixtures/utils.zsh");
+pub(crate) const UTILS: &str = include_str!("../fixtures/utils.zsh");
 
-pub struct Bin(Command);
+pub(crate) struct Bin(Command);
 
 impl Bin {
-    pub fn new(program: impl AsRef<OsStr>) -> Self {
+    pub(crate) fn new(program: impl AsRef<OsStr>) -> Self {
         Self(Command::new(program))
     }
 
-    pub fn arg(mut self, argument: impl AsRef<OsStr>) -> Self {
+    pub(crate) fn arg(mut self, argument: impl AsRef<OsStr>) -> Self {
         self.0.arg(argument);
         self
     }
 
-    pub fn args<I, S>(mut self, arguments: I) -> Self
+    pub(crate) fn args<I, S>(mut self, arguments: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -33,12 +33,12 @@ impl Bin {
         self
     }
 
-    pub fn env(mut self, name: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
+    pub(crate) fn env(mut self, name: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
         self.0.env(name, value);
         self
     }
 
-    pub fn envs<I, K, V>(mut self, variables: I) -> Self
+    pub(crate) fn envs<I, K, V>(mut self, variables: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
         K: AsRef<OsStr>,
@@ -48,17 +48,17 @@ impl Bin {
         self
     }
 
-    pub fn env_remove(mut self, name: impl AsRef<OsStr>) -> Self {
+    pub(crate) fn env_remove(mut self, name: impl AsRef<OsStr>) -> Self {
         self.0.env_remove(name);
         self
     }
 
-    pub fn current_dir(mut self, directory: impl AsRef<Path>) -> Self {
+    pub(crate) fn current_dir(mut self, directory: impl AsRef<Path>) -> Self {
         self.0.current_dir(directory);
         self
     }
 
-    pub fn run(mut self) -> Ran {
+    pub(crate) fn run(mut self) -> Ran {
         let output = self.0.output().expect("the binary runs");
         Ran {
             status: output.status,
@@ -69,23 +69,23 @@ impl Bin {
 }
 
 #[derive(Debug)]
-pub struct Ran {
+pub(crate) struct Ran {
     pub status: ExitStatus,
     pub stdout: String,
     pub stderr: String,
 }
 
 impl Ran {
-    pub fn code(&self) -> Option<i32> {
+    pub(crate) fn code(&self) -> Option<i32> {
         self.status.code()
     }
 
-    pub fn success(&self) -> bool {
+    pub(crate) fn success(&self) -> bool {
         self.status.success()
     }
 }
 
-pub fn tree_pairs(entries: &[(&str, &str)]) -> TempDir {
+pub(crate) fn tree_pairs(entries: &[(&str, &str)]) -> TempDir {
     let root = tempfile::tempdir().unwrap();
     for (path, contents) in entries {
         let target = root.path().join(path);
@@ -101,7 +101,7 @@ pub fn tree_pairs(entries: &[(&str, &str)]) -> TempDir {
     root
 }
 
-pub fn executable(path: &Path, body: &str) {
+pub(crate) fn executable(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }

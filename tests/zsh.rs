@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 #![cfg(unix)]
 
 use std::fs;
@@ -398,18 +399,21 @@ fn only_the_dotfiles_own_code_warns_when_left_to_run() {
         built
             .warnings
             .iter()
-            .any(|note| note.contains("50-own.zsh")),
+            .any(|note| note.to_string().contains("50-own.zsh")),
         "{built:?}"
     );
     assert!(
-        built.skipped.iter().any(|note| note.contains("vendor.zsh")),
+        built
+            .skipped
+            .iter()
+            .any(|note| note.to_string().contains("vendor.zsh")),
         "{built:?}"
     );
     assert!(
         !built
             .warnings
             .iter()
-            .any(|note| note.contains("vendor.zsh")),
+            .any(|note| note.to_string().contains("vendor.zsh")),
         "{built:?}"
     );
 }
@@ -434,7 +438,10 @@ fn wordcode_compiled_from_an_older_bundle_is_discarded() {
     assert_ne!(older, current);
     fs::remove_file(&wordcode).unwrap();
 
-    assert!(Bin::new("zsh").args(["-fc", &older]).run().code() != Some(127));
+    assert_ne!(
+        Bin::new("zsh").args(["-fc", &older]).run().code(),
+        Some(127)
+    );
     assert!(!wordcode.exists());
     assert!(Bin::new("zsh").args(["-fc", &current]).run().success());
     assert!(wordcode.exists());
@@ -718,7 +725,7 @@ fn same(root: &Path, report: &str) -> String {
     bundle.stdout
 }
 
-const COMMANDS: &str = r#"if has_cmd absent; then
+const COMMANDS: &str = r"if has_cmd absent; then
   arm=absent
 elif (( $+commands[probe] )); then
   arm=probe
@@ -736,7 +743,7 @@ if (( $+commands[absent] )); then
   dropped=1
 fi
 [[ -z $unset_var ]] && by_var=1
-"#;
+";
 
 #[test]
 fn command_tests_decided_at_build_time_leave_only_the_code_that_runs() {

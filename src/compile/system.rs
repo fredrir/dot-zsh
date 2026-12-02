@@ -4,37 +4,43 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use super::{Compiler, Cx, Mode, Origin, placeholder};
-use crate::alias::{Seen, Table};
-use crate::script::Script;
-use crate::state::State;
+use super::scope::Scope;
+use super::statements::placeholder;
+use super::{Compiler, Cx, Mode, Origin};
+use crate::diag::{Declined, Result};
+use crate::eval::alias::{Seen, Table};
+use crate::eval::state::State;
 
-pub const FLAG: &str = "_dot_zsh_rcs";
+pub(crate) const FLAG: &str = "_dot_zsh_rcs";
 
 const LOGIN: &str = "zprofile";
 const INTERACTIVE: &str = "zshrc";
 const ENV: &str = "zshenv";
 
-pub struct Startup<'a> {
+pub(crate) struct Startup<'a> {
     pub dir: &'a Path,
     pub link: PathBuf,
     pub profile: Option<PathBuf>,
     pub env: &'a [PathBuf],
 }
 
-pub enum Outcome {
+pub(crate) enum Outcome {
     Compiled(Section),
     Empty,
-    Kept { reason: String, fixable: bool },
+    Kept {
+        path: Option<PathBuf>,
+        reason: Declined,
+        fixable: bool,
+    },
 }
 
-pub struct Section {
+pub(crate) struct Section {
     pub text: String,
     pub sources: Vec<PathBuf>,
     pub profile: Option<PathBuf>,
 }
 
-pub struct AliasChange {
+pub(crate) struct AliasChange {
     before: (Table, BTreeSet<String>),
     after: (Table, BTreeSet<String>),
 }
@@ -48,7 +54,7 @@ impl AliasChange {
         }
     }
 
-    pub fn apply(&self, state: &mut State) {
+    pub(crate) fn apply(&self, state: &mut State) {
         state.alias_table.apply(&self.before.0, &self.after.0);
         for name in self.before.1.difference(&self.after.1) {
             state.aliases.remove(name);
@@ -59,58 +65,55 @@ impl AliasChange {
     }
 }
 
-pub struct StartupAliases {
+pub(crate) struct StartupAliases {
     pub zshenv: AliasChange,
     pub rcs: AliasChange,
 }
 
 impl Compiler {
-    pub fn system(&mut self, state: State, startup: &Startup) -> Result<Outcome, String> {
-        let saved = std::mem::replace(&mut self.state, state);
-        let snapshot = self.snapshot();
-        self.state.forget("PATH");
+    pub(crate) fn system(&mut self, state: State, startup: &Startup) -> Result<Outcome> {
+        let saved = std::mem::replace(&mut self.progress.state, state);
+        let mark = self.progress.mark();
+        self.progress.state.forget("PATH");
         let mut result = Ok(());
         for env in startup.env {
             result = result.and(self.analyze(env));
         }
-        self.startup = true;
-        self.refusals.clear();
-        let dependencies = self.dependencies.len();
-        let outcome = result.and_then(|()| self.section(startup));
-        self.startup = false;
+        self.sticky.refusals.clear();
+        let dependencies = self.sticky.dependencies.len();
+        let outcome = result.map(|()| self.section(startup));
         let outcome = match outcome {
             Ok(Outcome::Compiled(mut section)) => {
                 section
                     .sources
-                    .extend(self.dependencies.drain(dependencies..));
+                    .extend(self.sticky.dependencies.drain(dependencies..));
                 Ok(Outcome::Compiled(section))
             }
             other => {
-                self.restore(snapshot);
-                self.dependencies.truncate(dependencies);
+                self.progress.rewind(mark);
+                self.sticky.dependencies.truncate(dependencies);
                 other
             }
         };
-        self.state = saved;
+        self.progress.state = saved;
         outcome
     }
 
-    pub fn startup_aliases(&mut self, state: State, startup: &Startup) -> StartupAliases {
-        let saved = std::mem::replace(&mut self.state, state);
-        let snapshot = self.snapshot();
-        let dependencies = self.dependencies.len();
-        let emulation_changed = self.emulation_changed;
-        let line = self.line;
-        self.state.forget("PATH");
-        let start = self.state.clone();
+    pub(crate) fn startup_aliases(&mut self, state: State, startup: &Startup) -> StartupAliases {
+        let saved = std::mem::replace(&mut self.progress.state, state);
+        let mark = self.progress.mark();
+        let dependencies = self.sticky.dependencies.len();
+        let emulation_changed = self.sticky.emulation_changed;
+        self.progress.state.forget("PATH");
+        let start = self.progress.state.clone();
         self.analyze_startup(&startup.dir.join(ENV));
-        let zshenv = AliasChange::new(&start, &self.state);
+        let zshenv = AliasChange::new(&start, &self.progress.state);
         for env in startup.env {
             if self.analyze(env).is_err() {
-                self.state.alias_table.forget_all();
+                self.progress.state.alias_table.forget_all();
             }
         }
-        let before = self.state.clone();
+        let before = self.progress.state.clone();
         let login: Vec<PathBuf> = [startup.dir.join(LOGIN), startup.link.clone()]
             .into_iter()
             .filter(|path| path.exists())
@@ -119,18 +122,17 @@ impl Compiler {
             for path in &login {
                 self.analyze_startup(path);
             }
-            self.state.merge(&before);
+            self.progress.state.merge(&before);
         }
         self.analyze_startup(&startup.dir.join(INTERACTIVE));
-        let rcs = AliasChange::new(&before, &self.state);
+        let rcs = AliasChange::new(&before, &self.progress.state);
         let mut seen = Seen::from_table(&before.alias_table);
-        seen.extend(Seen::from_table(&self.state.alias_table));
-        self.restore(snapshot);
-        self.dependencies.truncate(dependencies);
-        self.emulation_changed = emulation_changed;
-        self.line = line;
-        self.state = saved;
-        self.alias_seen.extend(seen);
+        seen.extend(Seen::from_table(&self.progress.state.alias_table));
+        self.progress.rewind(mark);
+        self.sticky.dependencies.truncate(dependencies);
+        self.sticky.emulation_changed = emulation_changed;
+        self.progress.state = saved;
+        self.sticky.alias_seen.extend(seen);
         StartupAliases { zshenv, rcs }
     }
 
@@ -138,27 +140,25 @@ impl Compiler {
         if !path.exists() {
             return;
         }
-        let Ok(script) = super::read_text(path).and_then(Script::parse) else {
-            self.state.alias_table.forget_all();
+        let Ok(script) = super::read_script(path) else {
+            self.progress.state.alias_table.forget_all();
             return;
         };
-        self.stack.push(path.to_path_buf());
-        let result = self.compile(
-            &script,
-            &Cx {
-                mode: Mode::Startup,
-                origin: Some(path),
-                analysis: true,
-                source: None,
-            },
-        );
-        self.stack.pop();
+        let parse = Table::default();
+        let cx = Cx {
+            mode: Mode::Startup,
+            origin: Some(path),
+            analysis: true,
+            ..Cx::top(&parse)
+        };
+        let file = cx.open_file(path);
+        let result = self.compile(&script, &cx.in_file(&file), false);
         if result.is_err() {
-            self.state.alias_table.forget_all();
+            self.progress.state.alias_table.forget_all();
         }
     }
 
-    fn section(&mut self, startup: &Startup) -> Result<Outcome, String> {
+    fn section(&mut self, startup: &Startup) -> Outcome {
         let global = |name: &str| {
             let path = startup.dir.join(name);
             path.exists().then_some(path)
@@ -169,39 +169,40 @@ impl Compiler {
             (false, _) => None,
             (true, Some(profile)) if same_file(&startup.link, profile) => Some(profile.clone()),
             (true, _) => {
-                return Ok(Outcome::Kept {
-                    reason: format!(
-                        "{} is not linked to {}",
-                        startup.link.display(),
-                        startup.profile.as_ref().map_or_else(
-                            || "a profile".to_string(),
-                            |path| path.display().to_string()
-                        )
-                    ),
+                return Outcome::Kept {
+                    path: None,
+                    reason: Declined::NotLinked {
+                        link: startup.link.clone(),
+                        profile: startup.profile.clone(),
+                    },
                     fixable: true,
-                });
+                };
             }
         };
         if login.is_none() && interactive.is_none() && profile.is_none() {
-            return Ok(Outcome::Empty);
+            return Outcome::Empty;
         }
         let mut login_text = String::new();
-        let before_login = (self.state.alias_table.clone(), self.state.aliases.clone());
+        let before_login = (
+            self.progress.state.alias_table.clone(),
+            self.progress.state.aliases.clone(),
+        );
         for path in login.iter().chain(profile.as_ref().map(|_| &startup.link)) {
             match self.startup_file(path) {
                 Ok(text) => login_text.push_str(&text),
-                Err(reason) => return Ok(kept(path, reason, *path == startup.link)),
+                Err(reason) => return kept(path, reason, *path == startup.link),
             }
         }
-        self.state.alias_table.merge(&before_login.0);
-        self.state
+        self.progress.state.alias_table.merge(&before_login.0);
+        self.progress
+            .state
             .aliases
             .retain(|name| before_login.1.contains(name));
         let mut interactive_text = String::new();
         if let Some(path) = &interactive {
             match self.startup_file(path) {
                 Ok(text) => interactive_text.push_str(&text),
-                Err(reason) => return Ok(kept(path, reason, false)),
+                Err(reason) => return kept(path, reason, false),
             }
         }
         let login_block = if login.is_some() || profile.is_some() {
@@ -212,42 +213,45 @@ impl Compiler {
         let text = format!(
             "if (( ${{+{FLAG}}} )); then\nunset {FLAG}\nsetopt global_rcs\n{login_block}{interactive_text}fi\n"
         );
-        if let Err(error) = crate::script::parse(&text) {
-            return Ok(kept(startup.dir, format!("does not parse: {error}"), false));
+        if let Err(error) = crate::syntax::script::parse(&text) {
+            return kept(startup.dir, Declined::Section(error), false);
         }
         let mut sources = vec![startup.dir.to_path_buf()];
         sources.extend(login.into_iter().chain(interactive));
         sources.extend(profile.clone());
-        Ok(Outcome::Compiled(Section {
+        Outcome::Compiled(Section {
             text,
             sources,
             profile,
-        }))
+        })
     }
 
-    fn startup_file(&mut self, path: &Path) -> Result<String, String> {
-        let script = super::read_text(path).and_then(Script::parse)?;
-        self.stack.push(path.to_path_buf());
-        let text = self.compile(
-            &script,
-            &Cx {
-                mode: Mode::Startup,
-                origin: Some(path),
-                analysis: false,
-                source: path.to_str().map(Origin::File),
+    fn startup_file(&mut self, path: &Path) -> Result<String, Declined> {
+        let script = super::read_script(path)?;
+        let parse = Table::default();
+        let cx = Cx {
+            mode: Mode::Startup,
+            origin: Some(path),
+            source: path.to_str().map(Origin::File),
+            scope: Scope {
+                startup: true,
+                ..Scope::default()
             },
-        );
-        self.stack.pop();
-        match self.refusals.first() {
-            Some(reason) => Err(reason.clone()),
+            ..Cx::top(&parse)
+        };
+        let file = cx.open_file(path);
+        let text = self.compile(&script, &cx.in_file(&file), false);
+        match std::mem::take(&mut self.sticky.refusals).into_iter().next() {
+            Some(reason) => Err(reason),
             None => text,
         }
     }
 }
 
-fn kept(path: &Path, reason: String, fixable: bool) -> Outcome {
+fn kept(path: &Path, reason: Declined, fixable: bool) -> Outcome {
     Outcome::Kept {
-        reason: format!("{}: {reason}", path.display()),
+        path: Some(path.to_path_buf()),
+        reason,
         fixable,
     }
 }

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 #![cfg(unix)]
 
 use std::fs;
@@ -8,7 +9,7 @@ mod support;
 
 use support::{Bin, Ran, tree_pairs};
 
-const SECTION: &str = r##"# Check whether the zcompdump file carries the current OMZ metadata lines
+const SECTION: &str = r#"# Check whether the zcompdump file carries the current OMZ metadata lines
 _omz_compdump_has_metadata() {
   local -a lines
   [[ -r "$ZSH_COMPDUMP" ]] || return 1
@@ -57,7 +58,7 @@ if [[ ! "${ZSH_COMPDUMP}.zwc" -nt "$ZSH_COMPDUMP" ]] \
   command rm -rf "$ZSH_COMPDUMP.zwc.old" "${ZSH_COMPDUMP}.lock"
 fi
 
-"##;
+"#;
 
 const PREAMBLE: &str = r##"fpath=("$HOME/completions" $fpath)
 autoload -U compaudit compinit zrecompile

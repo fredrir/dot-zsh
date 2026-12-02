@@ -1,0 +1,10 @@
+[format]
+indent-style = "space"
+indent-width = 2
+
+[lint]
+ignore = ["C002", "C003", "C006"]
+
+[lint.per-file-ignores]
+"assets/capture.zsh"       = ["C001"]
+"tests/fixtures/utils.zsh" = ["C001"]

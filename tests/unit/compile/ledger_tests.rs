@@ -1,12 +1,12 @@
 use super::*;
-use crate::script::parse;
+use crate::syntax::script::parse;
 
 fn touches(name: &str, values: &[&str]) -> Vec<(Touch, Key)> {
-    let values: Vec<String> = values.iter().map(|value| value.to_string()).collect();
+    let values: Vec<String> = values.iter().map(ToString::to_string).collect();
     command_touches(name, &values)
 }
 
-fn define(kind: &'static str, name: &str) -> (Touch, Key) {
+fn define(kind: Namespace, name: &str) -> (Touch, Key) {
     (Touch::Define, (kind, name.to_string()))
 }
 
@@ -18,50 +18,59 @@ fn body(text: &str) -> Names {
 fn commands_define_names_in_the_shell_tables() {
     assert_eq!(
         touches("alias", &["-g", "ll=ls -l", "la"]),
-        vec![define("alias", "ll")]
+        vec![define(Namespace::Alias, "ll")]
     );
     assert_eq!(
         touches("unalias", &["ga", "gc"]),
-        vec![define("alias", "ga"), define("alias", "gc")]
+        vec![
+            define(Namespace::Alias, "ga"),
+            define(Namespace::Alias, "gc")
+        ]
     );
     assert_eq!(
         touches("unset", &["-f", "f"]),
-        vec![define("function", "f")]
+        vec![define(Namespace::Function, "f")]
     );
     assert_eq!(
         touches("setopt", &["NO_AUTO_CD"]),
-        vec![define("option", "autocd")]
+        vec![define(Namespace::Option, "autocd")]
     );
     assert_eq!(
         touches("zstyle", &[":completion:*", "menu", "select"]),
-        vec![define("zstyle", ":completion:* menu")]
+        vec![define(Namespace::Zstyle, ":completion:* menu")]
     );
     assert_eq!(
         touches("zstyle", &["-s", ":x", "style", "var"]),
         vec![
-            (Touch::Call, ("zstyle", ":x style".to_string())),
-            define("var", "var")
+            (Touch::Call, (Namespace::Zstyle, ":x style".to_string())),
+            define(Namespace::Var, "var")
         ]
     );
     assert_eq!(
         touches("zle", &["-N", "widget", "fn"]),
-        vec![define("widget", "widget")]
+        vec![define(Namespace::Widget, "widget")]
     );
     assert_eq!(
         touches("compdef", &["_git", "gg", "ggpnp=git-checkout"]),
-        vec![define("completion", "gg"), define("completion", "ggpnp")]
+        vec![
+            define(Namespace::Completion, "gg"),
+            define(Namespace::Completion, "ggpnp")
+        ]
     );
     assert_eq!(
         touches("compdef", &["-d", "x"]),
-        vec![define("completion", "x")]
+        vec![define(Namespace::Completion, "x")]
     );
     assert_eq!(
         touches("add-zsh-hook", &["chpwd", "hook"]),
-        vec![define("var", "chpwd_functions")]
+        vec![define(Namespace::Var, "chpwd_functions")]
     );
     assert_eq!(
         touches("git_main_branch", &[]),
-        vec![(Touch::Call, ("function", "git_main_branch".to_string()))]
+        vec![(
+            Touch::Call,
+            (Namespace::Function, "git_main_branch".to_string())
+        )]
     );
 }
 
@@ -69,11 +78,11 @@ fn commands_define_names_in_the_shell_tables() {
 fn names_known_only_at_runtime_stand_for_any_name() {
     assert_eq!(
         touches("alias", &["\"$1\"=eza -l"]),
-        vec![define("alias", "*")]
+        vec![define(Namespace::Alias, "*")]
     );
     assert_eq!(
         touches("unfunction", &["$fn"]),
-        vec![define("function", "*")]
+        vec![define(Namespace::Function, "*")]
     );
     assert!(touches("$cmd", &["x"]).is_empty());
 }
@@ -83,42 +92,54 @@ fn bodies_skip_their_locals_and_local_options() {
     let names = body(
         "local count\ncount=1\nshared=1\nsetopt localoptions extendedglob\nalias \"$1\"=x\nhelper\nIFS= read -r line",
     );
-    assert!(names.defined.contains(&("var", "shared".into())));
-    assert!(!names.defined.contains(&("var", "count".into())));
-    assert!(!names.defined.contains(&("var", "IFS".into())));
-    assert!(!names.defined.iter().any(|key| key.0 == "option"));
-    assert!(names.defined.contains(&("alias", "*".into())));
-    assert!(names.called.contains(&("function", "helper".into())));
+    assert!(names.defined.contains(&(Namespace::Var, "shared".into())));
+    assert!(!names.defined.contains(&(Namespace::Var, "count".into())));
+    assert!(!names.defined.contains(&(Namespace::Var, "IFS".into())));
+    assert!(!names.defined.iter().any(|key| key.0 == Namespace::Option));
+    assert!(names.defined.contains(&(Namespace::Alias, "*".into())));
+    assert!(
+        names
+            .called
+            .contains(&(Namespace::Function, "helper".into()))
+    );
 }
 
 #[test]
 fn later_definitions_and_calls_conflict_with_what_deferred_code_defines() {
     let mut names = Names::default();
-    names.defined.insert(("alias", "ll".into()));
-    names.defined.insert(("function", "helper".into()));
-    names.called.insert(("function", "compdef".into()));
-    let key = |kind: &'static str, name: &str| (kind, name.to_string());
-    assert!(names.conflict(Touch::Define, &key("alias", "ll")).is_some());
+    names.defined.insert((Namespace::Alias, "ll".into()));
+    names.defined.insert((Namespace::Function, "helper".into()));
+    names.called.insert((Namespace::Function, "compdef".into()));
+    let key = |kind: Namespace, name: &str| (kind, name.to_string());
     assert!(
         names
-            .conflict(Touch::Call, &key("function", "helper"))
+            .conflict(Touch::Define, &key(Namespace::Alias, "ll"))
             .is_some()
     );
     assert!(
         names
-            .conflict(Touch::Call, &key("function", "compdef"))
+            .conflict(Touch::Call, &key(Namespace::Function, "helper"))
+            .is_some()
+    );
+    assert!(
+        names
+            .conflict(Touch::Call, &key(Namespace::Function, "compdef"))
             .is_none()
     );
     assert!(
         names
-            .conflict(Touch::Define, &key("function", "compdef"))
+            .conflict(Touch::Define, &key(Namespace::Function, "compdef"))
             .is_some()
     );
-    assert!(names.conflict(Touch::Define, &key("alias", "la")).is_none());
-    names.defined.insert(("alias", "*".into()));
+    assert!(
+        names
+            .conflict(Touch::Define, &key(Namespace::Alias, "la"))
+            .is_none()
+    );
+    names.defined.insert((Namespace::Alias, "*".into()));
     assert_eq!(
         names
-            .conflict(Touch::Define, &key("alias", "la"))
+            .conflict(Touch::Define, &key(Namespace::Alias, "la"))
             .as_deref(),
         Some("alias names set at runtime, alias la changed later")
     );
@@ -127,14 +148,14 @@ fn later_definitions_and_calls_conflict_with_what_deferred_code_defines() {
 #[test]
 fn rolling_back_drops_what_dead_code_recorded() {
     let mut ledger = Ledger::default();
-    ledger.event(Touch::Define, ("alias", "kept".into()));
+    ledger.event(Touch::Define, (Namespace::Alias, "kept".into()));
     let mark = ledger.mark();
-    ledger.event(Touch::Define, ("alias", "dead".into()));
+    ledger.event(Touch::Define, (Namespace::Alias, "dead".into()));
     ledger.compinit = Some(0);
     ledger.reset(mark);
     assert_eq!(
         ledger.events,
-        vec![(Touch::Define, ("alias", "kept".into()))]
+        vec![(Touch::Define, (Namespace::Alias, "kept".into()))]
     );
     assert_eq!(ledger.compinit, None);
 }
@@ -145,8 +166,8 @@ fn compdef_after_a_deferred_compinit_is_queued_behind_it() {
         compinit: Some(0),
         ..Ledger::default()
     };
-    ledger.event(Touch::Define, ("completion", "gg".into()));
-    ledger.event(Touch::Define, ("alias", "gg".into()));
+    ledger.event(Touch::Define, (Namespace::Completion, "gg".into()));
+    ledger.event(Touch::Define, (Namespace::Alias, "gg".into()));
     assert_eq!(ledger.events[0].0, Touch::Queued(0));
     assert_eq!(ledger.events[1].0, Touch::Define);
 }
@@ -155,21 +176,29 @@ fn compdef_after_a_deferred_compinit_is_queued_behind_it() {
 fn builtin_runs_the_command_it_names() {
     assert_eq!(
         touches("builtin", &["setopt", "no_aliases"]),
-        vec![define("option", "aliases")]
+        vec![define(Namespace::Option, "aliases")]
     );
 }
 
 #[test]
 fn bindkey_in_a_substitution_reads_the_binding() {
     let names = body("binding=$(builtin bindkey '^I')\nbindkey '^T' widget\n");
-    assert!(names.called.contains(&("bindkey", "main ^I".to_string())));
-    assert!(names.defined.contains(&("bindkey", "main ^T".to_string())));
+    assert!(
+        names
+            .called
+            .contains(&(Namespace::Bindkey, "main ^I".to_string()))
+    );
+    assert!(
+        names
+            .defined
+            .contains(&(Namespace::Bindkey, "main ^T".to_string()))
+    );
 }
 
 #[test]
 fn a_runtime_key_binding_conflicts_with_any_key_of_its_keymap() {
     let names = body("bindkey -M vicmd \"$1\" widget\n");
-    let later = |name: &str| ("bindkey", name.to_string());
+    let later = |name: &str| (Namespace::Bindkey, name.to_string());
     assert!(names.conflict(Touch::Define, &later("vicmd ^R")).is_some());
     assert!(names.conflict(Touch::Define, &later("main ^R")).is_none());
 }
@@ -190,9 +219,9 @@ fn what_a_callee_sets_in_its_callers_locals_stays_local() {
             .running(&read_body(&parse(text).unwrap().lists, true))
             .0
     };
-    let reply = define("var", "REPLY");
+    let reply = define(Namespace::Var, "REPLY");
     assert!(!run("scoped").contains(&reply));
-    assert!(run("scoped").contains(&define("alias", "h")));
+    assert!(run("scoped").contains(&define(Namespace::Alias, "h")));
     assert!(run("both").contains(&reply));
     assert!(!run("() { local REPLY; helper }").contains(&reply));
     assert!(run("() { local REPLY }\nhelper").contains(&reply));
@@ -203,20 +232,28 @@ fn declarations_set_what_they_assign_unless_it_is_local() {
     let names = body(
         "typeset -g kept=1\nexport EXPORTED=1\nlocal own=1\ntypeset scoped=1\nexport \"$1=$2\"",
     );
-    assert!(names.defined.contains(&("var", "kept".into())));
-    assert!(names.defined.contains(&("var", "EXPORTED".into())));
-    assert!(names.defined.contains(&("var", "*".into())));
-    assert!(!names.defined.contains(&("var", "own".into())));
-    assert!(!names.defined.contains(&("var", "scoped".into())));
+    assert!(names.defined.contains(&(Namespace::Var, "kept".into())));
+    assert!(names.defined.contains(&(Namespace::Var, "EXPORTED".into())));
+    assert!(names.defined.contains(&(Namespace::Var, "*".into())));
+    assert!(!names.defined.contains(&(Namespace::Var, "own".into())));
+    assert!(!names.defined.contains(&(Namespace::Var, "scoped".into())));
     let top = read_body(
         &parse("typeset scoped=1\nlocal own\nown=1\nsetopt localoptions autocd")
             .unwrap()
             .lists,
         false,
     );
-    assert!(top.names.defined.contains(&("var", "scoped".into())));
-    assert!(top.names.defined.contains(&("var", "own".into())));
-    assert!(top.names.defined.contains(&("option", "autocd".into())));
+    assert!(
+        top.names
+            .defined
+            .contains(&(Namespace::Var, "scoped".into()))
+    );
+    assert!(top.names.defined.contains(&(Namespace::Var, "own".into())));
+    assert!(
+        top.names
+            .defined
+            .contains(&(Namespace::Option, "autocd".into()))
+    );
 }
 
 #[test]
@@ -225,24 +262,31 @@ fn assignments_to_table_entries_define_what_they_name() {
         "functions[f]='print x'\naliases[ll]='ls -l'\ngaliases[G]='| grep'\nsaliases[pdf]=open\n_comps[gh]=_gh\nmap[key]=1\nfpath[1,0]=(/x)\ntypeset -g 'cache[k]=v'",
     );
     for key in [
-        ("function", "f"),
-        ("alias", "ll"),
-        ("alias", "G"),
-        ("alias", "pdf"),
-        ("completion", "gh"),
-        ("var", "map"),
-        ("var", "fpath"),
-        ("var", "cache"),
+        (Namespace::Function, "f"),
+        (Namespace::Alias, "ll"),
+        (Namespace::Alias, "G"),
+        (Namespace::Alias, "pdf"),
+        (Namespace::Completion, "gh"),
+        (Namespace::Var, "map"),
+        (Namespace::Var, "fpath"),
+        (Namespace::Var, "cache"),
     ] {
         assert!(names.defined.contains(&(key.0, key.1.into())), "{key:?}");
     }
-    assert!(names.called.contains(&("var", COMPS.into())));
+    assert!(names.called.contains(&(Namespace::Var, COMPS.into())));
     let runtime = body("aliases[$name]=x\n_comps=()");
-    assert!(runtime.defined.contains(&("alias", "*".into())));
-    assert!(runtime.defined.contains(&("completion", "*".into())));
+    assert!(runtime.defined.contains(&(Namespace::Alias, "*".into())));
+    assert!(
+        runtime
+            .defined
+            .contains(&(Namespace::Completion, "*".into()))
+    );
     assert_eq!(
         touches("unset", &["functions[f]", "map[key]"]),
-        vec![define("function", "f"), define("var", "map")]
+        vec![
+            define(Namespace::Function, "f"),
+            define(Namespace::Var, "map")
+        ]
     );
 }
 
@@ -302,10 +346,16 @@ fn loops_and_expansions_assign_their_parameters() {
         "for k v in a b; do :; done\nfor old new (\n  a b\n); do :; done\nfor ((i = 0; i < 3; i++)); do :; done\n(( total += 1 ))\n: ${cache:=x} ${keep:-w}\nprint $(( n++ ))\nx=$(: ${sub:=1})",
     );
     for name in ["k", "v", "old", "new", "i", "total", "cache", "n"] {
-        assert!(names.defined.contains(&("var", name.into())), "{name}");
+        assert!(
+            names.defined.contains(&(Namespace::Var, name.into())),
+            "{name}"
+        );
     }
     for name in ["keep", "sub", "a", "b", "*"] {
-        assert!(!names.defined.contains(&("var", name.into())), "{name}");
+        assert!(
+            !names.defined.contains(&(Namespace::Var, name.into())),
+            "{name}"
+        );
     }
 }
 
@@ -316,16 +366,19 @@ fn functions_a_called_function_defines_are_known_to_later_calls() {
     ledger.bodies.insert("outer".to_string(), outer);
     let call = read_body(&parse("outer").unwrap().lists, true);
     let (touches, functions) = ledger.running(&call);
-    assert!(touches.contains(&define("var", "REPLY")));
+    assert!(touches.contains(&define(Namespace::Var, "REPLY")));
     assert!(functions.contains_key("inner"));
 }
 
 #[test]
 fn zstyle_lookups_read_the_style_and_set_their_variable() {
-    let read = |name: &str| (Touch::Call, ("zstyle", name.to_string()));
+    let read = |name: &str| (Touch::Call, (Namespace::Zstyle, name.to_string()));
     assert_eq!(
         touches("zstyle", &["-a", ":omz:plugins:nvm", "lazy-cmd", "cmds"]),
-        vec![read(":omz:plugins:nvm lazy-cmd"), define("var", "cmds")]
+        vec![
+            read(":omz:plugins:nvm lazy-cmd"),
+            define(Namespace::Var, "cmds")
+        ]
     );
     for option in ["-t", "-T", "-m"] {
         assert_eq!(
@@ -335,25 +388,31 @@ fn zstyle_lookups_read_the_style_and_set_their_variable() {
     }
     assert_eq!(
         touches("zstyle", &["-g", "styles", ":completion:*"]),
-        vec![define("var", "styles"), read("*")]
+        vec![define(Namespace::Var, "styles"), read("*")]
     );
     assert_eq!(
         touches(
             "zstyle",
             &["-s", ":completion:$curcontext:", "cache-path", "dir"]
         ),
-        vec![read("*"), define("var", "dir")]
+        vec![read("*"), define(Namespace::Var, "dir")]
     );
     assert_eq!(
         touches("zstyle", &["-d", ":x", "a", "b"]),
-        vec![define("zstyle", ":x a"), define("zstyle", ":x b")]
+        vec![
+            define(Namespace::Zstyle, ":x a"),
+            define(Namespace::Zstyle, ":x b")
+        ]
     );
-    assert_eq!(touches("zstyle", &["-d"]), vec![define("zstyle", "*")]);
+    assert_eq!(
+        touches("zstyle", &["-d"]),
+        vec![define(Namespace::Zstyle, "*")]
+    );
 }
 
 #[test]
 fn a_zstyle_read_depends_on_each_define_whose_pattern_matches_its_context() {
-    let key = |name: &str| ("zstyle", name.to_string());
+    let key = |name: &str| (Namespace::Zstyle, name.to_string());
     let mut defines = Names::default();
     defines.defined.insert(key(":completion:* menu"));
     defines.defined.insert(key(":x:^y list"));

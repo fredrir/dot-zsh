@@ -1,7 +1,7 @@
 use super::*;
 
 fn names(values: &[&str]) -> Vec<(Touch, String)> {
-    let values: Vec<String> = values.iter().map(|value| value.to_string()).collect();
+    let values: Vec<String> = values.iter().map(ToString::to_string).collect();
     touches(&values)
         .into_iter()
         .map(|(touch, (_, name))| (touch, name))

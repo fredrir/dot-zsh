@@ -12,15 +12,15 @@
 
 </div>
 
-dot-zsh is a blazingly fast Zsh optimizer written Rust, providing significanty faster startup, completions and excecution with no noticible difference in how your shell works.
+dot-zsh is a blazingly fast Zsh optimizer written Rust, providing significantly faster startup, completions and execution with no noticeable difference in how your shell works.
 
-dot-zsh works by compiling your zsh configuration into one optimized bundle. The bundle is then what is read and executed by your shell, while your own configuration is not read by the shell directly, and is only read by the bundler. Therefor dot-zsh provides the most significant improvements to shells that have large amount of configs and plugins.
+dot-zsh works by compiling your zsh configuration into one optimized bundle. The bundle is then what is read and executed by your shell, while your own configuration is not read by the shell directly, and is only read by the bundler. Therefore dot-zsh provides the most significant improvements to shells that have large amount of configs and plugins.
 
-The main goal of dot-zsh is to provide zsh optimizations in the background **without any noticable difference** to your normal shell.
+The main goal of dot-zsh is to provide zsh optimizations in the background **without any noticeable difference** to your normal shell.
 
-For my own shell dot-zsh gives me rougly **3.5x** faster time to the first prompt compared to without.
+For my own shell dot-zsh gives me roughly **3.5x** faster time to the first prompt compared to without.
 
-<dig align="center">
+<div align="center">
 
 ![dot-zsh building, tracing, and verifying a zsh bundle](docs/assets/demo.gif)
 
@@ -86,7 +86,7 @@ Open a new terminal. After editing your config, run `dot-zsh` again;
 
 ## Tip
 
-I recommend wrapping `exec zsh` with `dot-zsh` in your zsh config, so that you can use your shell in the way your used to without noticing the presence of dot-zsh at all. 
+I recommend wrapping `exec zsh` with `dot-zsh` in your zsh config, so that you can use your shell in the way you're used to without noticing the presence of dot-zsh at all. 
 
 ## Configuration
 

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 #![cfg(unix)]
 
 use std::fs;
@@ -19,14 +20,14 @@ source "$CONF/late.zsh"
 source "$CONF/use.zsh"
 "#;
 
-const ALIASES: &str = r#"alias grep='grep --color=auto'
+const ALIASES: &str = r"alias grep='grep --color=auto'
 alias ls='ls -F'
 alias ll='ls -l'
 alias e='print -r -- E '
 alias q='print -r -- Q'
 alias -s txt='print -r -- TXT'
 alias gone='print -r -- GONE'
-"#;
+";
 
 const USE: &str = r#"f_grep() { grep -q x "$@" }
 f_chain() { ll; e q; e ll }

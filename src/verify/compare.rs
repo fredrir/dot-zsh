@@ -9,16 +9,17 @@ use serde::Serialize;
 use similar::{Algorithm, DiffTag, capture_diff_slices};
 
 use crate::compile::{RESUME, eval_statement};
-use crate::native;
-use crate::scan::{self, Substitution};
+use crate::diag::DumpIncomplete;
+use crate::integrations::substitutes;
+use crate::syntax::scan::{self, Substitution};
 
 const SESSION: &[&str] = &["ATUIN_SESSION"];
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Dump(pub BTreeMap<String, BTreeMap<String, String>>);
+pub(super) struct Dump(pub BTreeMap<String, BTreeMap<String, String>>);
 
 impl Dump {
-    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self, DumpIncomplete> {
         let mut fields = bytes
             .split(|byte| *byte == 0)
             .map(|field| String::from_utf8_lossy(field).into_owned());
@@ -27,7 +28,7 @@ impl Dump {
             let (Some(table), Some(name), Some(value)) =
                 (fields.next(), fields.next(), fields.next())
             else {
-                return Err("dump incomplete".to_string());
+                return Err(DumpIncomplete);
             };
             if table == "end" {
                 return Ok(Self(tables));
@@ -36,13 +37,13 @@ impl Dump {
         }
     }
 
-    pub fn function(&self, name: &str) -> Option<&String> {
+    pub(super) fn function(&self, name: &str) -> Option<&String> {
         self.0.get("functions")?.get(name)
     }
 }
 
 #[derive(Debug, Default)]
-pub struct Expected {
+pub(super) struct Expected {
     pub completions: Vec<String>,
 }
 
@@ -114,7 +115,7 @@ fn cut(text: &str, width: usize) -> String {
     }
 }
 
-pub fn differences(bundle: &Dump, sources: &Dump, expected: &Expected) -> Vec<Difference> {
+pub(super) fn differences(bundle: &Dump, sources: &Dump, expected: &Expected) -> Vec<Difference> {
     let bundle = normalize(bundle, Some(expected));
     let sources = normalize(sources, None);
     let empty = BTreeMap::new();
@@ -422,7 +423,7 @@ fn unquoted(body: &str) -> String {
 
 fn unwrap_natives(body: &str) -> String {
     let mut body = body.to_string();
-    for substitute in native::substitutes() {
+    for substitute in substitutes::substitutes() {
         let wrapped = (substitute.expansion)("\0");
         let Some((head, tail)) = wrapped.split_once('\0') else {
             continue;

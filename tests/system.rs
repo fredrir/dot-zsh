@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 #![cfg(unix)]
 
 use std::fs;
@@ -359,7 +360,7 @@ fn the_path_helper_emulation_matches_path_helper() {
     ];
     let report = r#"print -r -- "$PATH|${(t)PATH}|${MANPATH-unset}|${(t)MANPATH}""#;
     for (root, command) in &roots {
-        let helper = dot_zsh::native::PathHelper::load(root).unwrap();
+        let helper = dot_zsh::integrations::path_helper::PathHelper::load(root).unwrap();
         let original = format!("eval `{command} -s`");
         let emulated = helper.code(&original);
         for (index, (path, manpath)) in cases.iter().enumerate() {

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::script::parse;
+use crate::syntax::script::parse;
 
 fn hazard_of(text: &str) -> Option<&'static str> {
     hazard(&parse(text).unwrap().lists)

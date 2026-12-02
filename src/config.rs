@@ -2,11 +2,13 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-pub const RELATIVE_PATH: &str = "config/zsh/build.toml";
+use crate::diag::{Action, ConfigError, Error, IoContext, Result};
+
+pub(crate) const RELATIVE_PATH: &str = "config/zsh/build.toml";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config {
+pub(crate) struct Config {
     pub output: PathBuf,
     #[serde(default)]
     pub ambient: Vec<String>,
@@ -22,7 +24,7 @@ pub struct Config {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Target {
+pub(crate) struct Target {
     pub name: String,
     pub source: PathBuf,
     #[serde(default)]
@@ -34,7 +36,7 @@ pub struct Target {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct System {
+pub(crate) struct System {
     #[serde(default = "default_global_dir")]
     pub dir: PathBuf,
     #[serde(default)]
@@ -63,9 +65,9 @@ fn default_global_dir() -> PathBuf {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Fold {
+pub(crate) struct Fold {
     #[serde(default)]
-    pub commands: Vec<String>,
+    commands: Vec<String>,
     #[serde(default = "default_timeout")]
     pub timeout_ms: u64,
 }
@@ -85,7 +87,7 @@ fn default_timeout() -> u64 {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Defer {
+pub(crate) struct Defer {
     #[serde(default)]
     pub compinit: bool,
     #[serde(default)]
@@ -97,30 +99,29 @@ pub struct Defer {
 }
 
 impl Config {
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| format!("read {}: {error}", path.display()))?;
-        Self::parse(&text).map_err(|error| format!("{}: {error}", path.display()))
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).context(Action::Read, path)?;
+        Self::parse(&text).map_err(|source| Error::Config {
+            path: path.to_path_buf(),
+            source,
+        })
     }
 
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let config: Config = toml::from_str(text).map_err(|error| error.to_string())?;
+    fn parse(text: &str) -> Result<Self, ConfigError> {
+        let config: Config = toml::from_str(text)?;
         if let Some(target) = config
             .targets
             .iter()
             .find(|target| target.profile.is_some() && !target.system)
         {
-            return Err(format!(
-                "target {}: profile needs system = true",
-                target.name
-            ));
+            return Err(ConfigError::ProfileWithoutSystem(target.name.clone()));
         }
         if config.targets.iter().filter(|target| target.system).count() > 1 {
-            return Err("system = true: more than one target".to_string());
+            return Err(ConfigError::SystemTargets);
         }
         for command in &config.fold.commands {
             if command.split_whitespace().next().is_none() {
-                return Err("fold.commands: empty command".to_string());
+                return Err(ConfigError::EmptyFoldCommand);
             }
         }
         let defer = &config.defer;
@@ -130,14 +131,17 @@ impl Config {
             ("files", &defer.files),
         ] {
             for pattern in patterns {
-                glob::Pattern::new(pattern)
-                    .map_err(|error| format!("defer.{key}: {pattern}: {error}"))?;
+                glob::Pattern::new(pattern).map_err(|source| ConfigError::DeferPattern {
+                    key,
+                    pattern: pattern.clone(),
+                    source,
+                })?;
             }
         }
         Ok(config)
     }
 
-    pub fn fold_commands(&self) -> Vec<Vec<String>> {
+    pub(crate) fn fold_commands(&self) -> Vec<Vec<String>> {
         self.fold
             .commands
             .iter()

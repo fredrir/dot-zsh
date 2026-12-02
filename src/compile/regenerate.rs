@@ -8,14 +8,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::process::output;
-use zshrs_parse::parser::ZshList;
+use crate::exec::process::output;
+use crate::syntax::List;
 
 use super::{Compiler, Cx};
-use crate::cache::{Key, Outcome};
-use crate::expand::{Env, Var};
-use crate::quote;
-use crate::script::{self, Script};
+use crate::diag::{Action, Declined, Error, IoContext, Result};
+use crate::eval::expand::{Env, Var};
+use crate::exec::cache::{Key, Outcome};
+use crate::syntax::quote;
+use crate::syntax::script::{self, Script};
 
 const TARGET: &str = "\"$ZSH_CACHE_DIR/completions/_";
 
@@ -24,7 +25,7 @@ const PRELUDE: &str = "zmodload -F zsh/files b:zf_mv\nautoload -Uz is-at-least\n
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Generated {
+pub(crate) struct Generated {
     pub path: PathBuf,
     pub text: String,
 }
@@ -33,11 +34,11 @@ impl Compiler {
     pub(super) fn regenerated(
         &mut self,
         script: &Script,
-        list: &ZshList,
+        list: &List,
         lines: &RangeInclusive<usize>,
         cx: &Cx,
     ) -> Option<String> {
-        if cx.analysis || self.dead > 0 || self.loops > 0 {
+        if cx.analysis || cx.scope.dead || cx.scope.loops > 0 {
             return None;
         }
         let text = script.lines(lines);
@@ -47,18 +48,19 @@ impl Compiler {
         if job.contains("&|") || job.contains("&!") {
             return None;
         }
-        let Var::Scalar(cache) = self.state.var("ZSH_CACHE_DIR") else {
+        let Var::Scalar(cache) = self.progress.state.var("ZSH_CACHE_DIR") else {
             return None;
         };
-        let program = self.state.command(&name)??;
+        let program = self.progress.state.command(&name)??;
         let origin = cx.origin?;
         if self.reads_set_style(std::slice::from_ref(list)) {
-            self.left_to_runtime(Some(origin), &format!("_{name}: zstyle set for it"));
+            self.left_to_runtime(Some(origin), Declined::CompletionStyled(name));
             return None;
         }
-        let zsh = self.zsh.clone()?;
-        let code = sandbox(origin, &self.state.var("ZSH"), job)?;
+        let zsh = self.inputs.zsh()?;
+        let code = sandbox(origin, &self.progress.state.var("ZSH"), job)?;
         let path = self
+            .progress
             .state
             .path()
             .and_then(|path| std::env::join_paths(path).ok());
@@ -71,38 +73,24 @@ impl Compiler {
         let outcome = self
             .folder
             .cache
-            .get_or_run(key, || run(&zsh, &code, &name, path.as_deref()));
+            .get_or_run(key, || run(zsh, &code, &name, path.as_deref()));
         match outcome {
             Ok(generated) => {
-                self.generated.push(Generated {
+                self.progress.generated.push(Generated {
                     path: PathBuf::from(cache)
                         .join("completions")
                         .join(format!("_{name}")),
                     text: generated,
                 });
-                self.folded += 1;
+                self.progress.folded += 1;
                 Some(format!("[[ -f {TARGET}{name}\" ]] || {{\n{text}}}\n"))
             }
-            Err(error) => {
-                self.left_to_runtime(Some(origin), &format!("_{name}: {error}"));
+            Err(failure) => {
+                self.left_to_runtime(Some(origin), Declined::CompletionJob { name, failure });
                 None
             }
         }
     }
-}
-
-pub fn write(files: &[Generated], dry_run: bool) -> Result<bool, String> {
-    let mut changed = false;
-    for file in files {
-        if std::fs::read_to_string(&file.path).is_ok_and(|current| current == file.text) {
-            continue;
-        }
-        changed = true;
-        if !dry_run {
-            crate::emit::write_atomic(&file.path, &file.text)?;
-        }
-    }
-    Ok(changed)
 }
 
 fn target(text: &str) -> Option<String> {
@@ -135,19 +123,13 @@ fn sandbox(origin: &Path, zsh: &Var, job: &str) -> Option<String> {
     Some(format!("0={origin}\n{zsh}{PRELUDE}{job}\n"))
 }
 
-fn run(
-    zsh: &Path,
-    code: &str,
-    name: &str,
-    path: Option<&std::ffi::OsStr>,
-) -> Result<Outcome, String> {
+fn run(zsh: &Path, code: &str, name: &str, path: Option<&std::ffi::OsStr>) -> Result<Outcome> {
     let scratch = tempfile::Builder::new()
         .prefix("dot-zsh-completion.")
         .tempdir()
-        .map_err(|error| format!("scratch directory: {error}"))?;
+        .map_err(Error::Scratch)?;
     let completions = scratch.path().join("completions");
-    std::fs::create_dir_all(&completions)
-        .map_err(|error| format!("create {}: {error}", completions.display()))?;
+    std::fs::create_dir_all(&completions).context(Action::Create, &completions)?;
     let mut command = Command::new(zsh);
     command
         .args(["-fc", code])
@@ -157,7 +139,10 @@ fn run(
     if let Some(path) = path {
         command.env("PATH", path);
     }
-    let captured = output(&mut command, TIMEOUT).map_err(|error| format!("_{name}: {error}"))?;
+    let captured = output(&mut command, TIMEOUT).map_err(|source| Error::Job {
+        name: name.to_string(),
+        source,
+    })?;
     let file = completions.join(format!("_{name}"));
     Ok(match std::fs::read_to_string(&file) {
         Ok(text) if !text.trim().is_empty() => Ok(text),

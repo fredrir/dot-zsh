@@ -2,11 +2,9 @@
 //! `^?` and `\M-`, either part `*` when only known at runtime. `main`,
 //! `emacs` and `viins` count as one keymap, as `main` links to either.
 
-use super::ledger::{ANY, Key, Touch, static_name};
+use super::ledger::{ANY, Key, Namespace, Touch, static_name};
 
-pub(crate) const KIND: &str = "bindkey";
-
-pub(crate) fn touches(values: &[String]) -> Vec<(Touch, Key)> {
+pub(super) fn touches(values: &[String]) -> Vec<(Touch, Key)> {
     let mut flags = String::new();
     let mut keymap = None;
     let mut operands: Vec<&str> = Vec::new();
@@ -29,14 +27,15 @@ pub(crate) fn touches(values: &[String]) -> Vec<(Touch, Key)> {
         }
     }
     let selected = keymap.as_deref().unwrap_or(match () {
-        _ if flags.contains('e') => "emacs",
-        _ if flags.contains('v') => "viins",
-        _ if flags.contains('a') => "vicmd",
-        _ => "main",
+        () if flags.contains('e') => "emacs",
+        () if flags.contains('v') => "viins",
+        () if flags.contains('a') => "vicmd",
+        () => "main",
     });
     let map = group(selected);
-    let define = |map: &str, key: &str| (Touch::Define, (KIND, format!("{map} {key}")));
-    let read = |map: &str, key: &str| (Touch::Call, (KIND, format!("{map} {key}")));
+    let define =
+        |map: &str, key: &str| (Touch::Define, (Namespace::Bindkey, format!("{map} {key}")));
+    let read = |map: &str, key: &str| (Touch::Call, (Namespace::Bindkey, format!("{map} {key}")));
     let dynamic = operands.iter().any(|operand| static_name(operand) == ANY);
     let mut out: Vec<(Touch, Key)> = if flags.contains(['e', 'v']) {
         vec![define("main", ANY)]
@@ -54,29 +53,29 @@ pub(crate) fn touches(values: &[String]) -> Vec<(Touch, Key)> {
             .collect()
     };
     out.extend(match () {
-        _ if flags.contains('d') => vec![define(ANY, ANY)],
-        _ if flags.contains('l') => Vec::new(),
-        _ if flags.contains('N') => operands
+        () if flags.contains('d') => vec![define(ANY, ANY)],
+        () if flags.contains('l') => Vec::new(),
+        () if flags.contains('N') => operands
             .iter()
             .take(1)
             .map(|new| define(&group(new), ANY))
             .collect(),
-        _ if flags.contains('A') => operands
+        () if flags.contains('A') => operands
             .iter()
             .skip(1)
             .take(1)
             .map(|new| define(&group(new), ANY))
             .collect(),
-        _ if flags.contains('D') => operands
+        () if flags.contains('D') => operands
             .iter()
             .map(|map| define(&group(map), ANY))
             .collect(),
-        _ if flags.contains('m') => vec![define(&map, ANY)],
-        _ if dynamic => vec![define(&map, ANY), read(&map, ANY)],
-        _ if flags.contains('r') => keys(&operands, 1),
-        _ if flags.contains('s') => keys(&operands, 2),
-        _ if flags.contains(['L', 'p']) => vec![read(&map, ANY)],
-        _ => match operands.as_slice() {
+        () if flags.contains('m') => vec![define(&map, ANY)],
+        () if dynamic => vec![define(&map, ANY), read(&map, ANY)],
+        () if flags.contains('r') => keys(&operands, 1),
+        () if flags.contains('s') => keys(&operands, 2),
+        () if flags.contains(['L', 'p']) => vec![read(&map, ANY)],
+        () => match operands.as_slice() {
             [] if flags.contains(['e', 'v']) => Vec::new(),
             [] => vec![read(&map, ANY)],
             [key] => vec![read(&map, &key_name(key))],
@@ -86,7 +85,7 @@ pub(crate) fn touches(values: &[String]) -> Vec<(Touch, Key)> {
     out
 }
 
-pub(crate) fn covers(own: &str, name: &str) -> bool {
+pub(super) fn covers(own: &str, name: &str) -> bool {
     match (own.split_once(' '), name.split_once(' ')) {
         (Some((own_map, own_key)), Some((map, key))) => {
             (own_map == ANY || own_map == map) && (own_key == ANY || own_key == key)
@@ -102,7 +101,7 @@ fn group(keymap: &str) -> String {
     }
 }
 
-pub(crate) fn key_name(spec: &str) -> String {
+fn key_name(spec: &str) -> String {
     if static_name(spec) == ANY {
         return ANY.to_string();
     }
@@ -172,6 +171,7 @@ fn key_bytes(spec: &str) -> Vec<u8> {
     out
 }
 
+#[allow(clippy::cast_possible_truncation)]
 fn number(bytes: &[u8], index: &mut usize, radix: u32, digits: usize) -> u8 {
     let mut value = 0u32;
     for _ in 0..digits {

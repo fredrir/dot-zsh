@@ -7,7 +7,7 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use pty_process::Size;
 use pty_process::blocking::{Pts, Pty, open};
 
-pub fn open_pty(rows: u16, cols: u16) -> (Pty, Pts) {
+pub(crate) fn open_pty(rows: u16, cols: u16) -> (Pty, Pts) {
     let (pty, pts) = open().expect("the pty opens");
     pty.resize(Size::new(rows, cols)).unwrap();
     let flags = OFlag::from_bits_retain(fcntl(&pty, FcntlArg::F_GETFL).unwrap());
@@ -15,7 +15,7 @@ pub fn open_pty(rows: u16, cols: u16) -> (Pty, Pts) {
     (pty, pts)
 }
 
-pub fn read_available(pty: &Pty, output: &mut Vec<u8>, timeout_ms: u16) {
+pub(crate) fn read_available(pty: &Pty, output: &mut Vec<u8>, timeout_ms: u16) {
     let mut descriptors = [PollFd::new(pty.as_fd(), PollFlags::POLLIN)];
     let _ = poll(&mut descriptors, PollTimeout::from(timeout_ms));
     let mut buffer = [0_u8; 4096];
