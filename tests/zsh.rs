@@ -19,17 +19,19 @@ add_path() {
   path=("${valid_paths[@]}" "${path[@]}")
 }
 cached_eval() {
-  local cache="$DOTFILES_ZSH_CACHE/$1.zsh" bin
-  shift
-  bin=${commands[$1]:-$1}
-  [[ -x $bin ]] || return 0
-
-  if [[ ! -f $cache || $bin -nt $cache ]]; then
-    mkdir -p "${cache:h}"
-    "$@" >"$cache" 2>/dev/null </dev/null || return 0
-  fi
-
-  source "$cache"
+  () {
+    local cache=$1 bin=${commands[$2]:-$2} partial=$1.$$
+    shift
+    [[ -x $bin ]] || return
+    [[ -f $cache && ! $bin -nt $cache ]] && return
+    command mkdir -p -- "${cache:h}" || return
+    {
+      "$@" >|"$partial" 2>/dev/null </dev/null && command mv -f -- "$partial" "$cache"
+    } always {
+      [[ -e $partial ]] && command rm -f -- "$partial"
+    }
+  } "${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/eval/$1.zsh" "${@:2}" || return 0
+  source "${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/eval/$1.zsh" "${@:2}"
 }
 "#;
 
@@ -42,12 +44,12 @@ const REPORT: &str = r#"print -r -- "early=$early late=${late-unset} self=$self 
 fn fixture() -> tempfile::TempDir {
     let root = tree_pairs(&[
         (
-            "config/zsh/build.toml",
-            "output = \".cache/build\"\nambient = [\"HOME\"]\n\n[[target]]\nname = \"zshrc\"\nsource = \"zsh/rc.zsh\"\nenv = [\"zsh/env.zsh\"]\n\n[fold]\ncommands = [\"probe --value\", \"absent --value\"]\n",
+            "config.toml",
+            "output = \".cache/build\"\nambient = [\"HOME\", \"PROBE_LOG\"]\n\n[[target]]\nname = \"zshrc\"\nsource = \"zsh/rc.zsh\"\nenv = [\"zsh/env.zsh\"]\n\n[fold]\ncommands = [\"probe --value\", \"absent --value\"]\n",
         ),
         (
             "zsh/env.zsh",
-            "export CONF=\"$HOME/zsh\"\nexport DOTFILES_ZSH_CACHE=\"$HOME/.cache/zsh\"\n",
+            "export CONF=\"$HOME/zsh\"\nexport XDG_CACHE_HOME=\"$HOME/.cache\"\n",
         ),
         (
             "zsh/rc.zsh",
@@ -83,10 +85,10 @@ fn path(root: &Path) -> String {
 
 fn build(root: &Path, args: &[&str]) -> Ran {
     Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
-        .arg("--root")
-        .arg(root)
+        .arg("--config")
+        .arg(root.join("config.toml"))
         .args(args)
-        .env("HOME", root)
+        .home(root)
         .env("PATH", path(root))
         .env("PROBE_LOG", root.join("build.log"))
         .run()
@@ -103,7 +105,7 @@ fn shell(root: &Path, bundle: bool, script: &str, extra: &[(&str, &str)]) -> Ran
             &format!("source zsh/env.zsh; source zsh/rc.zsh; {script}"),
         ])
         .current_dir(root)
-        .env("HOME", root)
+        .home(root)
         .env("PATH", path(root))
         .env("PROBE_LOG", root.join("run.log"));
     if !bundle {
@@ -357,9 +359,9 @@ fn wordcode_from_another_zsh_version_is_recompiled_by_the_shell() {
 fn without_zsh_the_build_warns_and_leaves_the_wordcode_to_the_shell() {
     let root = fixture();
     let built = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
-        .arg("--root")
-        .arg(root.path())
-        .env("HOME", root.path())
+        .arg("--config")
+        .arg(root.path().join("config.toml"))
+        .home(root.path())
         .env("PATH", root.path().join("bin"))
         .env_remove("SHELL")
         .env("PROBE_LOG", root.path().join("build.log"))
@@ -375,8 +377,32 @@ fn without_zsh_the_build_warns_and_leaves_the_wordcode_to_the_shell() {
     assert!(!root.path().join(".cache/build/zshrc.zsh.zwc").exists());
 }
 
+#[derive(Debug)]
+struct Notes {
+    warnings: Vec<String>,
+    skipped: Vec<String>,
+}
+
+fn notes(root: &Path) -> Notes {
+    let built = build(root, &["--dry-run", "--json"]);
+    assert!(built.success(), "{built:?}");
+    let targets: serde_json::Value = serde_json::from_str(&built.stdout).unwrap();
+    let strings = |key: &str| {
+        targets[0][key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|note| note.as_str().unwrap().to_string())
+            .collect()
+    };
+    Notes {
+        warnings: strings("warnings"),
+        skipped: strings("skipped"),
+    }
+}
+
 #[test]
-fn only_the_dotfiles_own_code_warns_when_left_to_run() {
+fn only_own_code_warns_when_left_to_run() {
     let root = fixture();
     let outside = tempfile::tempdir().unwrap();
     let unrewritable = "( return 1 )\n";
@@ -389,33 +415,83 @@ fn only_the_dotfiles_own_code_warns_when_left_to_run() {
     );
     fs::write(root.path().join("zsh/rc.zsh"), rc).unwrap();
 
-    let built = dot_zsh::build(&dot_zsh::Options {
-        root: root.path().to_path_buf(),
-        dry_run: true,
-    })
-    .unwrap()
-    .remove(0);
+    let built = notes(root.path());
     assert!(
         built
             .warnings
             .iter()
-            .any(|note| note.to_string().contains("50-own.zsh")),
+            .any(|note| note.contains("50-own.zsh")),
         "{built:?}"
     );
     assert!(
-        built
-            .skipped
-            .iter()
-            .any(|note| note.to_string().contains("vendor.zsh")),
+        built.skipped.iter().any(|note| note.contains("vendor.zsh")),
         "{built:?}"
     );
     assert!(
         !built
             .warnings
             .iter()
-            .any(|note| note.to_string().contains("vendor.zsh")),
+            .any(|note| note.contains("vendor.zsh")),
         "{built:?}"
     );
+}
+
+#[test]
+fn code_in_another_checkout_under_the_source_does_not_warn_when_left_to_run() {
+    let root = fixture();
+    let vendor = root.path().join("zsh/vendor");
+    fs::create_dir_all(vendor.join(".git")).unwrap();
+    fs::write(vendor.join("plugin.zsh"), "( return 1 )\n").unwrap();
+    let rc = format!("source {}\n", vendor.join("plugin.zsh").display());
+    fs::write(root.path().join("zsh/rc.zsh"), rc).unwrap();
+
+    let built = notes(root.path());
+    assert!(
+        built.skipped.iter().any(|note| note.contains("plugin.zsh")),
+        "{built:?}"
+    );
+    assert!(
+        !built
+            .warnings
+            .iter()
+            .any(|note| note.contains("plugin.zsh")),
+        "{built:?}"
+    );
+}
+
+#[test]
+fn a_git_file_naming_a_git_directory_marks_a_checkout_of_its_own() {
+    let root = fixture();
+    fs::create_dir_all(root.path().join(".modules/vendor")).unwrap();
+    let vendor = root.path().join("zsh/vendor");
+    fs::create_dir_all(&vendor).unwrap();
+    fs::write(vendor.join(".git"), "gitdir: ../../.modules/vendor\n").unwrap();
+    fs::write(vendor.join("plugin.zsh"), "( return 1 )\n").unwrap();
+
+    let git = tempfile::tempdir().unwrap();
+    let worktree = tree_pairs(&[("lib/own.zsh", "( return 1 )\n")]);
+    let gitdir = format!("gitdir: {}\n", git.path().display());
+    fs::write(worktree.path().join(".git"), gitdir).unwrap();
+    let rc = worktree.path().join("zsh/rc.zsh");
+    fs::create_dir_all(rc.parent().unwrap()).unwrap();
+    let sourced = format!(
+        "source {}\nsource {}\n",
+        vendor.join("plugin.zsh").display(),
+        worktree.path().join("lib/own.zsh").display()
+    );
+    fs::write(&rc, sourced).unwrap();
+    let config = root.path().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap().replace(
+        "source = \"zsh/rc.zsh\"",
+        &format!("source = \"{}\"", rc.display()),
+    );
+    fs::write(&config, text).unwrap();
+
+    let built = notes(root.path());
+    let warns = |name: &str| built.warnings.iter().any(|note| note.contains(name));
+    let skips = |name: &str| built.skipped.iter().any(|note| note.contains(name));
+    assert!(skips("plugin.zsh") && !warns("plugin.zsh"), "{built:?}");
+    assert!(warns("own.zsh") && !skips("own.zsh"), "{built:?}");
 }
 
 #[test]
@@ -448,6 +524,22 @@ fn wordcode_compiled_from_an_older_bundle_is_discarded() {
 }
 
 #[test]
+fn a_rewritten_bundle_never_keeps_its_old_wordcode() {
+    let root = fixture();
+    assert!(build(root.path(), &[]).success());
+    let wordcode = root.path().join(".cache/build/zshrc.zsh.zwc");
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    fs::File::open(&wordcode)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    fs::write(root.path().join("zsh/parts/60-new.zsh"), "added=1\n").unwrap();
+    assert!(build(root.path(), &[]).success());
+    let added = shell(root.path(), true, "print -r -- ${added-unset}", &[]);
+    assert_eq!(added.stdout, "1\n", "{added:?}");
+}
+
+#[test]
 fn a_function_defined_after_an_alias_of_its_name_fails_the_build() {
     let root = fixture();
     let part = root.path().join("zsh/parts/50-alias.zsh");
@@ -463,6 +555,26 @@ fn a_function_defined_after_an_alias_of_its_name_fails_the_build() {
         format!(
             "dot-zsh: {}:6: cat: alias redefined as function",
             part.display()
+        )
+    );
+}
+
+#[test]
+fn each_redefinition_is_its_own_error_line() {
+    let root = fixture();
+    let part = root.path().join("zsh/parts/50-alias.zsh");
+    fs::write(
+        &part,
+        "has_cmd probe && alias cat=probe\ncat() { :; }\nalias ls=probe\nls() { :; }\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(!built.success());
+    let part = part.display();
+    assert_eq!(
+        built.stderr,
+        format!(
+            "dot-zsh: {part}:2: cat: alias redefined as function\ndot-zsh: {part}:4: ls: alias redefined as function\n"
         )
     );
 }
@@ -497,7 +609,9 @@ fn bundled_functions_report_where_they_were_defined() {
         located.stdout
     );
     assert!(
-        located.stdout.contains(".cache/zsh/tool-completion.zsh:2"),
+        located
+            .stdout
+            .contains(".cache/dot-zsh/eval/tool-completion.zsh:2"),
         "{}",
         located.stdout
     );
@@ -515,7 +629,7 @@ fn bundled_functions_report_where_they_were_defined() {
                 &format!("source zsh/env.zsh; source zsh/rc.zsh; {lookup}"),
             ])
             .current_dir(root.path())
-            .env("HOME", root.path())
+            .home(root.path())
             .env("PATH", path(root.path()))
             .env("PROBE_LOG", root.path().join("run.log"));
         if !bundle {
@@ -828,7 +942,7 @@ const SETUP: &str = "setup() {\n  local ready=1\n  eval \"$(init --zsh)\"\n}\nfr
 #[test]
 fn folded_code_a_function_evaluates_is_parsed_with_the_bundle() {
     let root = fixture();
-    let config = root.path().join("config/zsh/build.toml");
+    let config = root.path().join("config.toml");
     let text = fs::read_to_string(&config).unwrap().replace(
         "\"absent --value\"",
         "\"absent --value\", \"init --zsh\", \"init --frames\"",
@@ -948,9 +1062,9 @@ fn command_tests_in_a_function_run_once_at_startup_are_decided() {
 const SUBSHELL: &str = "#!/bin/sh\necho subshell >> \"$PROBE_LOG\"\nprintf 'sub_fn() {\\n  if ((( $# )) && [[ $1 == x ]]); then print -r -- matched; else print -r -- other; fi\\n}\\n'\n";
 
 #[test]
-fn folded_code_zsh_reads_as_a_subshell_is_respelled_to_parse() {
+fn folded_code_zsh_reads_as_a_subshell_is_inlined() {
     let root = fixture();
-    let config = root.path().join("config/zsh/build.toml");
+    let config = root.path().join("config.toml");
     let text = fs::read_to_string(&config).unwrap().replace(
         "\"absent --value\"",
         "\"absent --value\", \"subshell --zsh\"",
@@ -966,7 +1080,7 @@ fn folded_code_zsh_reads_as_a_subshell_is_respelled_to_parse() {
     assert!(built.success() && built.stderr.is_empty(), "{built:?}");
     let bundle = bundle_text(root.path());
     assert!(
-        bundle.contains("if ( (( $# )) && [[ $1 == x ]]); then"),
+        bundle.contains("if ((( $# )) && [[ $1 == x ]]); then"),
         "{bundle}"
     );
     assert!(!bundle.contains("$(subshell"), "{bundle}");
@@ -975,6 +1089,76 @@ fn folded_code_zsh_reads_as_a_subshell_is_respelled_to_parse() {
     fs::remove_file(root.path().join("run.log")).unwrap();
     shell(root.path(), true, ":", &[]);
     assert_eq!(log(root.path()), "");
+}
+
+const MISREAD: [(&str, &str); 6] = [
+    ("51-case.zsh", "x=a\ncase $x in;\n  (a) arm=1 ;;\nesac\n"),
+    (
+        "52-brace.zsh",
+        "a='x(y'\ntypeset -A g=(x 1)\n{\n  brace=1\n  : ${a/\\(/(}\n  : ${g[(#i)x]}\n}\n",
+    ),
+    ("53-comment.zsh", "typeset -a decl=(\n  # `x'\n  1\n)\n"),
+    (
+        "54-if.zsh",
+        "outer=1\nif true; then\n  inner=1\nif true\nfi\n",
+    ),
+    ("55-nocorrect.zsh", "nocorrect noglob set -A star *\n"),
+    (
+        "56-heredoc.zsh",
+        "before=1\ncat <<-X >/dev/null\n\tq\n\tX \nmore=1\n",
+    ),
+];
+
+#[test]
+fn files_the_parser_misreads_run_as_zsh_reads_them() {
+    let root = fixture();
+    for (name, text) in MISREAD {
+        fs::write(root.path().join("zsh/parts").join(name), text).unwrap();
+    }
+    let built = notes(root.path());
+    for (name, _) in MISREAD {
+        for warning in built.warnings.iter().filter(|note| note.contains(name)) {
+            assert!(warning.ends_with("left to runtime"), "{warning}");
+        }
+    }
+    assert!(build(root.path(), &[]).success());
+    let report = same(
+        root.path(),
+        r#"print -r -- "$arm $brace $decl $outer $inner $star $before ${more-unset}""#,
+    );
+    assert_eq!(report, "1 1 1 1 1 * 1 unset\n");
+}
+
+#[test]
+fn commands_behind_precommand_modifiers_are_read_as_zsh_runs_them() {
+    let root = fixture();
+    for (name, text) in [
+        ("a/x.zsh", "picked=a\n"),
+        ("b/x.zsh", "picked=b\n"),
+        (
+            "parts/50-modified.zsh",
+            "dir=$CONF/a\nbuiltin typeset dir=$CONF/b\nsource $dir/x.zsh\n",
+        ),
+        (
+            "parts/51-return.zsh",
+            "before=1\n[[ -n $STOP ]] && builtin return 0\nafter=1\n",
+        ),
+        ("parts/52-later.zsh", "later=1\n"),
+    ] {
+        let path = root.path().join("zsh").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let report = r#"print -r -- "$picked $before ${after-unset} ${later-unset}""#;
+    for stop in ["", "1"] {
+        let sources = shell(root.path(), false, report, &[("STOP", stop)]);
+        let bundle = shell(root.path(), true, report, &[("STOP", stop)]);
+        assert_eq!(bundle.stdout, sources.stdout);
+    }
+    let stopped = shell(root.path(), true, report, &[("STOP", "1")]);
+    assert_eq!(stopped.stdout, "b 1 unset 1\n");
 }
 
 #[test]
@@ -1044,6 +1228,114 @@ fn a_completion_file_a_job_rewrites_on_each_start_is_written_by_the_build() {
 }
 
 #[test]
+fn a_completion_file_the_build_rewrites_is_compiled_with_its_new_text() {
+    let root = fixture();
+    executable(&root.path().join("bin/gen"), GEN);
+    let file = root.path().join("cache/completions/_gen");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "#compdef gen\n").unwrap();
+    fs::write(
+        root.path().join("zsh/parts/50-gen.zsh"),
+        "ZSH_CACHE_DIR=\"$HOME/cache\"\nsource \"$ZSH_CACHE_DIR/completions/_gen\"\n() {\n  gen completion >| \"$ZSH_CACHE_DIR/completions/_gen\"\n} &|\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "#compdef gen\n_gen() { : }\n"
+    );
+    let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert!(bundle.contains("\n_gen() { : }\n"), "{bundle}");
+    let jobs = fs::read_to_string(root.path().join("build.log")).unwrap();
+    assert_eq!(jobs.lines().filter(|line| *line == "gen").count(), 1);
+    let again = build(root.path(), &[]);
+    assert!(again.stdout.contains("current"), "{}", again.stdout);
+
+    let check = "print -r -- gen=$+functions[_gen]";
+    let sources = shell(root.path(), false, check, &[]);
+    let bundle = shell(root.path(), true, check, &[]);
+    assert!(sources.stdout.ends_with("gen=1\n"), "{sources:?}");
+    assert_eq!(bundle.stdout, sources.stdout);
+}
+
+#[test]
+fn an_env_file_that_sources_itself_is_compiled_once() {
+    let root = fixture();
+    let config = root.path().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap().replace(
+        "env = [\"zsh/env.zsh\"]",
+        "env = [\"zsh/env.zsh\", \"zsh/depth.zsh\"]",
+    );
+    fs::write(&config, text).unwrap();
+    fs::write(
+        root.path().join("zsh/depth.zsh"),
+        "depth+=x\n[[ $depth == x ]] && source \"$CONF/depth.zsh\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("zsh/parts/50-depth.zsh"),
+        "source \"$CONF/depth-$depth.zsh\"\n",
+    )
+    .unwrap();
+    fs::write(root.path().join("zsh/depth-x.zsh"), "seen=once\n").unwrap();
+    fs::write(root.path().join("zsh/depth-xx.zsh"), "seen=twice\n").unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert!(
+        bundle.contains("\nsource \"$CONF/depth-$depth.zsh\"\n"),
+        "{bundle}"
+    );
+
+    let run = |bundle: bool| {
+        let mut command = Bin::new("zsh")
+            .args([
+                "-fc",
+                "source zsh/env.zsh; source zsh/depth.zsh; source zsh/rc.zsh; print -r -- seen=$seen",
+            ])
+            .current_dir(root.path())
+            .env("HOME", root.path())
+            .env("PATH", path(root.path()))
+            .env("PROBE_LOG", root.path().join("run.log"));
+        if !bundle {
+            command = command.env("NO_BUNDLE", "1");
+        }
+        command.run().stdout
+    };
+    let sources = run(false);
+    assert!(sources.ends_with("seen=twice\n"), "{sources}");
+    assert_eq!(run(true), sources);
+}
+
+#[test]
+fn a_definition_on_the_first_line_of_a_file_reports_that_line() {
+    let root = fixture();
+    let env = root.path().join("zsh/env.zsh");
+    let text = fs::read_to_string(&env).unwrap() + "f_env() { : }\nenv_done=1\n";
+    fs::write(&env, text).unwrap();
+    let rc = root.path().join("zsh/rc.zsh");
+    let text = format!("f_first() {{ : }}\n{}", fs::read_to_string(&rc).unwrap());
+    fs::write(&rc, text).unwrap();
+    fs::write(
+        root.path().join("zsh/parts/50-first.zsh"),
+        "f_part() { : }\n",
+    )
+    .unwrap();
+    assert!(build(root.path(), &[]).success());
+    let located = build(root.path(), &["where", "f_first", "f_part"]);
+    assert!(located.success(), "{located:?}");
+    assert_eq!(
+        located.stdout,
+        format!(
+            "f_first  {}:1\nf_part  {}:1\n",
+            rc.display(),
+            root.path().join("zsh/parts/50-first.zsh").display()
+        )
+    );
+}
+
+#[test]
 fn type_and_whence_without_their_helper_run_the_builtins() {
     let root = fixture();
     assert!(build(root.path(), &[]).success());
@@ -1065,4 +1357,62 @@ fn type_and_whence_without_their_helper_run_the_builtins() {
         "{}",
         bundle.stdout
     );
+}
+
+const SEEN: &str = "#!/bin/sh\nprintf 'seen=\"%s %s %s %s %s %s\"\\n' \"${TOOL_HOME-unset}\" \"${TYPESET-unset}\" \"${PLAIN-unset}\" \"${HIDDEN-unset}\" \"${SECRET-unset}\" \"${LANG-unset}\"\n";
+
+#[test]
+fn build_commands_see_what_the_config_exports_and_not_the_callers_session() {
+    let root = fixture();
+    let config = root.path().join("config.toml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("\"absent --value\"", "\"absent --value\", \"seen\"");
+    fs::write(&config, text).unwrap();
+    executable(&root.path().join("bin/seen"), SEEN);
+    fs::write(
+        root.path().join("zsh/parts/50-seen.zsh"),
+        "export TOOL_HOME=\"$HOME/tool\"\ntypeset -x TYPESET=1\nPLAIN=1\nexport HIDDEN=1\ntypeset +x HIDDEN\neval \"$(seen)\"\n",
+    )
+    .unwrap();
+    let built = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
+        .arg("--config")
+        .arg(&config)
+        .home(root.path())
+        .env("PATH", path(root.path()))
+        .env("SECRET", "1")
+        .env("LANG", "C")
+        .run();
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let seen = format!(
+        "seen=\"{} 1 unset unset unset C\"",
+        root.path().join("tool").display()
+    );
+    let bundle = bundle_text(root.path());
+    assert!(bundle.contains(&seen), "{bundle}");
+}
+
+#[test]
+fn a_cached_command_that_could_not_finish_is_left_to_run() {
+    let root = fixture();
+    let config = root.path().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap() + "timeout_ms = 300\n";
+    fs::write(&config, text).unwrap();
+    executable(
+        &root.path().join("bin/slow"),
+        "#!/bin/sh\nsleep 5\nprintf 'slow_ready=1\\n'\n",
+    );
+    executable(&root.path().join("bin/broken"), "#!/bin/sh\nexit 3\n");
+    fs::write(
+        root.path().join("zsh/parts/50-cached.zsh"),
+        "cached_eval slow-init slow\ncached_eval broken-init broken\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let built = build(root.path(), &[]);
+        assert!(built.success(), "{built:?}");
+        let bundle = bundle_text(root.path());
+        assert!(bundle.contains("cached_eval slow-init slow\n"), "{bundle}");
+        assert!(!bundle.contains("cached_eval broken-init"), "{bundle}");
+    }
 }

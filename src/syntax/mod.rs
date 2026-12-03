@@ -4,11 +4,11 @@ pub(crate) mod lexer;
 pub(crate) mod quote;
 pub(crate) mod scan;
 pub(crate) mod script;
+mod shucked;
 mod tree;
 pub(crate) mod walk;
-mod zshrs;
 
 pub(crate) use tree::{
     Assign, Command, Cond, For, ForList, Function, If, List, Logic, Program, Redirect,
-    RedirectKind, Simple, Sublist, Try, Value, replace_in_functions, same_shape, same_structure,
+    RedirectKind, Simple, Sublist, Try, Value, fingerprint, replace_in_functions, same_shape,
 };

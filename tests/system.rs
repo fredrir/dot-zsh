@@ -60,8 +60,7 @@ fn fixture() -> tempfile::TempDir {
         sys = path.join("sys").display(),
         ph = path.join("ph").display(),
     );
-    fs::create_dir_all(path.join("config/zsh")).unwrap();
-    fs::write(path.join("config/zsh/build.toml"), config).unwrap();
+    fs::write(path.join("config.toml"), config).unwrap();
     fs::create_dir_all(path.join("bin")).unwrap();
     executable(&path.join("bin/envtool"), ENVTOOL);
     executable(
@@ -81,12 +80,11 @@ fn search_path(root: &Path) -> String {
 
 fn build(root: &Path) -> Ran {
     Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
-        .arg("--root")
-        .arg(root)
-        .env("HOME", root)
+        .arg("--config")
+        .arg(root.join("config.toml"))
+        .home(root)
         .env("PATH", search_path(root))
         .env("PROBE_LOG", root.join("build.log"))
-        .env_remove("ZDOTDIR")
         .run()
 }
 
@@ -94,10 +92,9 @@ fn startup(root: &Path, flags: &str, bundle: bool, extra: &[(&str, &str)]) -> Ra
     let mut command = Bin::new("zsh")
         .args([flags, DRIVER])
         .current_dir(root)
-        .env("HOME", root)
+        .home(root)
         .env("PATH", search_path(root))
         .env("PROBE_LOG", root.join("run.log"))
-        .env_remove("ZDOTDIR")
         .env_remove("MANPATH");
     if !bundle {
         command = command.env("NO_BUNDLE", "1");
@@ -388,6 +385,57 @@ fn the_path_helper_emulation_matches_path_helper() {
             assert_eq!(native.stdout, real.stdout, "{root:?} {path:?} {manpath:?}");
         }
     }
+}
+
+#[test]
+fn without_path_a_command_is_not_searched_for_in_the_working_directory() {
+    let root = fixture();
+    fs::write(
+        root.path().join("sys/zshrc"),
+        "order+=(zshrc)\n[[ \"$(locale LC_CTYPE)\" == \"UTF-8\" ]] && order+=(utf8)\n",
+    )
+    .unwrap();
+    executable(&root.path().join("locale"), "#!/bin/sh\necho UTF-8\n");
+    let built = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
+        .arg("--config")
+        .arg(root.path().join("config.toml"))
+        .home(root.path())
+        .current_dir(root.path())
+        .run();
+    assert!(built.success(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(bundle.contains("$(locale LC_CTYPE)"), "{bundle}");
+    assert!(!bundle.contains("langinfo"), "{bundle}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn path_helper_data_that_cannot_be_read_is_a_warning() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = fixture();
+    let dir = root.path().join("ph/etc/paths.d");
+    let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o000);
+    let built = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
+        .args(["--dry-run", "--json", "--config"])
+        .arg(root.path().join("config.toml"))
+        .home(root.path())
+        .env("PATH", search_path(root.path()))
+        .env("PROBE_LOG", root.path().join("build.log"))
+        .run();
+    mode(0o700);
+    assert!(built.success(), "{built:?}");
+    let targets: serde_json::Value = serde_json::from_str(&built.stdout).unwrap();
+    let note = format!(
+        "path_helper: {}: read: Permission denied (os error 13); left to runtime",
+        dir.display()
+    );
+    assert_eq!(
+        targets[0]["warnings"],
+        serde_json::json!([note]),
+        "{built:?}"
+    );
+    assert_eq!(targets[0]["skipped"], serde_json::json!([]), "{built:?}");
 }
 
 #[cfg(target_os = "macos")]

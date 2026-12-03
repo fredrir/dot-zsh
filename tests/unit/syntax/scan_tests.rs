@@ -105,26 +105,9 @@ fn plain_words_are_located() {
 }
 
 #[test]
-fn array_newlines_are_located() {
-    let text = "a=( x\n  y # note\n  z\n)\nb+=(\n\"$(c\nd)\" (e|\nf)\n)\n$(h=(\ni))\ng=(\n";
-    let lines: Vec<usize> = scan(text)
-        .array_newlines
-        .iter()
-        .map(|&newline| text[..newline].lines().count())
-        .collect();
-    assert_eq!(lines, vec![1, 3, 5, 8]);
-}
-
-#[test]
 fn an_open_quote_is_reported() {
     assert!(scan("echo \"open").unterminated);
     assert!(scan("echo $(open").unterminated);
-}
-
-#[test]
-fn triple_parens_zsh_reads_as_a_subshell_are_found() {
-    let text = "if ((( a )) && [[ b ]]) ||\n  ((( ! a )) && [[ c ]]); then :; fi\n(((x + 1) * 2 > 3)) && :\n((( ! a )))\n$(((1)))\n'((( a )) x)'\n";
-    assert_eq!(scan(text).subshell_parens, [3, 29]);
 }
 
 #[test]

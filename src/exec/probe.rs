@@ -2,14 +2,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::cache::{self, Cache, Key};
+use super::env::Inherited;
+use super::fold::Folder;
 use crate::diag::ZshError;
 use crate::eval::state::State;
 use crate::syntax::script;
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(60);
-
-const SAME_CODE: &str = "eval \"__dz_left() {\n$1\n}\" && eval \"__dz_right() {\n$2\n}\" && \
-[[ $functions[__dz_left] == \"$functions[__dz_right]\" ]] && print same";
 
 const SAME_EXPANSION: &str = "eval \"$1\" && eval \"__dz_left() {\n$2\n}\" && setopt no_aliases && \
 eval \"__dz_right() {\n$3\n}\" && [[ $functions[__dz_left] == \"$functions[__dz_right]\" ]] || exit\n\
@@ -25,7 +24,7 @@ pub(crate) struct Expansion<'a> {
     pub protected: &'a str,
 }
 
-pub(crate) fn same_expansion(zsh: &Path, expansion: &Expansion, cache: &mut Cache) -> bool {
+pub(crate) fn same_expansion(zsh: &Path, expansion: &Expansion, folder: &mut Folder) -> bool {
     let program = zsh.to_string_lossy().into_owned();
     let parts = [
         expansion.aliases,
@@ -51,11 +50,13 @@ pub(crate) fn same_expansion(zsh: &Path, expansion: &Expansion, cache: &mut Cach
     .into_iter()
     .chain(parts.iter().map(ToString::to_string))
     .collect();
-    cache
-        .get_or_run(Key::new(&identity, zsh, None), || {
-            cache::run(&argv, zsh, None, TIMEOUT)
-        })
-        .is_ok_and(|output| output.trim() == "same")
+    let env = folder.inherited.zsh();
+    matches!(
+        folder.cache.get_or_run(Key::new(&identity, zsh, &env), || {
+            cache::run(&argv, zsh, &env, TIMEOUT)
+        }),
+        Ok(Ok(output)) if output.trim() == "same"
+    )
 }
 
 pub(crate) fn shell(login: Option<&Path>, search: &State) -> Option<PathBuf> {
@@ -69,42 +70,26 @@ pub(crate) fn shell(login: Option<&Path>, search: &State) -> Option<PathBuf> {
         .or_else(|| search.command("zsh").flatten())
 }
 
-pub(crate) fn shell_version(zsh: &Path, cache: &mut Cache) -> Result<String, ZshError> {
+pub(crate) fn shell_version(
+    zsh: &Path,
+    cache: &mut Cache,
+    inherited: &Inherited,
+) -> Result<String, ZshError> {
     let argv = [
         zsh.to_string_lossy().into_owned(),
         "-fc".to_string(),
         "print -r -- $ZSH_VERSION".to_string(),
     ];
+    let env = inherited.zsh();
     let output = cache
-        .get_or_run(Key::new(&argv, zsh, None), || {
-            cache::run(&argv, zsh, None, TIMEOUT)
+        .get_or_run(Key::new(&argv, zsh, &env), || {
+            cache::run(&argv, zsh, &env, TIMEOUT)
         })
+        .map_err(|error| error.to_string())
+        .and_then(|outcome| outcome)
         .map_err(ZshError::VersionFailed)?;
     match output.trim() {
         "" => Err(ZshError::VersionUnknown(zsh.to_path_buf())),
         version => Ok(version.to_string()),
     }
-}
-
-pub(crate) fn same_code(zsh: &Path, left: &str, right: &str, cache: &mut Cache) -> bool {
-    let program = zsh.to_string_lossy().into_owned();
-    let identity = [
-        program.clone(),
-        "same-code".to_string(),
-        format!("{:016x}", script::hash(left)),
-        format!("{:016x}", script::hash(right)),
-    ];
-    let argv = [
-        program,
-        "-fc".to_string(),
-        SAME_CODE.to_string(),
-        "zsh".to_string(),
-        left.to_string(),
-        right.to_string(),
-    ];
-    cache
-        .get_or_run(Key::new(&identity, zsh, None), || {
-            cache::run(&argv, zsh, None, TIMEOUT)
-        })
-        .is_ok_and(|output| output.trim() == "same")
 }

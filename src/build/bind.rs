@@ -1,8 +1,8 @@
 use super::compile::Compiled;
 use super::plan::{Plan, Target};
-use crate::diag::{Declined, Diagnostic, Result};
+use crate::diag::{Action, Declined, Diagnostic, Error, IoContext, Result};
 use crate::emit::wordcode;
-use crate::exec;
+use crate::exec::shell;
 use crate::integrations::autosuggest;
 
 pub(super) fn autosuggest(
@@ -15,7 +15,17 @@ pub(super) fn autosuggest(
         return Ok(());
     }
     let preliminary = compiled.bundle(target)?;
-    let code = binding(plan, target, compiled, &preliminary, dry_run);
+    let code = match binding(plan, target, compiled, &preliminary, dry_run) {
+        Ok(code) => code,
+        Err(Declined::NotRecorded) => String::new(),
+        Err(reason) => {
+            compiled
+                .output
+                .diagnostics
+                .skip(Diagnostic::AutosuggestUnbound(reason));
+            String::new()
+        }
+    };
     compiled.output.body = compiled
         .output
         .body
@@ -29,38 +39,39 @@ fn binding(
     compiled: &mut Compiled,
     preliminary: &str,
     dry_run: bool,
-) -> String {
-    let Ok(zsh) = &plan.zsh else {
-        return String::new();
+) -> Result<String, Declined> {
+    let (Ok(zsh), Ok(startup_dir)) = (&plan.zsh, plan.zdotdir()) else {
+        return Ok(String::new());
     };
+    let scratch = tempfile::Builder::new()
+        .prefix("dot-zsh-bundle.")
+        .tempdir()
+        .map_err(|error| Declined::Recording(Error::Scratch(error).to_string()))?;
+    let bundle = scratch
+        .path()
+        .join(target.bundle.file_name().unwrap_or_default());
     let prepare = || {
-        exec::write_atomic(&target.bundle, preliminary)?;
-        wordcode::compile(&zsh.path, &target.bundle)
+        std::fs::write(&bundle, preliminary).context(Action::Write, &bundle)?;
+        wordcode::compile(&zsh.path, &bundle, &plan.inherited.zsh())
+    };
+    let launch = shell::Launch {
+        zsh: &zsh.path,
+        startup_dir,
+        system_dir: &plan.system_dir,
+        env: plan.inherited.command(&plan.state()),
     };
     let output = &mut compiled.output;
     let code = autosuggest::binding(
         &mut output.cache,
-        &zsh.path,
-        &target.bundle,
+        &launch,
+        &bundle,
         preliminary,
-        &plan.shell_ambient(),
         !dry_run,
         prepare,
-    )
-    .and_then(|binding| binding.code())
-    .and_then(|code| match output.mentions_alias_set_before(&code) {
+    )?
+    .code()?;
+    match output.mentions_alias_set_before(&code) {
         true => Err(Declined::AliasSetBefore),
         false => Ok(code),
-    });
-    match code {
-        Ok(code) => code,
-        Err(reason) => {
-            if !dry_run {
-                output
-                    .diagnostics
-                    .skip(Diagnostic::AutosuggestUnbound(reason));
-            }
-            String::new()
-        }
     }
 }

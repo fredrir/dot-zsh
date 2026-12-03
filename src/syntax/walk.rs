@@ -1,13 +1,42 @@
 //! Questions about parsed statements that do not depend on build state.
 
 use super::known::Known;
-use super::tree::{Bodies, Command, ForList, List, Pipe, Simple, each_word, simple_words};
+use super::quote::unquoted;
+use super::tree::{
+    Command, ForList, List, Pipe, Simple, Value, simple_words, words_outside_functions,
+};
 
 pub(crate) fn words(simple: &Simple) -> Vec<String> {
     simple
         .words
         .iter()
         .map(|word| word.text().to_string())
+        .collect()
+}
+
+const MODIFIERS: &[&str] = &["-", "builtin", "noglob"];
+
+// `command` and `exec` stay commands of their own: the first runs no function or builtin, the second ends the shell
+pub(crate) fn modifier(word: &str) -> bool {
+    unquoted(word).is_some_and(|word| MODIFIERS.contains(&word.as_str()))
+}
+
+pub(crate) fn invoked<S: AsRef<str>>(words: &[S]) -> &[S] {
+    let modifiers = words
+        .iter()
+        .take_while(|word| modifier(word.as_ref()))
+        .count();
+    &words[modifiers..]
+}
+
+pub(crate) fn named(word: &str) -> Option<Known> {
+    Known::parse(&unquoted(word)?)
+}
+
+pub(crate) fn command_words(simple: &Simple) -> Vec<String> {
+    invoked(&words(simple))
+        .iter()
+        .map(|word| unquoted(word).unwrap_or_else(|| word.clone()))
         .collect()
 }
 
@@ -40,7 +69,13 @@ fn pipes(list: &List) -> Vec<&Pipe> {
     out
 }
 
-pub(crate) fn visit<'a>(lists: &'a [List], depth: usize, out: &mut Vec<(usize, Visit<'a>)>) {
+pub(crate) fn commands(lists: &[List]) -> Vec<(usize, &Command)> {
+    let mut out = Vec::new();
+    visit(lists, 0, &mut out);
+    out
+}
+
+fn visit<'a>(lists: &'a [List], depth: usize, out: &mut Vec<(usize, &'a Command)>) {
     for list in lists {
         for pipe in pipes(list) {
             command(&pipe.command, depth, out);
@@ -48,15 +83,9 @@ pub(crate) fn visit<'a>(lists: &'a [List], depth: usize, out: &mut Vec<(usize, V
     }
 }
 
-pub(crate) enum Visit<'a> {
-    Command(&'a Command),
-    Subshell,
-}
-
-fn command<'a>(cmd: &'a Command, depth: usize, out: &mut Vec<(usize, Visit<'a>)>) {
-    out.push((depth, Visit::Command(cmd)));
+fn command<'a>(cmd: &'a Command, depth: usize, out: &mut Vec<(usize, &'a Command)>) {
+    out.push((depth, cmd));
     match cmd {
-        Command::Subshell(_) => out.push((depth, Visit::Subshell)),
         Command::Group(body) => visit(&body.lists, depth, out),
         Command::For(node) => visit(&node.body.lists, depth + 1, out),
         Command::While(node) => {
@@ -118,7 +147,9 @@ fn returns_command(cmd: &Command, depth: Option<usize>, out: &mut Vec<Return>) -
     match cmd {
         Command::Simple(simple) => {
             let words = words(simple);
-            if words.first().and_then(|word| Known::parse(word)) == Some(Known::Return) {
+            let words = invoked(&words);
+            let name = words.first().and_then(|word| unquoted(word));
+            if name.as_deref().and_then(Known::parse) == Some(Known::Return) {
                 if words.len() > 2 || !simple.redirects.is_empty() {
                     return None;
                 }
@@ -128,7 +159,7 @@ fn returns_command(cmd: &Command, depth: Option<usize>, out: &mut Vec<Return>) -
                 });
             }
         }
-        Command::Subshell(body) if depth.is_some() && contains_word(&body.lists, "return") => {
+        Command::Subshell(body) if depth.is_some() && runs(&body.lists, &["return"]) => {
             return None;
         }
         Command::Subshell(body) => returns_in(&body.lists, None, out)?,
@@ -167,31 +198,39 @@ fn returns_command(cmd: &Command, depth: Option<usize>, out: &mut Vec<Return>) -
     Some(())
 }
 
-pub(crate) fn contains_word(lists: &[List], name: &str) -> bool {
-    let quoted = format!("\"{name}");
-    let mut found = false;
-    each_word(lists, Bodies::Enter, &mut |word| {
-        let spelling = word.spelling();
-        found |= spelling == name || spelling.ends_with(&quoted);
-    });
-    found
+// whether these statements, subshells included and function bodies left out, run one of these builtins
+pub(crate) fn runs(lists: &[List], builtins: &[&str]) -> bool {
+    commands(lists)
+        .into_iter()
+        .any(|(_, command)| match command {
+            Command::Simple(simple) => match command_words(simple).split_first() {
+                Some((name, _)) if builtins.contains(&name.as_str()) => true,
+                Some((name, args)) => {
+                    Known::parse(name) == Some(Known::Eval)
+                        && args
+                            .iter()
+                            .any(|arg| builtins.iter().any(|builtin| arg.contains(builtin)))
+                }
+                None => false,
+            },
+            Command::Subshell(body) => runs(&body.lists, builtins),
+            _ => false,
+        })
 }
 
 pub(crate) fn mentions(simple: &Simple, needle: &str) -> bool {
     let mut found = false;
     simple_words(simple, &mut |word| {
-        found |= word.spelling().contains(needle);
+        found |= word.text().contains(needle);
     });
     found
 }
 
 pub(crate) fn function_names(lists: &[List]) -> Vec<String> {
-    let mut visits = Vec::new();
-    visit(lists, 0, &mut visits);
-    visits
-        .iter()
-        .filter_map(|(_, visit)| match visit {
-            Visit::Command(Command::Function(node)) if !node.is_anonymous() => Some(
+    commands(lists)
+        .into_iter()
+        .filter_map(|(_, command)| match command {
+            Command::Function(node) if !node.is_anonymous() => Some(
                 node.names
                     .iter()
                     .map(|name| name.text().to_string())
@@ -230,34 +269,27 @@ pub(crate) fn declared_names(text: &str) -> Vec<String> {
 }
 
 pub(crate) fn contains_function(lists: &[List]) -> bool {
-    let mut visits = Vec::new();
-    visit(lists, 0, &mut visits);
-    visits
-        .iter()
-        .any(|(_, visit)| matches!(visit, Visit::Command(Command::Function(_))))
+    commands(lists)
+        .into_iter()
+        .any(|(_, command)| matches!(command, Command::Function(_)))
 }
 
 pub(crate) fn contains_loop_control(lists: &[List]) -> bool {
-    ["break", "continue", "return"]
-        .iter()
-        .any(|word| contains_word(lists, word))
+    runs(lists, &["break", "continue", "return"])
 }
 
 pub(crate) fn assigned(lists: &[List]) -> Vec<String> {
-    let mut visits = Vec::new();
-    visit(lists, 0, &mut visits);
     let mut names = Vec::new();
-    for (_, visit) in visits {
-        let Visit::Command(cmd) = visit else { continue };
-        match cmd {
+    for (_, command) in commands(lists) {
+        match command {
             Command::Simple(simple) => {
                 names.extend(
                     simple
                         .assigns
                         .iter()
-                        .map(|assign| assign.state_name().to_string()),
+                        .map(|assign| assign.name.text().to_string()),
                 );
-                let words = words(simple);
+                let words = command_words(simple);
                 let command = words.first().and_then(|word| Known::parse(word));
                 if command.is_some_and(|command| {
                     command.declares() || matches!(command, Known::Read | Known::Unset)
@@ -270,7 +302,7 @@ pub(crate) fn assigned(lists: &[List]) -> Vec<String> {
                     );
                 }
             }
-            Command::For(node) => names.push(node.state_name().to_string()),
+            Command::For(node) => names.extend(node.vars.iter().map(|var| var.text().to_string())),
             _ => {}
         }
     }
@@ -295,17 +327,6 @@ pub(crate) fn command_test(expr: &str) -> Option<(&str, bool)> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'+'));
     plain.then_some((name, negated))
-}
-
-fn command_words(simple: &Simple) -> Vec<String> {
-    let words: Vec<String> = words(simple)
-        .iter()
-        .map(|word| word.trim_matches(['\'', '"']).to_string())
-        .collect();
-    match words.split_first() {
-        Some((first, rest)) if Known::parse(first) == Some(Known::Builtin) => rest.to_vec(),
-        _ => words,
-    }
 }
 
 fn known_command(simple: &Simple) -> Option<(Known, Vec<String>)> {
@@ -345,38 +366,110 @@ fn changes_emulation(args: &[String], in_function: bool) -> bool {
 }
 
 pub(crate) fn changes_emulation_in(lists: &[List], in_function: bool) -> bool {
-    let mut visits = Vec::new();
-    visit(lists, 0, &mut visits);
-    visits.iter().any(|(_, visit)| match visit {
-        Visit::Command(Command::Simple(simple)) => sets_emulation(simple, in_function),
-        Visit::Command(Command::Function(node)) => changes_emulation_in(&node.body.lists, true),
-        _ => false,
-    })
+    commands(lists)
+        .into_iter()
+        .any(|(_, command)| match command {
+            Command::Simple(simple) => sets_emulation(simple, in_function),
+            Command::Function(node) => changes_emulation_in(&node.body.lists, true),
+            _ => false,
+        })
 }
 
+// LOCAL_OPTIONS is on when the function returns; only statements that always run count
 pub(crate) fn sets_local_options(lists: &[List]) -> bool {
-    let mut visits = Vec::new();
-    visit(lists, 0, &mut visits);
-    visits.iter().any(|(_, visit)| match visit {
-        Visit::Command(Command::Simple(simple)) => match known_command(simple) {
-            Some((Known::Emulate, args)) => args
-                .iter()
-                .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg.contains('L')),
-            Some((Known::Setopt, args)) => args.iter().any(|arg| local_option(arg)),
-            _ => false,
-        },
-        _ => false,
-    })
+    local_options_after(lists, false)
+}
+
+fn local_options_after(lists: &[List], mut on: bool) -> bool {
+    for list in lists {
+        on = match sole(list) {
+            Some(Command::Simple(simple)) => switches_local_options(simple).unwrap_or(on),
+            Some(Command::Group(body)) => local_options_after(&body.lists, on),
+            Some(Command::Try(node)) => local_options_after(
+                &node.always.lists,
+                local_options_after(&node.body.lists, on),
+            ),
+            _ => on,
+        };
+    }
+    on
+}
+
+fn switches_local_options(simple: &Simple) -> Option<bool> {
+    if simple.words.is_empty() {
+        return simple.assigns.iter().rev().find_map(|assign| {
+            let key = assign
+                .name
+                .text()
+                .strip_prefix("options[")?
+                .strip_suffix(']')?;
+            let Value::Scalar(value) = &assign.value else {
+                return None;
+            };
+            (normalized(&unquoted(key)?) == "localoptions").then_some(())?;
+            match unquoted(value.text())?.as_str() {
+                "on" => Some(true),
+                _ => Some(false),
+            }
+        });
+    }
+    let (command, args) = known_command(simple)?;
+    match command {
+        Known::Setopt => option_switch(&args, true, true),
+        Known::Unsetopt => option_switch(&args, false, true),
+        Known::Set => option_switch(&args, true, false),
+        Known::Emulate => emulated_local_options(&args),
+        _ => None,
+    }
+}
+
+fn option_switch(args: &[String], on: bool, names: bool) -> Option<bool> {
+    let mut found = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let (name, on) = match arg.as_str() {
+            "-o" => (rest.next()?.as_str(), on),
+            "+o" => (rest.next()?.as_str(), !on),
+            "-m" if names => return Some(false),
+            flag if flag.starts_with(['-', '+']) => continue,
+            name if names => (name, on),
+            _ => continue,
+        };
+        match normalized(name).as_str() {
+            "localoptions" => found = Some(on),
+            "nolocaloptions" => found = Some(!on),
+            _ => {}
+        }
+    }
+    found
+}
+
+fn emulated_local_options(args: &[String]) -> Option<bool> {
+    let mode = args
+        .iter()
+        .position(|arg| arg == "--" || !(arg.len() > 1 && arg.starts_with('-')))?;
+    let flags: String = args[..mode]
+        .iter()
+        .flat_map(|arg| arg.chars().skip(1))
+        .collect();
+    let after = &args[mode + 1..];
+    if args[mode] == "--" || flags.contains(['l', 'c']) || after.iter().any(|arg| arg == "-c") {
+        return None;
+    }
+    option_switch(after, true, false).or(Some(flags.contains('L')))
+}
+
+fn normalized(name: &str) -> String {
+    name.chars()
+        .filter(|c| *c != '_')
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 const LOCAL_OPTIONS: &[&str] = &["localoptions", "localpatterns", "localtraps"];
 
 pub(crate) fn option_name(name: &str) -> String {
-    let name: String = name
-        .chars()
-        .filter(|c| *c != '_')
-        .flat_map(char::to_lowercase)
-        .collect();
+    let name = normalized(name);
     name.strip_prefix("no").map_or(name.clone(), str::to_string)
 }
 
@@ -385,23 +478,23 @@ pub(crate) fn local_option(arg: &str) -> bool {
 }
 
 pub(crate) fn sets_options(lists: &[List]) -> bool {
-    let mut visits = Vec::new();
-    visit(lists, 0, &mut visits);
-    visits.iter().any(|(_, visit)| match visit {
-        Visit::Command(Command::Simple(simple)) => {
-            simple
-                .assigns
-                .iter()
-                .any(|assign| assign.name.text().starts_with("options"))
-                || known_command(simple).is_some_and(|(command, _)| {
-                    matches!(
-                        command,
-                        Known::Setopt | Known::Unsetopt | Known::Emulate | Known::Set
-                    )
-                })
-        }
-        _ => false,
-    })
+    commands(lists)
+        .into_iter()
+        .any(|(_, command)| match command {
+            Command::Simple(simple) => {
+                simple
+                    .assigns
+                    .iter()
+                    .any(|assign| assign.name.text().starts_with("options"))
+                    || known_command(simple).is_some_and(|(command, _)| {
+                        matches!(
+                            command,
+                            Known::Setopt | Known::Unsetopt | Known::Emulate | Known::Set
+                        )
+                    })
+            }
+            _ => false,
+        })
 }
 
 pub(crate) fn reads_status(list: &List) -> bool {
@@ -417,7 +510,7 @@ pub(crate) fn reads_status(list: &List) -> bool {
 
 pub(crate) fn top_level_text(lists: &[List]) -> String {
     let mut out = String::new();
-    each_word(lists, Bodies::Skip, &mut |word| {
+    words_outside_functions(lists, &mut |word| {
         out.push_str(word.text());
         out.push('\n');
     });

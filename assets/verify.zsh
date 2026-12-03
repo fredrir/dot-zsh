@@ -96,7 +96,7 @@ __dzv_dump() {
 __dzv_ready() {
   local -A __dzv_options=("${(@kv)options}")
   builtin emulate -L zsh
-  (( $#_defer_queue )) && return
+  (( $#_defer_queue || $#_dot_zsh_defer_queue )) && return
   builtin zle -F $1
   __dzv_dump
   builtin kill -KILL $$

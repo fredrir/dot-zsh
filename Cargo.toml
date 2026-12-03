@@ -42,18 +42,20 @@ name = "dot-zsh"
 path = "src/main.rs"
 
 [dependencies]
-clap          = { version = "4.6.10", features = ["derive"] }
-clap_complete = "4.6.12"
-glob          = "0.3.4"
-nix           = { version = "0.32.0", features = ["fs", "hostname", "poll", "signal"] }
-pty-process   = "0.5.4"
-serde         = { version = "1.0.229", features = ["derive"] }
-serde_json    = "1.0.154"
-similar       = "3.2.1"
-tempfile      = "3.27.0"
-thiserror     = "2.0.21"
-toml          = "1.2.3"
-zshrs-parse   = "0.10.9"
+clap           = { version = "4.6.10", features = ["derive"] }
+clap_complete  = "4.6.12"
+glob           = "0.3.4"
+nix            = { version = "0.32.0", features = ["fs", "hostname", "poll", "signal"] }
+pty-process    = "0.5.4"
+serde          = { version = "1.0.229", features = ["derive"] }
+serde_json     = "1.0.154"
+shucked-ast    = { git = "https://github.com/fredrir/shucked" }
+shucked-parser = { git = "https://github.com/fredrir/shucked" }
+similar        = "3.2.1"
+sysinfo        = { version = "0.40.5", default-features = false, features = ["system"] }
+tempfile       = "3.27.0"
+thiserror      = "2.0.21"
+toml           = "1.2.3"
 
 [profile.release]
 lto           = true

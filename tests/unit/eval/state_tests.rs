@@ -40,8 +40,8 @@ fn path_and_its_array_stay_tied() {
     );
     state.set("PATH", Var::Scalar("/x:/y".into()));
     assert_eq!(
-        state.path(),
-        Some(&[PathBuf::from("/x"), PathBuf::from("/y")][..])
+        state.var("path"),
+        Var::Array(vec!["/x".into(), "/y".into()])
     );
 }
 
@@ -56,7 +56,7 @@ fn branches_keep_only_shared_facts() {
     left.merge(&right);
     assert_eq!(left.var("A"), Var::Scalar("1".into()));
     assert_eq!(left.var("B"), Var::Unknown);
-    assert_eq!(left.path(), None);
+    assert_eq!(left.var("path"), Var::Unknown);
 }
 
 #[test]

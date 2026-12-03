@@ -77,9 +77,7 @@ impl Compiler {
             ..*cx
         };
         self.progress.state.push_frame();
-        self.alias_exit_frame(|this| {
-            this.lists(script, &node.body.lists, *lines.end(), true, edits, &body)
-        });
+        self.alias_exit_frame(|this| this.lists(script, &node.body.lists, true, edits, &body));
         self.progress.state = saved;
         if edits.len() == before {
             let lists = std::slice::from_ref(list);
@@ -133,10 +131,9 @@ impl Compiler {
         };
         self.progress.state.push_frame();
         let option = self.progress.state.alias_table.option;
-        let (last, owned) = (lines.map_or(0, |lines| *lines.end()), lines.is_some());
-        let (_, exits) = self.alias_exit_frame(|this| {
-            this.lists(script, &node.body.lists, last, owned, edits, &body)
-        });
+        let owned = lines.is_some();
+        let (_, exits) =
+            self.alias_exit_frame(|this| this.lists(script, &node.body.lists, owned, edits, &body));
         self.join_alias_exits(exits);
         if walk::sets_local_options(&node.body.lists) {
             self.progress.state.alias_table.option = option;
@@ -185,8 +182,10 @@ fn single_calls(lists: &[List], source: &str) -> Vec<(usize, usize)> {
         let Some(removed) = removal_mentions(&lists[removal], &name) else {
             continue;
         };
-        let leaves = walk::contains_loop_control(&lists[call..=call])
-            || walk::contains_word(&lists[call..=call], "exit");
+        let leaves = walk::runs(
+            &lists[call..=call],
+            &["break", "continue", "return", "exit"],
+        );
         if !redefined
             && !leaves
             && first_command(&lists[call]).as_deref() == Some(name.as_str())

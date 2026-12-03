@@ -17,7 +17,7 @@ use crate::exec::probe::{self, Expansion};
 use crate::syntax::edits::{Edit, Edits};
 use crate::syntax::known::Known;
 use crate::syntax::script::{self, Script};
-use crate::syntax::walk::{self, Visit};
+use crate::syntax::walk;
 use crate::syntax::{self, lexer, scan};
 
 const PATH_DEPENDENT: &[&str] = &[
@@ -110,9 +110,9 @@ impl Compiler {
         let commands = alias_commands(body);
         for name in names {
             match commands.is_empty() {
-                true => self.sticky.alias_bodies.remove(name),
+                true => self.progress.alias_bodies.remove(name),
                 false => self
-                    .sticky
+                    .progress
                     .alias_bodies
                     .insert(name.clone(), commands.clone()),
             };
@@ -126,7 +126,7 @@ impl Compiler {
         {
             return true;
         }
-        let Some(commands) = self.sticky.alias_bodies.get(name).cloned() else {
+        let Some(commands) = self.progress.alias_bodies.get(name).cloned() else {
             return false;
         };
         let values: Vec<Option<String>> = args
@@ -416,7 +416,7 @@ impl Compiler {
             seen: &self.sticky.alias_seen.definitions(MARKER),
             protected: &protected,
         };
-        if !reparses || !probe::same_expansion(zsh, &expansion, &mut self.folder.cache) {
+        if !reparses || !probe::same_expansion(zsh, &expansion, &mut self.folder) {
             let reason = match words {
                 Some(_) => "zsh reads the expansion otherwise",
                 None => "statement not read by the build",
@@ -445,14 +445,12 @@ impl Compiler {
             true => file.to_string(),
             false => left.name.clone(),
         };
-        if !self.sticky.alias_notes.insert((key, left.reason)) {
+        if !self.progress.alias_notes.insert((key, left.reason)) {
             return;
         }
         let own = match cx.origin {
-            Some(origin) => origin.starts_with(self.inputs.root()),
-            None => {
-                !file.starts_with('/') || std::path::Path::new(file).starts_with(self.inputs.root())
-            }
+            Some(origin) => self.inputs.owns(origin),
+            None => !file.starts_with('/') || self.inputs.owns(std::path::Path::new(file)),
         };
         let alias = (!left.name.is_empty()).then(|| left.name.clone());
         let diagnostic = Diagnostic::AliasNotExpanded {
@@ -523,12 +521,11 @@ fn positional(raw: &str, values: &[Option<String>]) -> Option<String> {
 }
 
 fn alias_commands(lists: &[List]) -> Vec<Vec<String>> {
-    let mut visits = Vec::new();
-    walk::visit(lists, 0, &mut visits);
+    let visits = walk::commands(lists);
     visits
         .iter()
         .filter_map(|(_, visit)| match visit {
-            Visit::Command(Command::Simple(simple)) => Some(walk::words(simple)),
+            Command::Simple(simple) => Some(walk::invoked(&walk::words(simple)).to_vec()),
             _ => None,
         })
         .filter(|words| {

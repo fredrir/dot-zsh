@@ -2,6 +2,8 @@
 //! environment: their fixed inputs are read now, the rest is left to run.
 
 use std::cmp::Ordering;
+use std::fs::FileType;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::program;
@@ -80,12 +82,12 @@ fn entries(
     sources.push(defaults.clone());
     sources.push(directory.clone());
     let mut files = Vec::new();
-    if is_regular(&defaults) {
-        files.push(defaults.clone());
-    } else if defaults.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
-        return Err(Declined::Directory(defaults));
+    match file_type(&defaults)? {
+        Some(kind) if kind.is_file() => files.push(defaults.clone()),
+        Some(kind) if kind.is_dir() => return Err(Declined::Directory(defaults)),
+        _ => {}
     }
-    if directory.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+    if file_type(&directory)?.is_some_and(|kind| kind.is_dir()) {
         let unreadable = |source| Declined::Unreadable {
             path: directory.clone(),
             source,
@@ -102,7 +104,7 @@ fn entries(
         sort_names(&mut names).map_err(|name| Declined::UnsortableName(directory.join(name)))?;
         for name in names {
             let file = directory.join(name);
-            if is_regular(&file) {
+            if file_type(&file)?.is_some_and(|kind| kind.is_file()) {
                 sources.push(file.clone());
                 files.push(file);
             }
@@ -130,8 +132,17 @@ fn entries(
     Ok(out)
 }
 
-fn is_regular(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+fn file_type(path: &Path) -> Result<Option<FileType>, Declined> {
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(None)
+        }
+        Err(source) => Err(Declined::Unreadable {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 fn sort_names(names: &mut [String]) -> Result<(), String> {

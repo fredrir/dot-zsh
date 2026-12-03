@@ -20,6 +20,21 @@ fn a_job_writing_other_files_or_several_is_not_taken() {
 }
 
 #[test]
+fn a_job_whose_zsh_cannot_start_names_its_function_once() {
+    let failure = run(Path::new("/nonexistent/zsh"), ":", "gen", &Vars::new())
+        .unwrap_err()
+        .to_string();
+    let reason = Declined::CompletionJob {
+        name: "gen".to_string(),
+        failure,
+    };
+    assert_eq!(
+        reason.to_string(),
+        "_gen: job: No such file or directory (os error 2)"
+    );
+}
+
+#[test]
 fn trailing_comments_are_not_part_of_the_job() {
     assert_eq!(
         without_trailing_comments("a &|\n\n# alias next\n  # more\n"),

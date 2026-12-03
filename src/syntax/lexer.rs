@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use super::known::Known;
+
 const RESERVED: &[&str] = &[
     "!",
     "[[",
@@ -25,13 +27,6 @@ const RESERVED: &[&str] = &[
     "until",
     "while",
     "always",
-    "declare",
-    "export",
-    "float",
-    "integer",
-    "local",
-    "readonly",
-    "typeset",
 ];
 
 const COMMAND_NEXT: &[&str] = &[
@@ -59,21 +54,14 @@ pub(crate) struct Word {
 }
 
 pub(crate) fn words(text: &str) -> Option<Vec<Word>> {
-    let mut lexer = Lexer {
-        bytes: text.as_bytes(),
-        pos: 0,
-        words: Vec::new(),
-        command: true,
-        mode: Mode::Normal,
-        cases: 0,
-        heredocs: Vec::new(),
-        simple: true,
-    };
-    lexer.run()?;
-    Some(lexer.words)
+    lex(text).map(|lexer| lexer.words)
 }
 
 pub(crate) fn value_words(text: &str) -> Option<Vec<Word>> {
+    lex(text).and_then(|lexer| lexer.simple.then_some(lexer.words))
+}
+
+fn lex(text: &str) -> Option<Lexer<'_>> {
     let mut lexer = Lexer {
         bytes: text.as_bytes(),
         pos: 0,
@@ -85,7 +73,7 @@ pub(crate) fn value_words(text: &str) -> Option<Vec<Word>> {
         simple: true,
     };
     lexer.run()?;
-    lexer.simple.then_some(lexer.words)
+    Some(lexer)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +83,7 @@ enum Mode {
     LoopNames,
     LoopWords { paren: bool },
     CaseWord,
-    Pattern,
+    Pattern { parens: usize },
     FunctionNames,
     Count,
 }
@@ -143,7 +131,7 @@ impl Lexer<'_> {
                         self.separator();
                     }
                 }
-                b'#' => {
+                b'#' if !matches!(self.mode, Mode::Pattern { parens: 1.. }) => {
                     self.simple = false;
                     while self.peek(0).is_some_and(|byte| byte != b'\n') {
                         self.pos += 1;
@@ -155,7 +143,7 @@ impl Lexer<'_> {
                     if matches!(self.peek(0), Some(b';' | b'&' | b'|')) && self.cases > 0 {
                         self.pos += 1;
                         self.simple = false;
-                        self.mode = Mode::Pattern;
+                        self.mode = Mode::Pattern { parens: 0 };
                         self.command = false;
                     } else {
                         self.separator();
@@ -174,7 +162,7 @@ impl Lexer<'_> {
                     if matches!(self.peek(0), Some(b'|' | b'&')) {
                         self.pos += 1;
                     }
-                    if self.mode != Mode::Pattern {
+                    if !matches!(self.mode, Mode::Pattern { .. }) {
                         self.separator();
                     }
                 }
@@ -186,7 +174,12 @@ impl Lexer<'_> {
                     self.pos += 1;
                     self.simple = false;
                     match self.mode {
-                        Mode::Pattern | Mode::LoopWords { paren: true } => {
+                        Mode::Pattern { parens }
+                            if parens > 1 || (parens == 1 && self.pattern_goes_on()) =>
+                        {
+                            self.mode = Mode::Pattern { parens: parens - 1 };
+                        }
+                        Mode::Pattern { .. } | Mode::LoopWords { paren: true } => {
                             self.mode = Mode::Normal;
                             self.command = true;
                         }
@@ -207,20 +200,46 @@ impl Lexer<'_> {
         matches!(self.peek(digits), Some(b'<' | b'>')) && self.peek(digits + 1) != Some(b'(')
     }
 
+    // a case pattern's group ends the pattern when no `)`, `|` or more of the word follows it
+    fn pattern_goes_on(&self) -> bool {
+        let rest = &self.bytes[self.pos..];
+        let blanks = rest
+            .iter()
+            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        match rest.get(blanks) {
+            Some(b')' | b'|') => true,
+            Some(byte) => blanks == 0 && !matches!(byte, b'\n' | b';' | b'&' | b'<' | b'>'),
+            None => false,
+        }
+    }
+
     fn open_paren(&mut self) -> Option<()> {
         self.simple = false;
-        if self.command && self.starts_with(b"()") {
+        let command = self.command && self.mode == Mode::Normal;
+        if command && self.starts_with(b"()") {
             self.pos += 2;
             return Some(());
         }
-        if (self.command || self.mode == Mode::LoopNames) && self.starts_with(b"((") {
-            self.pos = balanced(self.bytes, self.pos)?;
-            self.command = self.mode == Mode::LoopNames;
+        if self.mode == Mode::LoopNames && self.starts_with(b"((") {
+            self.pos = arithmetic_for(self.bytes, self.pos + 2)?;
+            self.command = true;
             self.mode = Mode::Normal;
             return Some(());
         }
+        if command
+            && self.starts_with(b"((")
+            && let Opened::Arithmetic(end) = arithmetic(self.bytes, self.pos + 2)?
+        {
+            self.pos = end;
+            self.command = false;
+            return Some(());
+        }
         match self.mode {
-            Mode::Pattern => self.pos += 1,
+            Mode::Pattern { parens } => {
+                self.pos += 1;
+                self.mode = Mode::Pattern { parens: parens + 1 };
+            }
             Mode::LoopNames => {
                 self.pos += 1;
                 self.mode = Mode::LoopWords { paren: true };
@@ -340,20 +359,20 @@ impl Lexer<'_> {
             }
             Mode::CaseWord => {
                 if name == "in" {
-                    self.mode = Mode::Pattern;
+                    self.mode = Mode::Pattern { parens: 0 };
                     self.command = false;
                 } else {
                     self.push(start..end, false, plain);
                 }
                 return Some(());
             }
-            Mode::Pattern if name == "esac" => {
+            Mode::Pattern { .. } if name == "esac" => {
                 self.cases = self.cases.saturating_sub(1);
                 self.mode = Mode::Normal;
                 self.command = false;
                 return Some(());
             }
-            Mode::Pattern | Mode::LoopWords { .. } => {
+            Mode::Pattern { .. } | Mode::LoopWords { .. } => {
                 self.push(start..end, false, plain);
                 return Some(());
             }
@@ -364,7 +383,7 @@ impl Lexer<'_> {
             self.command = false;
             return Some(());
         }
-        if self.command && plain && RESERVED.contains(&name) {
+        if self.command && plain && reserved(name) {
             self.simple = false;
             self.reserved(name);
             return Some(());
@@ -427,6 +446,10 @@ impl Lexer<'_> {
         }
         false
     }
+}
+
+fn reserved(name: &str) -> bool {
+    RESERVED.contains(&name) || Known::parse(name).is_some_and(Known::declares)
 }
 
 fn assignment(text: &[u8]) -> bool {
@@ -495,6 +518,123 @@ fn word_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
     Some((end, plain && (!special || reserved)))
 }
 
+enum Read {
+    End(usize),
+    Bad,
+    Eof,
+}
+
+enum Opened {
+    Arithmetic(usize),
+    Subshell,
+}
+
+// zsh's cmd_or_math: `((` opens arithmetic only when its text up to the unmatched `)` is followed by another `)`
+fn arithmetic(bytes: &[u8], start: usize) -> Option<Opened> {
+    match double_quoted_to(bytes, start, b')') {
+        Read::End(at) if bytes.get(at + 1) == Some(&b')') => Some(Opened::Arithmetic(at + 2)),
+        Read::End(_) | Read::Bad => Some(Opened::Subshell),
+        Read::Eof => None,
+    }
+}
+
+fn arithmetic_for(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    for end in *b";;)" {
+        match double_quoted_to(bytes, pos, end) {
+            Read::End(at) => pos = at + 1,
+            Read::Bad | Read::Eof => return None,
+        }
+    }
+    (bytes.get(pos) == Some(&b')')).then_some(pos + 1)
+}
+
+// zsh's dquote_parse, which reads arithmetic too: there quotes count only inside `${...}` and backquotes
+fn double_quoted_to(bytes: &[u8], start: usize, end: u8) -> Read {
+    let math = end != b'"';
+    let mut pos = start;
+    let (mut parens, mut brackets, mut braces, mut tick) = (0i32, 0i32, 0usize, 0u8);
+    let mut pending = None;
+    loop {
+        let byte = match pending.take() {
+            Some(byte) => byte,
+            None => {
+                let Some(&byte) = bytes.get(pos) else {
+                    return Read::Eof;
+                };
+                let open = braces > 0 || tick > 0 || (math && (parens > 0 || brackets > 0));
+                if byte == end && !open {
+                    return Read::End(pos);
+                }
+                pos += 1;
+                byte
+            }
+        };
+        let counted = !math || braces == 0;
+        match byte {
+            b'\\' => {
+                let Some(&next) = bytes.get(pos) else {
+                    return Read::Eof;
+                };
+                pos += 1;
+                let escaped = matches!(next, b'\n' | b'$' | b'\\' | b'`')
+                    || next == end
+                    || (next == b'}' && tick == 0 && braces > 0)
+                    || (end == b']' && matches!(next, b'[' | b']' | b'(' | b')' | b'{' | b'}'));
+                if !escaped {
+                    pending = Some(next);
+                }
+            }
+            b'$' if tick == 0 => match bytes.get(pos) {
+                Some(b'(') => match substitution(bytes, pos) {
+                    Some(after) => pos = after,
+                    None => return Read::Eof,
+                },
+                Some(b'[') => match double_quoted_to(bytes, pos + 1, b']') {
+                    Read::End(at) => pos = at + 1,
+                    other => return other,
+                },
+                Some(b'{') => {
+                    pos += 1;
+                    braces += 1;
+                }
+                Some(b'$') => pos += 1,
+                _ => {}
+            },
+            b'}' if tick == 0 && braces > 0 => braces -= 1,
+            b'`' => tick = u8::from(tick == 0),
+            b'\'' if tick > 0 => tick = if tick == 1 { 2 } else { 1 },
+            b'(' if counted => parens += 1,
+            b'[' if counted => brackets += 1,
+            b')' | b']' if counted => {
+                let depth = if byte == b')' {
+                    &mut parens
+                } else {
+                    &mut brackets
+                };
+                if math && *depth == 0 {
+                    return Read::Bad;
+                }
+                *depth -= 1;
+            }
+            b'"' if tick == 0 && braces > 0 => match double_quoted_to(bytes, pos, b'"') {
+                Read::End(at) => pos = at + 1,
+                other => return other,
+            },
+            _ => {}
+        }
+    }
+}
+
+fn substitution(bytes: &[u8], open: usize) -> Option<usize> {
+    if bytes.get(open + 1) == Some(&b'(')
+        && let Opened::Arithmetic(end) = arithmetic(bytes, open + 2)?
+    {
+        return Some(end);
+    }
+    balanced(bytes, open)
+}
+
 fn balanced(bytes: &[u8], open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut pos = open;
@@ -561,7 +701,7 @@ fn dollar(bytes: &[u8], at: usize) -> Option<usize> {
             }
             None
         }
-        Some(b'(') => balanced(bytes, at + 1),
+        Some(b'(') => substitution(bytes, at + 1),
         Some(b'{') => {
             let mut depth = 0usize;
             let mut pos = at + 1;

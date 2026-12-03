@@ -7,7 +7,7 @@ use std::path::Path;
 
 mod support;
 
-use support::{Bin, Ran, tree_pairs};
+use support::{Bin, Ran, executable, tree_pairs};
 
 const SECTION: &str = r#"# Check whether the zcompdump file carries the current OMZ metadata lines
 _omz_compdump_has_metadata() {
@@ -73,7 +73,7 @@ fn fixture() -> tempfile::TempDir {
     let omz = format!("{PREAMBLE}{SECTION}");
     tree_pairs(&[
         (
-            "config/zsh/build.toml",
+            "config.toml",
             "output = \".cache/build\"\nambient = [\"HOME\"]\n\n[[target]]\nname = \"zshrc\"\nsource = \"zsh/rc.zsh\"\n",
         ),
         (
@@ -90,10 +90,9 @@ fn fixture() -> tempfile::TempDir {
 
 fn build(root: &Path) -> Ran {
     Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
-        .arg("--root")
-        .arg(root)
-        .env("HOME", root)
-        .env_remove("ZDOTDIR")
+        .arg("--config")
+        .arg(root.join("config.toml"))
+        .home(root)
         .run()
 }
 
@@ -104,7 +103,7 @@ fn startup(root: &Path, bundle: bool) -> (String, usize) {
             "source zsh/rc.zsh; print -r -- ${_comps[fixturecmd]}:${_comps[newcmd]}",
         ])
         .current_dir(root)
-        .env("HOME", root);
+        .home(root);
     if !bundle {
         command = command.env("NO_BUNDLE", "1");
     }
@@ -150,6 +149,69 @@ fn a_new_completion_function_appears_after_the_next_build() {
     );
     assert!(!root.path().join(".zcompdump-test").exists());
     assert_eq!(startup(root.path(), true).0, "_fixturecmd:_newcmd");
+}
+
+const GEN: &str = "#!/bin/sh\nprintf '#compdef gen\\n_gen() { : }\\n'\n";
+
+#[test]
+fn a_dry_run_predicts_the_refresh_a_new_generated_completion_makes() {
+    let root = fixture();
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    fs::create_dir_all(root.path().join("bin")).unwrap();
+    executable(&root.path().join("bin/gen"), GEN);
+    fs::write(
+        root.path().join("zsh/gen.zsh"),
+        "ZSH_CACHE_DIR=\"$HOME\"\n() {\n  gen completion >| \"$ZSH_CACHE_DIR/completions/_gen\"\n} &|\n",
+    )
+    .unwrap();
+    let rc = root.path().join("zsh/rc.zsh");
+    let text = fs::read_to_string(&rc).unwrap() + "source \"$HOME/zsh/gen.zsh\"\n";
+    fs::write(&rc, text).unwrap();
+    let build = |args: &[&str]| {
+        Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
+            .arg("--config")
+            .arg(root.path().join("config.toml"))
+            .args(args)
+            .home(root.path())
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.path().join("bin").display()),
+            )
+            .run()
+    };
+
+    let dry = build(&["--dry-run"]);
+    assert!(dry.stdout.contains("completion dump refreshed"), "{dry:?}");
+    let built = build(&[]);
+    assert!(root.path().join("completions/_gen").is_file());
+    assert_eq!(built.stdout, dry.stdout.replace("would update", "updated"));
+}
+
+#[test]
+fn a_dump_two_targets_share_is_refreshed_once_and_predicted_once() {
+    let root = fixture();
+    let config = root.path().join("config.toml");
+    let other = fs::read_to_string(&config).unwrap()
+        + "\n[[target]]\nname = \"other\"\nsource = \"zsh/rc.zsh\"\n";
+    fs::write(&config, other).unwrap();
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    fs::write(
+        root.path().join("completions/_newcmd"),
+        "#compdef newcmd\n_message new\n",
+    )
+    .unwrap();
+
+    let dry = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--dry-run")
+        .home(root.path())
+        .run();
+    assert_eq!(dry.stdout.matches("completion dump refreshed").count(), 1);
+    let built = build(root.path());
+    assert_eq!(built.stdout, dry.stdout.replace("would update", "updated"));
 }
 
 #[test]

@@ -89,12 +89,12 @@ add-zsh-hook precmd _zsh_autosuggest_start
 fn fixture() -> tempfile::TempDir {
     tree_pairs(&[
         (
-            "config/zsh/build.toml",
+            "config.toml",
             "output = \".cache/build\"\nambient = [\"HOME\", \"EXTRA_WIDGET\"]\n\n[[target]]\nname = \"zshrc\"\nsource = \"zsh/rc.zsh\"\nenv = [\"zsh/env.zsh\"]\n",
         ),
         (
             "zsh/env.zsh",
-            "export CONF=\"$HOME/zsh\"\nexport DOTFILES_ZSH_CACHE=\"$HOME/.cache/zsh\"\n",
+            "export CONF=\"$HOME/zsh\"\nexport XDG_CACHE_HOME=\"$HOME/.cache\"\n",
         ),
         ("zsh/rc.zsh", RC),
         ("zsh/utils.zsh", UTILS),
@@ -106,12 +106,11 @@ fn fixture() -> tempfile::TempDir {
 
 fn dot_zsh(root: &Path, args: &[&str], extra: &[(&str, &str)]) -> Ran {
     let mut command = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
-        .arg("--root")
-        .arg(root)
+        .arg("--config")
+        .arg(root.join("config.toml"))
         .args(args)
-        .env("HOME", root)
+        .home(root)
         .env("PATH", "/usr/bin:/bin")
-        .env_remove("ZDOTDIR")
         .env_remove("TERM_PROGRAM")
         .env_remove("EXTRA_WIDGET");
     for (name, value) in extra {
@@ -175,6 +174,31 @@ fn the_recorded_binding_is_kept_between_builds() {
 }
 
 #[test]
+fn variables_passed_to_verify_do_not_reach_the_recording_shell() {
+    let root = fixture();
+    let rc = root.path().join("zsh/rc.zsh");
+    let text = fs::read_to_string(&rc).unwrap().replace(
+        "zsh_plugin_sources=",
+        "[[ -n $VERIFY_WIDGET ]] && zle -N verify-widget extra_widget\nzsh_plugin_sources=",
+    );
+    fs::write(&rc, text).unwrap();
+    let config = root.path().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap() + "\n[verify]\nenv = [\"VERIFY_*\"]\n";
+    fs::write(&config, text).unwrap();
+    let passed = [("VERIFY_WIDGET", "1")];
+    let built = dot_zsh(root.path(), &[], &passed);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert!(bundle.contains("_dot_zsh_bound() {"), "{bundle}");
+    assert!(
+        !bundle.contains("_zsh_autosuggest_bound_1_verify-widget"),
+        "{bundle}"
+    );
+    let verified = dot_zsh(root.path(), &["verify"], &passed);
+    assert_eq!(verified.stdout, "bundle matches sources\n", "{verified:?}");
+}
+
+#[test]
 fn a_dry_run_records_nothing() {
     let root = fixture();
     let dry = dot_zsh(root.path(), &["--dry-run"], &[]);
@@ -182,4 +206,44 @@ fn a_dry_run_records_nothing() {
     assert!(dry.stdout.contains("would update"), "{dry:?}");
     assert_eq!(bound(root.path()), "");
     assert!(!root.path().join(".cache/build/zshrc.zsh").exists());
+}
+
+fn modified(path: &Path) -> std::time::SystemTime {
+    fs::metadata(path).unwrap().modified().unwrap()
+}
+
+#[test]
+fn recording_the_binding_again_leaves_an_unchanged_bundle_alone() {
+    let root = built();
+    bound(root.path());
+    let bundle = root.path().join(".cache/build/zshrc.zsh");
+    let wordcode = root.path().join(".cache/build/zshrc.zsh.zwc");
+    let text = fs::read_to_string(&bundle).unwrap();
+    let times = (modified(&bundle), modified(&wordcode));
+    fs::remove_file(root.path().join(".cache/build/commands.json")).unwrap();
+
+    let again = dot_zsh(root.path(), &[], &[]);
+    assert!(again.success() && again.stderr.is_empty(), "{again:?}");
+    assert!(again.stdout.contains("  current  "), "{again:?}");
+    assert!(bound(root.path()).contains("bundle"));
+    assert_eq!(fs::read_to_string(&bundle).unwrap(), text);
+    assert_eq!((modified(&bundle), modified(&wordcode)), times);
+}
+
+#[test]
+fn a_dry_run_reports_a_recorded_binding_the_build_left_to_the_plugin() {
+    let root = fixture();
+    let plugin = root.path().join("zsh/autosuggest.zsh");
+    let text = fs::read_to_string(&plugin).unwrap().replace(
+        "  local widget\n",
+        "  local widget\n  typeset -g bound_once=1\n",
+    );
+    fs::write(&plugin, text).unwrap();
+    let note = "dot-zsh: zsh-autosuggestions: binding sets bound_once; widgets bound at runtime\n";
+    let built = dot_zsh(root.path(), &[], &[]);
+    assert!(built.success(), "{built:?}");
+    assert_eq!(built.stderr, note);
+    let dry = dot_zsh(root.path(), &["--dry-run"], &[]);
+    assert!(dry.stdout.contains("  current  "), "{dry:?}");
+    assert_eq!(dry.stderr, note);
 }

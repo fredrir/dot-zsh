@@ -11,4 +11,4 @@ pub mod integrations;
 mod syntax;
 pub mod verify;
 
-pub use build::{Built, Options, build, default_root, origins};
+pub use build::{Built, Options, build, default_config, origins};

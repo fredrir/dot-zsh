@@ -77,6 +77,11 @@ impl Compiler {
                 false => self.cond(right, decide),
             },
             Cond::Unary(operator, operand) => {
+                if decide == Decide::State
+                    && let Some(truth) = self.shipped_test(operator.text(), operand.text())
+                {
+                    return Some(truth);
+                }
                 let value = expand::scalar(operand.text(), env)?;
                 match operator.text() {
                     "-n" => Some(!value.is_empty()),
@@ -105,7 +110,7 @@ impl Compiler {
                 };
                 Some(pattern.matches_with(&left, options) == (operator != "!="))
             }
-            Cond::Regex(..) => None,
+            Cond::Regex(..) | Cond::Module(..) => None,
         }
     }
 

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -59,7 +60,7 @@ pub(crate) fn built(built: &[Built], dry_run: bool, as_json: bool) -> Result<Exi
             println!("{}  completion dump refreshed", dump.display());
         }
         for note in target.warnings.iter().chain(&target.skipped) {
-            eprintln!("{PROGRAM}: {note}");
+            message(note);
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -71,7 +72,7 @@ pub(crate) fn locations(origins: &BTreeMap<String, String>, names: &[String]) ->
         match origins.get(name) {
             Some(location) => println!("{name}  {location}"),
             None => {
-                eprintln!("{PROGRAM}: {name}: not a bundled function");
+                message(&format!("{name}: not a bundled function"));
                 code = ExitCode::FAILURE;
             }
         }
@@ -89,7 +90,7 @@ pub(crate) fn verified(verified: &Verified, verbose: bool, as_json: bool) -> Res
         });
     }
     for bundle in &verified.stale {
-        eprintln!("{PROGRAM}: {}: stale", bundle.display());
+        message(&format!("{}: stale", bundle.display()));
     }
     if verified.differences.is_empty() {
         println!("bundle matches sources");
@@ -113,6 +114,12 @@ pub(crate) fn verified(verified: &Verified, verbose: bool, as_json: bool) -> Res
         }
     }
     Ok(ExitCode::FAILURE)
+}
+
+pub(crate) fn message(text: &impl Display) {
+    for line in text.to_string().lines() {
+        eprintln!("{PROGRAM}: {line}");
+    }
 }
 
 fn json(value: &impl Serialize) -> Result<String> {

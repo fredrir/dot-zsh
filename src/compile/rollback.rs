@@ -14,86 +14,133 @@ pub(super) struct Progress {
     pub state: State,
     pub ledger: Ledger,
     pub alias_exits: Vec<Vec<alias::Table>>,
+    pub alias_bodies: BTreeMap<String, Vec<Vec<String>>>,
+    pub origins: BTreeMap<String, String>,
+    pub completions: Completions,
+    pub alias_notes: BTreeSet<(String, &'static str)>,
     pub constants: Constants,
     pub diagnostics: Diagnostics,
     pub redefined: Vec<Redefinition>,
-    pub origins: BTreeMap<String, String>,
+    pub refusals: Vec<Declined>,
+    pub dependencies: Vec<PathBuf>,
     pub helpers: Vec<&'static str>,
     pub generated: Vec<Generated>,
     pub queued: Vec<Queued>,
+    pub queued_units: usize,
     pub inlined: usize,
     pub folded: usize,
 }
 
-pub(super) struct Mark {
+pub(super) struct Effects {
     state: State,
-    ledger: (usize, usize, usize),
+    ledger: ledger::Mark,
     alias_exits: usize,
+    alias_bodies: BTreeMap<String, Vec<Vec<String>>>,
+    origins: BTreeMap<String, String>,
+    completions: Completions,
+}
+
+pub(super) struct Mark {
+    effects: Effects,
+    alias_notes: BTreeSet<(String, &'static str)>,
     constants: usize,
     diagnostics: diag::Mark,
     redefined: usize,
-    origins: BTreeMap<String, String>,
+    refusals: usize,
+    dependencies: usize,
     helpers: usize,
     generated: usize,
     queued: usize,
+    queued_units: usize,
     inlined: usize,
     folded: usize,
 }
 
-pub(super) struct AfterEnd {
-    state: State,
-    ledger: ledger::Mark,
-}
-
-pub(super) struct DeadArm {
-    ledger: ledger::Mark,
-    alias_exits: usize,
-}
-
 impl Progress {
-    pub(super) fn new(state: State) -> Self {
+    pub(super) fn new(state: State, completions: Completions) -> Self {
         Self {
             state,
             ledger: Ledger::default(),
             alias_exits: Vec::new(),
+            alias_bodies: BTreeMap::new(),
+            origins: BTreeMap::new(),
+            completions,
+            alias_notes: BTreeSet::new(),
             constants: Constants::default(),
             diagnostics: Diagnostics::default(),
             redefined: Vec::new(),
-            origins: BTreeMap::new(),
+            refusals: Vec::new(),
+            dependencies: Vec::new(),
             helpers: Vec::new(),
             generated: Vec::new(),
             queued: Vec::new(),
+            queued_units: 0,
             inlined: 0,
             folded: 0,
         }
     }
 
-    pub(super) fn mark(&self) -> Mark {
-        let Self {
+    pub(super) fn effects(&self) -> Effects {
+        Effects {
+            state: self.state.clone(),
+            ledger: self.ledger.mark(),
+            alias_exits: self.exits(),
+            alias_bodies: self.alias_bodies.clone(),
+            origins: self.origins.clone(),
+            completions: self.completions.clone(),
+        }
+    }
+
+    pub(super) fn undo_effects(&mut self, effects: Effects) {
+        let Effects {
             state,
             ledger,
+            alias_exits,
+            alias_bodies,
+            origins,
+            completions,
+        } = effects;
+        self.state = state;
+        self.ledger.reset(ledger);
+        self.truncate_exits(alias_exits);
+        self.alias_bodies = alias_bodies;
+        self.origins = origins;
+        self.completions = completions;
+    }
+
+    pub(super) fn mark(&self) -> Mark {
+        let Self {
+            state: _,
+            ledger: _,
             alias_exits: _,
+            alias_bodies: _,
+            origins: _,
+            completions: _,
+            alias_notes,
             constants,
             diagnostics,
             redefined,
-            origins,
+            refusals,
+            dependencies,
             helpers,
             generated,
             queued,
+            queued_units,
             inlined,
             folded,
         } = self;
         Mark {
-            state: state.clone(),
-            ledger: ledger.len(),
-            alias_exits: self.exits(),
+            effects: self.effects(),
+            alias_notes: alias_notes.clone(),
             constants: constants.len(),
             diagnostics: diagnostics.mark(),
             redefined: redefined.len(),
-            origins: origins.clone(),
+            refusals: refusals.len(),
+            dependencies: dependencies.len(),
             helpers: helpers.len(),
             generated: generated.len(),
             queued: queued.len(),
+            queued_units: *queued_units,
             inlined: *inlined,
             folded: *folded,
         }
@@ -101,55 +148,33 @@ impl Progress {
 
     pub(super) fn rewind(&mut self, mark: Mark) {
         let Mark {
-            state,
-            ledger,
-            alias_exits,
+            effects,
+            alias_notes,
             constants,
             diagnostics,
             redefined,
-            origins,
+            refusals,
+            dependencies,
             helpers,
             generated,
             queued,
+            queued_units,
             inlined,
             folded,
         } = mark;
-        self.state = state;
-        self.ledger.truncate(ledger);
-        self.truncate_exits(alias_exits);
+        self.undo_effects(effects);
+        self.alias_notes = alias_notes;
         self.constants.truncate(constants);
         self.diagnostics.truncate(diagnostics);
         self.redefined.truncate(redefined);
-        self.origins = origins;
+        self.refusals.truncate(refusals);
+        self.dependencies.truncate(dependencies);
         self.helpers.truncate(helpers);
         self.generated.truncate(generated);
         self.queued.truncate(queued);
+        self.queued_units = queued_units;
         self.inlined = inlined;
         self.folded = folded;
-    }
-
-    pub(super) fn mark_after_end(&self) -> AfterEnd {
-        AfterEnd {
-            state: self.state.clone(),
-            ledger: self.ledger.mark(),
-        }
-    }
-
-    pub(super) fn rewind_after_end(&mut self, mark: AfterEnd) {
-        self.state = mark.state;
-        self.ledger.reset(mark.ledger);
-    }
-
-    pub(super) fn mark_dead_arm(&self) -> DeadArm {
-        DeadArm {
-            ledger: self.ledger.mark(),
-            alias_exits: self.exits(),
-        }
-    }
-
-    pub(super) fn rewind_dead_arm(&mut self, mark: DeadArm) {
-        self.truncate_exits(mark.alias_exits);
-        self.ledger.reset(mark.ledger);
     }
 
     fn exits(&self) -> usize {
@@ -166,11 +191,6 @@ impl Progress {
 #[derive(Default)]
 pub(super) struct Sticky {
     pub emulation_changed: bool,
-    pub dependencies: Vec<PathBuf>,
-    pub refusals: Vec<Declined>,
     pub alias_seen: alias::Seen,
-    pub alias_notes: BTreeSet<(String, &'static str)>,
-    pub alias_bodies: BTreeMap<String, Vec<Vec<String>>>,
-    pub completions: Completions,
-    pub queued_units: usize,
+    pub regenerated: BTreeMap<PathBuf, String>,
 }

@@ -12,7 +12,7 @@ use super::rules::Helper;
 use super::{Compiler, Cx, bindkey};
 use crate::eval::expand::{self, Opaque};
 use crate::syntax::known::Known;
-use crate::syntax::walk::{self, Visit, local_option, option_name};
+use crate::syntax::walk::{self, option_name};
 use crate::syntax::{scan, script};
 
 pub(super) const ANY: &str = "*";
@@ -312,7 +312,7 @@ impl Compiler {
     }
 
     pub(super) fn record_assignment(&mut self, assign: &Assign, local: bool) {
-        if !local && !self.progress.state.is_local(assign.state_name()) {
+        if !local && !self.progress.state.is_local(assign.name.text()) {
             self.touch(Touch::Define, assigned(assign.name.text()));
         }
     }
@@ -383,15 +383,13 @@ impl Compiler {
 }
 
 fn style_reads(lists: &[List], state: &crate::eval::state::State) -> Vec<String> {
-    let mut visits = Vec::new();
-    walk::visit(lists, 0, &mut visits);
-    visits
+    walk::commands(lists)
         .into_iter()
-        .flat_map(|(_, visit)| match visit {
-            Visit::Command(Command::Simple(simple)) => {
+        .flat_map(|(_, command)| match command {
+            Command::Simple(simple) => {
                 let words = walk::words(simple);
-                match words.split_first() {
-                    Some((name, args)) if Known::parse(name) == Some(Known::Zstyle) => {
+                match walk::invoked(&words).split_first() {
+                    Some((name, args)) if walk::named(name) == Some(Known::Zstyle) => {
                         let values: Vec<String> = args
                             .iter()
                             .map(|arg| {
@@ -407,15 +405,19 @@ fn style_reads(lists: &[List], state: &crate::eval::state::State) -> Vec<String>
                     _ => Vec::new(),
                 }
             }
-            Visit::Command(Command::Function(node)) if node.is_anonymous() => {
-                style_reads(&node.body.lists, state)
-            }
+            Command::Function(node) if node.is_anonymous() => style_reads(&node.body.lists, state),
             _ => Vec::new(),
         })
         .collect()
 }
 
 fn command_touches(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
+    if walk::modifier(name) {
+        return values
+            .split_first()
+            .map(|(name, rest)| command_touches(name, rest))
+            .unwrap_or_default();
+    }
     let flags: String = values
         .iter()
         .filter(|value| value.starts_with('-'))
@@ -497,10 +499,6 @@ fn command_touches(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
             .map(|hook| define(Namespace::Var, &format!("{hook}_functions")))
             .collect(),
         Some(Known::Bindkey) => bindkey::touches(values),
-        Some(Known::Builtin) => values
-            .split_first()
-            .map(|(name, rest)| command_touches(name, rest))
-            .unwrap_or_default(),
         _ if static_name(name) == ANY => Vec::new(),
         _ => vec![(Touch::Call, (Namespace::Function, name.to_string()))],
     }
@@ -663,9 +661,7 @@ fn zparseopts_targets(values: &[String]) -> Vec<String> {
 }
 
 fn loop_assigned(node: &For) -> Vec<String> {
-    let var = node.var.text();
-    let names = var.split('(').next().unwrap_or_default().split_whitespace();
-    let mut names: Vec<String> = names.map(str::to_string).collect();
+    let mut names: Vec<String> = node.vars.iter().map(|var| var.text().to_string()).collect();
     if let ForList::Arithmetic { init, cond, step } = &node.list {
         for expr in [init, cond, step] {
             names.extend(arithmetic_assigned(expr.text()));
@@ -774,10 +770,8 @@ fn substitution_reads(simple: &Simple) -> Vec<Key> {
             else {
                 continue;
             };
-            let mut visits = Vec::new();
-            walk::visit(&program.lists, 0, &mut visits);
-            for (_, visit) in visits {
-                let Visit::Command(Command::Simple(command)) = visit else {
+            for (_, command) in walk::commands(&program.lists) {
+                let Command::Simple(command) = command else {
                     continue;
                 };
                 let values: Vec<String> = walk::words(command)
@@ -829,34 +823,36 @@ fn assigned(name: &str) -> Key {
 }
 
 fn read_body(lists: &[List], in_function: bool) -> Body {
-    let mut visits = Vec::new();
-    walk::visit(lists, 0, &mut visits);
-    let simples: Vec<&Simple> = visits
+    let commands = walk::commands(lists);
+    let simples: Vec<&Simple> = commands
         .iter()
-        .filter_map(|(_, visit)| match visit {
-            Visit::Command(Command::Simple(simple)) => Some(simple),
+        .filter_map(|(_, command)| match command {
+            Command::Simple(simple) => Some(simple),
             _ => None,
         })
         .collect();
-    let words: Vec<Vec<String>> = simples.iter().map(|simple| walk::words(simple)).collect();
+    let words: Vec<Vec<String>> = simples
+        .iter()
+        .map(|simple| walk::invoked(&walk::words(simple)).to_vec())
+        .collect();
     let locals: BTreeSet<String> = words
         .iter()
         .filter(|words| in_function && declares_local(words))
         .flat_map(|words| words.iter().skip(1))
         .filter(|word| !word.starts_with(['-', '+']))
-        .map(|word| word.split('=').next().unwrap_or(word).to_string())
+        .map(|word| word.split(['=', '[']).next().unwrap_or(word).to_string())
         .collect();
-    let local_options = in_function && declares_local_options(&words);
+    let local_options = in_function && walk::sets_local_options(lists);
     let mut names = Names::default();
     let mut anonymous = Vec::new();
     let mut functions = BTreeMap::new();
     let mut touches: Vec<(Touch, Key)> = Vec::new();
-    for (_, visit) in &visits {
-        match visit {
-            Visit::Command(Command::Function(node)) if node.is_anonymous() => {
+    for (_, command) in &commands {
+        match command {
+            Command::Function(node) if node.is_anonymous() => {
                 anonymous.push(read_body(&node.body.lists, true));
             }
-            Visit::Command(Command::Function(node)) => {
+            Command::Function(node) => {
                 let body = read_body(&node.body.lists, true);
                 for name in &node.names {
                     names
@@ -865,11 +861,11 @@ fn read_body(lists: &[List], in_function: bool) -> Body {
                     functions.insert(name.text().to_string(), body.clone());
                 }
             }
-            Visit::Command(Command::For(node)) => {
+            Command::For(node) => {
                 let assigns = loop_assigned(node);
                 touches.extend(assigns.iter().map(|name| (Touch::Define, assigned(name))));
             }
-            Visit::Command(Command::Arith(expr)) => {
+            Command::Arith(expr) => {
                 let assigns = arithmetic_assigned(expr.text());
                 touches.extend(assigns.iter().map(|name| (Touch::Define, assigned(name))));
             }
@@ -889,7 +885,7 @@ fn read_body(lists: &[List], in_function: bool) -> Body {
         );
         if words
             .first()
-            .and_then(|name| Known::parse(name))
+            .and_then(|name| walk::named(name))
             .is_some_and(Known::declares)
         {
             touches.extend(
@@ -925,20 +921,6 @@ fn read_body(lists: &[List], in_function: bool) -> Body {
     }
 }
 
-fn declares_local_options(words: &[Vec<String>]) -> bool {
-    words.iter().any(|words| {
-        words
-            .split_first()
-            .is_some_and(|(name, args)| match Known::parse(name) {
-                Some(Known::Emulate) => args
-                    .iter()
-                    .any(|arg| arg.starts_with('-') && arg.contains('L')),
-                Some(Known::Setopt) => args.iter().any(|arg| local_option(arg)),
-                _ => false,
-            })
-    })
-}
-
 fn declares_local(words: &[String]) -> bool {
     let flags: String = words
         .iter()
@@ -946,7 +928,7 @@ fn declares_local(words: &[String]) -> bool {
         .filter(|word| word.starts_with('-'))
         .flat_map(|word| word.chars().skip(1))
         .collect();
-    match words.first().and_then(|name| Known::parse(name)) {
+    match words.first().and_then(|name| walk::named(name)) {
         Some(Known::Local) => true,
         Some(command) => command.declares() && command != Known::Export && !flags.contains('g'),
         None => false,

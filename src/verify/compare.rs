@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use glob::Pattern;
 use serde::Serialize;
 use similar::{Algorithm, DiffTag, capture_diff_slices};
 
@@ -12,8 +13,6 @@ use crate::compile::{RESUME, eval_statement};
 use crate::diag::DumpIncomplete;
 use crate::integrations::substitutes;
 use crate::syntax::scan::{self, Substitution};
-
-const SESSION: &[&str] = &["ATUIN_SESSION"];
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct Dump(pub BTreeMap<String, BTreeMap<String, String>>);
@@ -45,6 +44,7 @@ impl Dump {
 #[derive(Debug, Default)]
 pub(super) struct Expected {
     pub completions: Vec<String>,
+    pub ignored: Vec<Pattern>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -129,7 +129,7 @@ pub(super) fn differences(bundle: &Dump, sources: &Dump, expected: &Expected) ->
         let names: BTreeSet<&String> = left.keys().chain(right.keys()).collect();
         for name in names {
             let (left, right) = (left.get(name), right.get(name));
-            if !same(table, name, left, right) {
+            if !same(table, name, left, right, expected) {
                 found.push(Difference {
                     table: table.clone(),
                     name: name.clone(),
@@ -204,11 +204,18 @@ fn hook_order(value: &str) -> String {
         .join("\n")
 }
 
-fn same(table: &str, name: &str, bundle: Option<&String>, sources: Option<&String>) -> bool {
+fn same(
+    table: &str,
+    name: &str,
+    bundle: Option<&String>,
+    sources: Option<&String>,
+    expected: &Expected,
+) -> bool {
+    let ignored = || expected.ignored.iter().any(|pattern| pattern.matches(name));
     match (bundle, sources) {
         (Some(bundle), Some(sources)) if bundle == sources => true,
         (None, _) | (_, None) if table == "types" => true,
-        (Some(_), Some(_)) if table == "parameters" && SESSION.contains(&name) => true,
+        (Some(_), Some(_)) if table == "parameters" && ignored() => true,
         (Some(bundle), None) if queue_residue(table, name, bundle) => true,
         _ if complist_wrapped(table, name, bundle, sources) => true,
         (Some(bundle), Some(sources)) if table == "functions" => rewritten(bundle, sources),

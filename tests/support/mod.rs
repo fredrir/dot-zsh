@@ -5,18 +5,36 @@ pub(crate) mod pty;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 use tempfile::TempDir;
 
-pub(crate) const UTILS: &str = include_str!("../fixtures/utils.zsh");
+pub(crate) const UTILS: &str = concat!(
+    include_str!("../../assets/helpers.zsh"),
+    "\n",
+    include_str!("../fixtures/utils.zsh")
+);
 
-pub(crate) struct Bin(Command);
+pub(crate) fn environment(home: &Path) -> [(&'static str, PathBuf); 6] {
+    [
+        ("HOME", home.to_path_buf()),
+        ("ZDOTDIR", home.to_path_buf()),
+        ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_CACHE_HOME", home.join(".cache")),
+        ("XDG_DATA_HOME", home.join(".local/share")),
+        ("XDG_STATE_HOME", home.join(".local/state")),
+    ]
+}
+
+pub(crate) struct Bin(Command, TempDir);
 
 impl Bin {
     pub(crate) fn new(program: impl AsRef<OsStr>) -> Self {
-        Self(Command::new(program))
+        let home = tempfile::tempdir().unwrap();
+        let mut command = Command::new(program);
+        command.env_clear().envs(environment(home.path()));
+        Self(command, home)
     }
 
     pub(crate) fn arg(mut self, argument: impl AsRef<OsStr>) -> Self {
@@ -46,6 +64,10 @@ impl Bin {
     {
         self.0.envs(variables);
         self
+    }
+
+    pub(crate) fn home(self, home: &Path) -> Self {
+        self.envs(environment(home))
     }
 
     pub(crate) fn env_remove(mut self, name: impl AsRef<OsStr>) -> Self {

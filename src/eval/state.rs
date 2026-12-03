@@ -1,6 +1,7 @@
 //! What is known about the shell at a point in the startup sequence.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::expand::{Env, Var};
@@ -60,13 +61,14 @@ pub(crate) struct Function {
 pub(crate) struct State {
     vars: BTreeMap<String, Var>,
     ambient: BTreeMap<String, Option<String>>,
+    exported: BTreeSet<String>,
     host: String,
     path: Option<Vec<PathBuf>>,
     pub functions: BTreeMap<String, Function>,
     pub aliases: BTreeSet<String>,
     pub alias_table: super::alias::Table,
     pub omz_alias_styles: bool,
-    frames: Vec<BTreeMap<String, Var>>,
+    frames: Vec<BTreeMap<String, (Var, bool)>>,
 }
 
 impl State {
@@ -77,6 +79,11 @@ impl State {
     ) -> Self {
         Self {
             vars: BTreeMap::new(),
+            exported: ambient
+                .iter()
+                .filter(|(_, value)| value.is_some())
+                .map(|(name, _)| name.clone())
+                .collect(),
             ambient,
             host,
             path: Some(path),
@@ -91,21 +98,31 @@ impl State {
     pub(crate) fn set(&mut self, name: &str, value: Var) {
         if name == "PATH" || name == "path" {
             self.path = match &value {
-                Var::Scalar(value) => Some(std::env::split_paths(value).collect()),
+                Var::Scalar(value) => Some(search_path(OsStr::new(value))),
                 Var::Array(values) => Some(values.iter().map(PathBuf::from).collect()),
                 _ => None,
             };
             return;
         }
+        if value == Var::Unset {
+            self.exported.remove(name);
+        }
         self.vars.insert(name.to_string(), value);
+    }
+
+    pub(crate) fn export(&mut self, name: &str, exported: bool) {
+        match exported {
+            true => self.exported.insert(name.to_string()),
+            false => self.exported.remove(name),
+        };
+    }
+
+    pub(crate) fn exported(&self) -> impl Iterator<Item = &str> {
+        self.exported.iter().map(String::as_str)
     }
 
     pub(crate) fn forget(&mut self, name: &str) {
         self.set(name, Var::Unknown);
-    }
-
-    pub(crate) fn path(&self) -> Option<&[PathBuf]> {
-        self.path.as_deref()
     }
 
     pub(crate) fn prepend_path(&mut self, dirs: &[PathBuf]) {
@@ -137,9 +154,10 @@ impl State {
     }
 
     pub(crate) fn declare_local(&mut self, name: &str) {
-        let previous = self.var(name);
+        let previous = (self.var(name), self.exported.contains(name));
         if let Some(frame) = self.frames.last_mut() {
             frame.entry(name.to_string()).or_insert(previous);
+            self.exported.remove(name);
         }
     }
 
@@ -153,8 +171,9 @@ impl State {
 
     pub(crate) fn pop_frame(&mut self) {
         if let Some(frame) = self.frames.pop() {
-            for (name, value) in frame {
+            for (name, (value, exported)) in frame {
                 self.set(&name, value);
+                self.export(&name, exported);
             }
         }
     }
@@ -171,6 +190,7 @@ impl State {
         }
         self.functions
             .retain(|name, function| other.functions.get(name) == Some(function));
+        self.exported.extend(other.exported.iter().cloned());
         self.aliases.retain(|name| other.aliases.contains(name));
         self.alias_table.merge(&other.alias_table);
         self.omz_alias_styles |= other.omz_alias_styles;
@@ -209,6 +229,13 @@ impl Env for State {
         } else {
             Var::Unknown
         }
+    }
+}
+
+pub(crate) fn search_path(value: &OsStr) -> Vec<PathBuf> {
+    match value.is_empty() {
+        true => Vec::new(),
+        false => std::env::split_paths(value).collect(),
     }
 }
 

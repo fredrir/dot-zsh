@@ -42,6 +42,7 @@ use rollback::{Progress, Sticky};
 use scope::{Cx, Mode, Origin};
 use system::AliasChange;
 
+pub(crate) use inputs::Ownership;
 pub(crate) use text::eval_statement;
 
 pub(crate) const RESUME: &str = "TRY_BLOCK_ERROR=0";
@@ -52,13 +53,15 @@ const STATUS: &str = include_str!("../../assets/status.zsh");
 
 const RAISE: &str = include_str!("../../assets/raise.zsh");
 
+pub(crate) const HELPERS: &str = include_str!("../../assets/helpers.zsh");
+
 fn block(code: &str, always: &str) -> String {
     let newline = if code.ends_with('\n') { "" } else { "\n" };
     format!("{{\n{code}{newline}}} always {{ {always} }}")
 }
 
 pub(crate) struct Settings {
-    pub root: PathBuf,
+    pub ownership: Ownership,
     pub state: State,
     pub folder: Folder,
     pub path_helper_root: String,
@@ -66,6 +69,8 @@ pub(crate) struct Settings {
     pub deferral: Deferral,
     pub completions: Completions,
     pub build_path: Vec<PathBuf>,
+    pub helpers: Option<PathBuf>,
+    pub fallback: BTreeMap<String, Option<String>>,
 }
 
 pub(crate) struct Output {
@@ -103,39 +108,36 @@ impl Compiler {
     pub(crate) fn new(settings: Settings) -> Self {
         Self {
             inputs: Inputs::new(
-                settings.root,
+                settings.ownership,
                 settings.zsh,
                 settings.path_helper_root,
                 settings.build_path,
                 settings.deferral,
+                settings.helpers,
+                settings.fallback,
             ),
             folder: settings.folder,
-            progress: Progress::new(settings.state),
-            sticky: Sticky {
-                completions: settings.completions,
-                ..Sticky::default()
-            },
+            progress: Progress::new(settings.state, settings.completions),
+            sticky: Sticky::default(),
         }
     }
 
     pub(crate) fn analyze(&mut self, path: &Path) -> Result<()> {
         let script = read(path)?;
         let parse = alias::Table::default();
-        self.compile(
-            &script,
-            &Cx {
-                mode: Mode::Root,
-                origin: Some(path),
-                analysis: true,
-                ..Cx::top(&parse)
-            },
-            false,
-        )
-        .map(|_| ())
-        .map_err(|reason| Error::Script {
-            path: path.to_path_buf(),
-            reason,
-        })
+        let cx = Cx {
+            mode: Mode::Root,
+            origin: Some(path),
+            analysis: true,
+            ..Cx::top(&parse)
+        };
+        let file = cx.open_file(path);
+        self.compile(&script, &cx.in_file(&file), false)
+            .map(drop)
+            .map_err(|reason| Error::Script {
+                path: path.to_path_buf(),
+                reason,
+            })
     }
 
     pub(crate) fn root(&mut self, path: &Path) -> Result<String> {
@@ -150,12 +152,19 @@ impl Compiler {
             ..Cx::top(&parse)
         };
         let file = cx.open_file(path);
-        let result = self.compile(&script, &cx.in_file(&file), false);
-        let text = result.map_err(|reason| Error::Script {
-            path: path.to_path_buf(),
-            reason,
-        })?;
-        Ok(self.compile_queued(text, &cx))
+        loop {
+            let mark = self.progress.mark();
+            let text = self
+                .compile(&script, &cx.in_file(&file), false)
+                .map(|text| self.compile_queued(text, &cx));
+            if text.is_err() || !self.overlay_regenerated() {
+                return text.map_err(|reason| Error::Script {
+                    path: path.to_path_buf(),
+                    reason,
+                });
+            }
+            self.progress.rewind(mark);
+        }
     }
 
     pub(crate) fn apply_aliases(&mut self, change: &AliasChange) {
@@ -176,6 +185,7 @@ impl Compiler {
             constants,
             diagnostics,
             origins,
+            completions,
             helpers,
             generated,
             inlined,
@@ -190,7 +200,7 @@ impl Compiler {
             helpers,
             origins,
             generated,
-            completions: self.sticky.completions,
+            completions,
             diagnostics,
             inlined,
             folded,
@@ -200,7 +210,7 @@ impl Compiler {
     }
 
     fn left_to_runtime(&mut self, origin: Option<&Path>, reason: Declined) {
-        let own = origin.is_none_or(|path| path.starts_with(self.inputs.root()));
+        let own = origin.is_none_or(|path| self.inputs.owns(path));
         let origin = origin.map(Path::to_path_buf);
         self.progress
             .diagnostics
@@ -262,7 +272,10 @@ impl Compiler {
             }
             (true, _, Some(origin)) => Some(quote::word(&origin.to_string_lossy())),
         };
-        script::parse(&edits.skeleton(script)).map_err(Declined::Rewritten)?;
+        let skeleton = edits.skeleton(script);
+        if skeleton != script.text {
+            script::parse(&skeleton).map_err(Declined::Rewritten)?;
+        }
         let mut text = edits.render(script);
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');

@@ -2,6 +2,7 @@ mod artifacts;
 mod bind;
 mod compile;
 mod environment;
+mod layout;
 mod plan;
 mod write;
 
@@ -10,15 +11,15 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::config::{self, Config};
 use crate::diag::{Diagnostic, Result};
 use crate::emit;
 pub(crate) use environment::Environment;
+pub(crate) use layout::Layout;
 use plan::Plan;
 use write::Writer;
 
 pub struct Options {
-    pub root: PathBuf,
+    pub config: Option<PathBuf>,
     pub dry_run: bool,
 }
 
@@ -37,16 +38,18 @@ pub struct Built {
 }
 
 pub fn build(options: &Options) -> Result<Vec<Built>> {
-    run(&Environment::capture(), options)
+    let environment = Environment::capture();
+    let layout = Layout::load(options.config.as_deref(), &environment)?;
+    run(&environment, layout, options.dry_run)
 }
 
-pub(crate) fn run(environment: &Environment, options: &Options) -> Result<Vec<Built>> {
-    let (plan, mut cache) = Plan::new(&options.root, environment)?;
-    let writer = Writer::new(options.dry_run);
+pub(crate) fn run(environment: &Environment, layout: Layout, dry_run: bool) -> Result<Vec<Built>> {
+    let (plan, mut cache) = Plan::new(layout, environment)?;
+    let mut writer = Writer::new(dry_run);
     let mut built = Vec::new();
     for target in &plan.targets {
         let mut compiled = compile::compile(&plan, target, cache)?;
-        bind::autosuggest(&plan, target, &mut compiled, options.dry_run)?;
+        bind::autosuggest(&plan, target, &mut compiled, dry_run)?;
         let (artifacts, mut report) = artifacts::render(target, compiled)?;
         let written = writer.target(&plan, &artifacts, &mut report.diagnostics)?;
         cache = report.cache;
@@ -64,24 +67,22 @@ pub(crate) fn run(environment: &Environment, options: &Options) -> Result<Vec<Bu
             refreshed: written.refreshed,
         });
     }
+    writer.helpers(plan.helpers.as_deref())?;
     writer.cache(&cache)?;
     Ok(built)
 }
 
-pub fn origins(root: &Path) -> Result<BTreeMap<String, String>> {
-    let config = Config::load(&root.join(config::RELATIVE_PATH))?;
+pub fn origins(config: Option<&Path>) -> Result<BTreeMap<String, String>> {
+    let layout = Layout::load(config, &Environment::capture())?;
     let mut origins = BTreeMap::new();
-    for target in &config.targets {
-        let path = root
-            .join(&config.output)
-            .join(format!("{}.origins", target.name));
-        if path.is_file() {
-            origins.extend(emit::read_origins(&path)?);
+    for target in &layout.targets {
+        if target.origins.is_file() {
+            origins.extend(emit::read_origins(&target.origins)?);
         }
     }
     Ok(origins)
 }
 
-pub fn default_root() -> Option<PathBuf> {
-    Environment::capture().default_root()
+pub fn default_config() -> Option<PathBuf> {
+    Environment::capture().config_file()
 }

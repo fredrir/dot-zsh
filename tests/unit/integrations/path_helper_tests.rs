@@ -80,6 +80,41 @@ fn entries_are_read_in_order_once_each() {
 }
 
 #[test]
+fn absent_data_is_empty() {
+    let root = tempfile::tempdir().unwrap();
+    let helper = PathHelper::load(root.path().to_str().unwrap()).unwrap();
+    assert!(helper.path.is_empty() && helper.manpath.is_empty());
+    std::fs::write(root.path().join("etc"), "").unwrap();
+    assert!(PathHelper::load(root.path().to_str().unwrap()).is_ok());
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn present_data_that_cannot_be_read_is_unreadable() {
+    let root = tree_pairs(&[("etc/paths", "/usr/bin\n"), ("etc/paths.d/10-a", "/a\n")]);
+    let load = || PathHelper::load(root.path().to_str().unwrap());
+    for (path, mode) in [
+        ("etc/paths.d/10-a", 0o000),
+        ("etc/paths.d", 0o000),
+        ("etc", 0o600),
+    ] {
+        let path = root.path().join(path);
+        set_mode(&path, mode);
+        let unreadable = load();
+        set_mode(&path, 0o700);
+        assert!(
+            matches!(&unreadable, Err(Declined::Unreadable { path: at, .. }) if at.starts_with(&path)),
+            "{path:?}: {unreadable:?}"
+        );
+    }
+    assert!(load().is_ok());
+}
+
+#[test]
 fn entries_eval_would_reinterpret_are_refused() {
     for entry in ["/a b", "/a$b", "/a:b", "/a\"b"] {
         let root = tree_pairs(&[("etc/paths", entry)]);

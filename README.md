@@ -44,39 +44,25 @@ dot-zsh --completions zsh > ~/.zfunc/_dot-zsh
 
 ## Quick start
 
-### 1. Move your zshrc into the repo
+### 1. Load the bundle
 
-```sh
-mkdir -p ~/.config/zsh
-mv ~/.zshrc ~/.config/zsh/zshrc.zsh
-ln -s ~/.config/zsh/zshrc.zsh ~/.zshrc
-```
-
-### 2. Add a build file
-
-`~/.config/zsh/build.toml`:
-
-```toml
-output = ".cache/zsh/build"
-
-[[target]]
-name = "zshrc"
-source = "config/zsh/zshrc.zsh"
-```
-
-### 3. Load the bundle
-
-At the top of `~/.config/zsh/zshrc.zsh`:
+At the top of `~/.zshrc`:
 
 ```zsh
 # dot-zsh: omit
-if [[ -z $DOT_ZSH_SKIP && -r ${DOTFILES:-$HOME/dotfiles}/.cache/zsh/build/zshrc.zsh ]]; then
-  source "${DOTFILES:-$HOME/dotfiles}/.cache/zsh/build/zshrc.zsh"
+if [[ -z $DOT_ZSH_SKIP && -r ~/.cache/dot-zsh/zshrc.zsh ]]; then
+  source ~/.cache/dot-zsh/zshrc.zsh
   return
 fi
 ```
 
-### 4. Build
+Optional: to use the [helpers](docs/reference.md#helpers) dot-zsh ships, source them right after:
+
+```zsh
+source ~/.local/share/dot-zsh/helpers.zsh
+```
+
+### 2. Build
 
 ```sh
 dot-zsh
@@ -84,33 +70,28 @@ dot-zsh
 
 Open a new terminal. After editing your config, run `dot-zsh` again;
 
+### 3. Configure
+
+Optional: dot-zsh reads `~/.config/dot-zsh/config.toml` when it exists; see [Configuration](#configuration).
+
 ## Tip
 
 I recommend wrapping `exec zsh` with `dot-zsh` in your zsh config, so that you can use your shell in the way you're used to without noticing the presence of dot-zsh at all. 
 
 ## Configuration
 
-Minimal config file example, `config/zsh/build.toml`:
+A config file is optional, and can be configured in `~/.config/dot-zsh/config.toml`. E.g like:
 
 ```toml
-output = ".cache/zsh/build"
-
-[[target]]
-name = "zshrc"
-source = "config/zsh/zshrc.zsh"
-```
-
-Larger config file example, `config/zsh/build.toml`:
-```toml
-output = ".cache/zsh/build"
+output = "~/.cache/dot-zsh"
 ambient = ["HOME", "USER", "HOMEBREW_PREFIX"]
 
 [[target]]
 name = "zshrc"
-source = "config/zsh/zshrc.zsh"
-env = ["config/zsh/env.zsh"]         
-profile = "config/zsh/zprofile.zsh"  
-system = true                        
+source = "~/.config/zsh/zshrc.zsh"
+env = ["~/.config/zsh/env.zsh"]
+profile = "~/.config/zsh/zprofile.zsh"
+system = true
 
 [fold]
 commands = [
@@ -123,49 +104,14 @@ commands = [
 [defer]
 compinit = true
 plugins = ["git", "docker", "kubectl"]
-files = ["config/zsh/completions.zsh"]
+files = ["~/.config/zsh/completions.zsh"]
+
+[verify]
+ignore = ["ATUIN_SESSION"]
+env = ["WEZTERM_*"]
 ```
 
 A full schema, defaults, and runtime rules can be found in the [config reference](docs/reference.md#configuration).
-
-## How it works
-
-dot-zsh parses your startup files with a zsh parser and tracks what it can know
-at build time: aliases, functions, options, variables, and the commands on
-`PATH`. It rewrites only what that state decides.
-
-```text
-config/zsh/build.toml
-        │
-        ▼
-   resolve ── inline sourced files, expand aliases, choose branches
-        │
-        ▼
-   fold ───── run fixed commands once; emit their output as constants
-        │
-        ▼
-   defer ──── queue compinit, plugins, cached_eval, and defer source files
-        │
-        ▼
-   emit ───── zshrc.zsh + zshrc.zsh.zwc + zshrc.origins
-        │
-        ▼
-   ~/.zshrc sources the bundle
-```
-
-The startup code in the bundle is one `{ ... }` block with a wordcode sidecar.
-If zsh reads the text instead of the wordcode, it recompiles it in the
-background. When a statement cannot be shown equivalent, dot-zsh leaves it as
-written and reports a warning instead of guessing.
-
-## Verification
-
-A build is only useful if the result behaves like the sources. `dot-zsh verify`
-starts a login shell from the bundle and one from the sources, waits for
-deferred work to finish, then compares options, aliases, functions, widgets, key
-bindings, keymaps, zstyles, named directories, modules, traps, and parameters.
-
-![dot-zsh where and verify output](docs/assets/tools.png)
 
 ## License
 

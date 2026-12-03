@@ -9,10 +9,10 @@ use crate::syntax::{Command, List, Logic};
 
 use crate::syntax::known::Known;
 use crate::syntax::quote;
-use crate::syntax::script::{self, Script};
+use crate::syntax::script::Script;
 use crate::syntax::walk;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct Completions {
     dir: Option<PathBuf>,
     placed: bool,
@@ -57,7 +57,7 @@ impl Completions {
             .lists
             .iter()
             .flat_map(|list| {
-                let line = script::start_line(list);
+                let line = list.line;
                 defined(list)
                     .unwrap_or_default()
                     .into_iter()

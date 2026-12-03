@@ -15,6 +15,7 @@ use super::{Compiler, Cx};
 use crate::diag::{Action, Declined, Error, IoContext, Result};
 use crate::eval::expand::{Env, Var};
 use crate::exec::cache::{Key, Outcome};
+use crate::exec::env::Vars;
 use crate::syntax::quote;
 use crate::syntax::script::{self, Script};
 
@@ -59,27 +60,29 @@ impl Compiler {
         }
         let zsh = self.inputs.zsh()?;
         let code = sandbox(origin, &self.progress.state.var("ZSH"), job)?;
-        let path = self
-            .progress
-            .state
-            .path()
-            .and_then(|path| std::env::join_paths(path).ok());
+        let env = self.folder.inherited.command(&self.progress.state);
         let identity = [
             "completion-file".to_string(),
             name.clone(),
             format!("{:016x}", script::hash(&code)),
         ];
-        let key = Key::new(&identity, &program, path.as_deref());
-        let outcome = self
-            .folder
-            .cache
-            .get_or_run(key, || run(zsh, &code, &name, path.as_deref()));
+        let file = PathBuf::from(cache)
+            .join("completions")
+            .join(format!("_{name}"));
+        let outcome = match self.sticky.regenerated.get(&file) {
+            Some(text) => Ok(text.clone()),
+            None => {
+                let key = Key::new(&identity, &program, &env);
+                self.folder
+                    .cache
+                    .get_or_run(key, || run(zsh, &code, &name, &env))
+                    .unwrap_or_else(|error| Err(error.to_string()))
+            }
+        };
         match outcome {
             Ok(generated) => {
                 self.progress.generated.push(Generated {
-                    path: PathBuf::from(cache)
-                        .join("completions")
-                        .join(format!("_{name}")),
+                    path: file,
                     text: generated,
                 });
                 self.progress.folded += 1;
@@ -90,6 +93,23 @@ impl Compiler {
                 None
             }
         }
+    }
+
+    pub(super) fn overlay_regenerated(&mut self) -> bool {
+        let mut changed = false;
+        for generated in &self.progress.generated {
+            let read = || std::fs::read_to_string(&generated.path).ok();
+            if self.sticky.regenerated.contains_key(&generated.path)
+                || read().as_deref() == Some(generated.text.as_str())
+            {
+                continue;
+            }
+            self.sticky
+                .regenerated
+                .insert(generated.path.clone(), generated.text.clone());
+            changed = true;
+        }
+        changed
     }
 }
 
@@ -123,7 +143,7 @@ fn sandbox(origin: &Path, zsh: &Var, job: &str) -> Option<String> {
     Some(format!("0={origin}\n{zsh}{PRELUDE}{job}\n"))
 }
 
-fn run(zsh: &Path, code: &str, name: &str, path: Option<&std::ffi::OsStr>) -> Result<Outcome> {
+fn run(zsh: &Path, code: &str, name: &str, env: &Vars) -> Result<Outcome> {
     let scratch = tempfile::Builder::new()
         .prefix("dot-zsh-completion.")
         .tempdir()
@@ -134,15 +154,11 @@ fn run(zsh: &Path, code: &str, name: &str, path: Option<&std::ffi::OsStr>) -> Re
     command
         .args(["-fc", code])
         .current_dir(scratch.path())
+        .env_clear()
+        .envs(env)
         .env("ZSH_CACHE_DIR", scratch.path())
         .stdin(Stdio::null());
-    if let Some(path) = path {
-        command.env("PATH", path);
-    }
-    let captured = output(&mut command, TIMEOUT).map_err(|source| Error::Job {
-        name: name.to_string(),
-        source,
-    })?;
+    let captured = output(&mut command, TIMEOUT).map_err(Error::Job)?;
     let file = completions.join(format!("_{name}"));
     Ok(match std::fs::read_to_string(&file) {
         Ok(text) if !text.trim().is_empty() => Ok(text),

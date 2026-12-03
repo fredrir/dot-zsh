@@ -8,7 +8,7 @@ use super::{Compiler, Cx};
 use crate::eval::alias;
 use crate::integrations::compinit;
 use crate::syntax::edits::Edits;
-use crate::syntax::script::{self, Script, Segment};
+use crate::syntax::script::{Script, Segment};
 use crate::syntax::walk;
 
 const OMIT: &str = "# dot-zsh: omit";
@@ -24,19 +24,18 @@ impl Compiler {
         let lists = &script.program.lists;
         match (self.compinit_window(script, cx), cx.origin) {
             (Some(window), Some(origin)) => {
-                let (start, end) = (*window.lines.start(), *window.lines.end());
                 let before = &lists[..window.lists.start];
-                self.file_lists(script, before, start - 1, events, edits, cx);
+                self.file_lists(script, before, events, edits, cx);
                 let inside = &lists[window.lists.clone()];
                 let (_, names) = self.collect_unit(cx, |this, cx| {
-                    this.file_lists(script, inside, end, events, edits, cx)
+                    this.file_lists(script, inside, events, edits, cx)
                 });
                 self.wrap_window(script, &window, edits, origin, names);
                 let rest = &lists[window.lists.end..];
-                self.file_lists(script, rest, script.line_count(), events, edits, cx);
+                self.file_lists(script, rest, events, edits, cx);
             }
             _ => {
-                self.file_lists(script, lists, script.line_count(), events, edits, cx);
+                self.file_lists(script, lists, events, edits, cx);
             }
         }
     }
@@ -45,12 +44,11 @@ impl Compiler {
         &mut self,
         script: &Script,
         lists: &[List],
-        last: usize,
         events: bool,
         edits: &mut Edits,
         cx: &Cx,
     ) -> bool {
-        let segments = script.segments(lists, last);
+        let segments = script.segments(lists);
         self.walk_lists(script, lists, segments, events, edits, cx)
     }
 
@@ -58,13 +56,12 @@ impl Compiler {
         &mut self,
         script: &Script,
         lists: &[List],
-        last: usize,
         owned: bool,
         edits: &mut Edits,
         cx: &Cx,
     ) -> bool {
         let segments = if owned {
-            script.segments(lists, last)
+            script.segments(lists)
         } else {
             vec![None; lists.len()]
         };
@@ -83,7 +80,7 @@ impl Compiler {
         let section = if cx.analysis {
             None
         } else {
-            compinit::find(script, lists, &segments)
+            compinit::find(lists, &segments)
         };
         let single = Self::single_calls(script, lists, &segments, section.as_ref(), cx);
         let definition = |index: usize| single.iter().any(|(definition, ..)| *definition == index);
@@ -109,7 +106,9 @@ impl Compiler {
                 index = section.lists.end;
                 continue;
             }
-            let unreachable = ended.then(|| self.progress.mark_after_end());
+            let unreached = ended.then(|| self.progress.effects());
+            let dead = cx.in_dead_code();
+            let cx = if unreached.is_some() { &dead } else { cx };
             let start = segment
                 .as_ref()
                 .map_or(index, |segment| segment.lists.start);
@@ -157,7 +156,7 @@ impl Compiler {
                     }
                     if definition(range.start) {
                         bodies.insert(range.start, cx.parse.clone());
-                    } else if unreachable.is_none() {
+                    } else {
                         self.alias_segment(script, whole, mark, events, edits, cx);
                     }
                 }
@@ -166,8 +165,8 @@ impl Compiler {
                     index += 1;
                 }
             }
-            if let Some(mark) = unreachable {
-                self.progress.rewind_after_end(mark);
+            if let Some(effects) = unreached {
+                self.progress.undo_effects(effects);
             }
         }
         ended
@@ -181,7 +180,7 @@ impl Compiler {
         edits: &mut Edits,
         cx: &Cx,
     ) -> (Option<String>, bool) {
-        let cx = &cx.at_line(script::start_line(list));
+        let cx = &cx.at_line(list.line);
         if list.background {
             let text = lines.and_then(|lines| self.regenerated(script, list, lines, cx));
             return (text, false);
@@ -204,14 +203,13 @@ impl Compiler {
         edits: &mut Edits,
         cx: &Cx,
     ) -> (Option<String>, bool) {
-        let last = lines.map_or(0, |lines| *lines.end());
         match cmd {
             Command::Simple(simple) => self.simple(simple, lines.is_some(), cx),
             Command::If(node) => self.branch(script, node, lines, edits, cx),
             Command::For(node) => self.for_loop(script, node, lines, edits, cx),
             Command::Group(body) => (
                 None,
-                self.lists(script, &body.lists, last, lines.is_some(), edits, cx),
+                self.lists(script, &body.lists, lines.is_some(), edits, cx),
             ),
             Command::Function(node) => {
                 self.function(script, node, lines, edits, cx);

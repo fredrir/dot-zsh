@@ -1,9 +1,7 @@
 //! Command output kept between builds. Like `cached_eval`'s runtime cache,
-//! an entry holds until the program changes, and also until its search path does.
+//! an entry holds until the program changes, and also until its environment does.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::fmt::Display;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -13,8 +11,10 @@ use std::time::{Duration, UNIX_EPOCH};
 use super::process::output;
 use serde::{Deserialize, Serialize};
 
+use super::env::Vars;
 use super::git;
 use crate::diag::{Error, Result};
+use crate::syntax::script;
 
 pub(crate) const FILE: &str = "commands.json";
 
@@ -25,11 +25,11 @@ pub(crate) struct Key {
     modified: (u64, u32),
     size: u64,
     revision: Option<String>,
-    path: Option<String>,
+    env: String,
 }
 
 impl Key {
-    pub(crate) fn new(argv: &[String], program: &Path, path: Option<&OsStr>) -> Option<Self> {
+    pub(crate) fn new(argv: &[String], program: &Path, env: &Vars) -> Option<Self> {
         let program = fs::canonicalize(program).ok()?;
         let meta = fs::metadata(&program).ok()?;
         let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
@@ -44,7 +44,16 @@ impl Key {
             modified: (modified.as_secs(), modified.subsec_nanos()),
             size: meta.len(),
             revision,
-            path: path.map(|path| path.to_string_lossy().into_owned()),
+            env: format!(
+                "{:016x}",
+                script::hash(
+                    &env.iter()
+                        .map(|(name, value)| {
+                            format!("{}={}\0", name.to_string_lossy(), value.to_string_lossy())
+                        })
+                        .collect::<String>()
+                )
+            ),
         })
     }
 }
@@ -90,22 +99,22 @@ impl Cache {
         }
     }
 
-    pub(crate) fn get_or_run<E: Display>(
+    pub(crate) fn get_or_run<E>(
         &mut self,
         key: Option<Key>,
         run: impl FnOnce() -> Result<Outcome, E>,
-    ) -> Outcome {
+    ) -> Result<Outcome, E> {
         let Some(key) = key else {
-            return run().map_err(|error| error.to_string())?;
+            return run();
         };
         if let Some(outcome) = self.used.get(&key).or_else(|| self.stored.get(&key)) {
             let outcome = outcome.clone();
             self.used.insert(key, outcome.clone());
-            return outcome;
+            return Ok(outcome);
         }
-        let outcome = run().map_err(|error| error.to_string())?;
+        let outcome = run()?;
         self.used.insert(key, outcome.clone());
-        outcome
+        Ok(outcome)
     }
 
     pub(crate) fn save(&self) -> Result<bool> {
@@ -135,15 +144,16 @@ impl Cache {
 pub(super) fn run(
     argv: &[String],
     program: &Path,
-    path: Option<&OsStr>,
+    env: &Vars,
     timeout: Duration,
 ) -> Result<Outcome> {
     let shown = argv.join(" ");
     let mut command = Command::new(program);
-    command.args(&argv[1..]).stdin(Stdio::null());
-    if let Some(path) = path {
-        command.env("PATH", path);
-    }
+    command
+        .args(&argv[1..])
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null());
     let captured = output(&mut command, timeout).map_err(|source| Error::Run {
         command: shown.clone(),
         source,

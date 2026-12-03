@@ -27,7 +27,7 @@ impl Compiled {
     pub(super) fn bundle(&self, target: &Target) -> Result<String> {
         emit::bundle(
             &target.bundle,
-            &target.source,
+            &target.entry,
             &target.origins,
             &self.output.constants,
             &self.output.helpers,
@@ -74,18 +74,21 @@ pub(super) fn compile(plan: &Plan, target: &Target, cache: Cache) -> Result<Comp
 fn settings(plan: &Plan, target: &Target, cache: Cache) -> Result<Settings> {
     let config = &plan.config;
     Ok(Settings {
-        root: plan.root.clone(),
-        state: State::new(plan.ambient.clone(), plan.host.clone(), plan.path.clone()),
+        ownership: plan.ownership(),
+        state: plan.state(),
         folder: Folder::new(
             config.fold_commands(),
             Duration::from_millis(config.fold.timeout_ms),
             cache,
+            plan.inherited.clone(),
         ),
         path_helper_root: config.system.path_helper_root.clone(),
         zsh: plan.zsh.as_ref().ok().map(|zsh| zsh.path.clone()),
-        deferral: Deferral::new(&config.defer, &plan.root)?,
+        deferral: Deferral::new(&config.defer, &plan.paths)?,
         completions: Completions::new(target.completions.clone()),
-        build_path: plan.build_path.clone(),
+        build_path: plan.path.clone(),
+        helpers: plan.helpers.clone(),
+        fallback: plan.fallback.clone(),
     })
 }
 
@@ -96,7 +99,7 @@ fn startup(
     system: &System,
 ) -> Result<(Section, StartupAliases)> {
     let startup = Startup {
-        dir: &plan.config.system.dir,
+        dir: &plan.system_dir,
         link: plan.zdotdir()?.join(".zprofile"),
         profile: system.profile.clone(),
         env: &target.env,

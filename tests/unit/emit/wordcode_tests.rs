@@ -50,14 +50,16 @@ fn compiled_wordcode_ends_up_newer_than_its_source() {
         &zsh,
         "#!/bin/sh\nprintf wordcode > \"$4\"\nchmod 444 \"$4\"\ntouch -t 200001010000 \"$4\"\n",
     );
-    compile(&zsh, &source).unwrap();
+    compile(&zsh, &source, &Vars::new()).unwrap();
     let wordcode = path(&source);
     assert_eq!(fs::read_to_string(&wordcode).unwrap(), "wordcode");
     assert!(modified(&wordcode).unwrap() > modified(&source).unwrap());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
 
     executable(&zsh, "#!/bin/sh\necho 'no luck' >&2\nexit 1\n");
-    let error = compile(&zsh, &source).unwrap_err().to_string();
+    let error = compile(&zsh, &source, &Vars::new())
+        .unwrap_err()
+        .to_string();
     assert!(error.ends_with(": no luck"), "{error}");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
 }

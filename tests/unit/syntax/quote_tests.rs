@@ -20,6 +20,17 @@ fn control_characters_use_ansi_quoting() {
 }
 
 #[test]
+fn literal_words_unquote_and_expansions_do_not() {
+    assert_eq!(unquoted("'built'in").as_deref(), Some("builtin"));
+    assert_eq!(unquoted("\\noglob").as_deref(), Some("noglob"));
+    assert_eq!(unquoted("\"a b\"").as_deref(), Some("a b"));
+    assert_eq!(unquoted("'$x'").as_deref(), Some("$x"));
+    for word in ["$x", "\"$x\"", "`x`", "'open"] {
+        assert_eq!(unquoted(word), None, "{word}");
+    }
+}
+
+#[test]
 fn plain_paths_are_absolute_and_safe() {
     assert!(is_plain_path("/a/b-c_d.zsh"));
     assert!(!is_plain_path("relative"));

@@ -12,7 +12,7 @@ use pty_process::blocking::Pty;
 
 mod support;
 
-use support::{Bin, Ran, UTILS, executable, pty, tree_pairs};
+use support::{Bin, Ran, UTILS, environment, executable, pty, tree_pairs};
 
 const OMZ: &str = r#"autoload -U compaudit compinit zrecompile
 if [[ -z "$ZSH_COMPDUMP" ]]; then
@@ -88,12 +88,12 @@ const TOOL: &str = "#!/bin/sh\nprintf 'mark tool\\ntool_fn() { print tool }\\n'\
 fn fixture() -> tempfile::TempDir {
     let root = tree_pairs(&[
         (
-            "config/zsh/build.toml",
+            "config.toml",
             "output = \".cache/build\"\nambient = [\"HOME\", \"ZSH_CUSTOM\"]\n\n[[target]]\nname = \"zshrc\"\nsource = \"zsh/rc.zsh\"\nenv = [\"zsh/env.zsh\"]\n\n[defer]\ncompinit = true\nplugins = [\"alpha\"]\nevals = [\"tool-*\"]\nfiles = [\"zsh/late.zsh\", \"zsh/locals.zsh\"]\n\n[fold]\ncommands = []\n",
         ),
         (
             "zsh/env.zsh",
-            "export CONF=\"$HOME/zsh\"\nexport ZSH=\"$HOME/omz\"\nexport DOTFILES_ZSH_CACHE=\"$HOME/.cache/zsh\"\n",
+            "export CONF=\"$HOME/zsh\"\nexport ZSH=\"$HOME/omz\"\nexport XDG_CACHE_HOME=\"$HOME/.cache\"\n",
         ),
         ("zsh/rc.zsh", RC),
         ("zsh/utils.zsh", UTILS),
@@ -131,11 +131,10 @@ fn path(root: &Path) -> String {
 
 fn build(root: &Path) -> Ran {
     Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
-        .arg("--root")
-        .arg(root)
-        .env("HOME", root)
+        .arg("--config")
+        .arg(root.join("config.toml"))
+        .home(root)
         .env("PATH", path(root))
-        .env_remove("ZDOTDIR")
         .env_remove("ZSH_CUSTOM")
         .run()
 }
@@ -153,8 +152,7 @@ impl Shell {
             .args(args)
             .current_dir(root)
             .env_clear()
-            .env("HOME", root)
-            .env("ZDOTDIR", root)
+            .envs(environment(root))
             .env("HISTFILE", root.join(".history"))
             .env("PATH", path(root))
             .env("TERM", "xterm")
@@ -344,11 +342,10 @@ fn completion_scripts_are_left_to_compinit_to_autoload() {
     .unwrap();
     let completions = root.path().join(".cache/build/zshrc.completions");
     let dry = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
-        .args(["--dry-run", "--root"])
-        .arg(root.path())
-        .env("HOME", root.path())
+        .args(["--dry-run", "--config"])
+        .arg(root.path().join("config.toml"))
+        .home(root.path())
         .env("PATH", path(root.path()))
-        .env_remove("ZDOTDIR")
         .run();
     assert!(dry.success(), "{dry:?}");
     assert!(!completions.exists());
@@ -393,6 +390,110 @@ fn completion_scripts_are_left_to_compinit_to_autoload() {
     let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
     assert!(bundle.contains("_comptool()"), "{bundle}");
     assert!(!bundle.contains("zshrc.completions"), "{bundle}");
+}
+
+#[test]
+fn a_completion_script_in_a_file_left_to_run_stays_with_its_cached_eval() {
+    let root = fixture();
+    executable(&root.path().join("bin/comptool"), COMPLETION);
+    append(
+        &root.path().join("zsh/after.zsh"),
+        "cached_eval comptool-completion comptool --completions zsh\n( return 1 )\n",
+    );
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    let after = root.path().join("zsh/after.zsh");
+    assert!(
+        built.stderr.contains(&format!("{}: ", after.display())),
+        "{}",
+        built.stderr
+    );
+    let completions = root.path().join(".cache/build/zshrc.completions");
+    assert!(!completions.join("_comptool").exists());
+    let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert!(!bundle.contains("zshrc.completions"), "{bundle}");
+    assert!(bundle.contains("source \"$CONF/after.zsh\""), "{bundle}");
+}
+
+#[test]
+fn code_after_a_return_queues_defers_and_writes_nothing() {
+    let root = fixture();
+    executable(&root.path().join("bin/comptool"), COMPLETION);
+    executable(
+        &root.path().join("bin/gen"),
+        "#!/bin/sh\nprintf '#compdef gen\\n_gen() { : }\\n'\n",
+    );
+    fs::write(root.path().join("zsh/queued.zsh"), "mark queued-file\n").unwrap();
+    let units = |bundle: &str| bundle.matches("unfunction __dz_defer_").count();
+    let plain = units(&fs::read_to_string(built().path().join(".cache/build/zshrc.zsh")).unwrap());
+    append(
+        &root.path().join("zsh/after.zsh"),
+        "ZSH_CACHE_DIR=\"$HOME/cache\"\nreturn\ndefer source \"$CONF/queued.zsh\"\nsource \"$CONF/late.zsh\"\ncached_eval comptool-completion comptool --completions zsh\n() {\n  gen completion >| \"$ZSH_CACHE_DIR/completions/_gen\"\n} &|\n",
+    );
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(built.stdout.contains("4 deferred"), "{built:?}");
+    let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert_eq!(units(&bundle), plain, "{bundle}");
+    assert!(!bundle.contains("__dz_queued_"), "{bundle}");
+    assert!(!bundle.contains("zshrc.completions"), "{bundle}");
+    assert!(
+        !root
+            .path()
+            .join(".cache/build/zshrc.completions/_comptool")
+            .exists()
+    );
+    assert!(!root.path().join("cache/completions/_gen").exists());
+}
+
+#[test]
+fn an_unrecognized_cached_eval_unloads_the_completion_scripts_of_an_earlier_build() {
+    let root = fixture();
+    executable(&root.path().join("bin/comptool"), COMPLETION);
+    fs::write(
+        root.path().join("zsh/late.zsh"),
+        "mark late\ncached_eval comptool-completion comptool --completions zsh\n",
+    )
+    .unwrap();
+    assert!(build(root.path()).success());
+    let completions = root.path().join(".cache/build/zshrc.completions");
+    assert!(completions.join("_comptool").is_file());
+    let stamped = "print -rl -- $fpath >| $ZSH_COMPDUMP.fpath";
+    Shell::spawn(root.path(), &["-di", "-c", stamped], &[]).finish();
+    let (dump, stamp) = (
+        root.path().join(".zcompdump"),
+        root.path().join(".zcompdump.fpath"),
+    );
+    assert!(
+        fs::read_to_string(&stamp)
+            .unwrap()
+            .contains("zshrc.completions")
+    );
+    let again = build(root.path());
+    assert!(again.stdout.contains("  current  "), "{again:?}");
+    assert!(dump.is_file() && stamp.is_file());
+
+    let utils = root.path().join("zsh/utils.zsh");
+    let own = fs::read_to_string(&utils)
+        .unwrap()
+        .replace("cached_eval() {\n", "cached_eval() {\n  : own\n");
+    fs::write(&utils, own).unwrap();
+    let built = build(root.path());
+    assert!(
+        built
+            .stderr
+            .contains("cached_eval: unrecognized definition"),
+        "{built:?}"
+    );
+    assert!(!completions.join("_comptool").exists());
+    assert!(!dump.exists() && !stamp.exists());
+    let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert!(!bundle.contains("zshrc.completions"), "{bundle}");
+    let output = Shell::spawn(root.path(), &["-di", "-c", COMPLETED], &[]).finish();
+    assert!(
+        output.contains("comp=_comptool fpath=0\r\ncompleting\r\nsource=comptool-completion.zsh"),
+        "{output}"
+    );
 }
 
 #[test]
@@ -539,6 +640,30 @@ fn what_loops_builtins_and_expansions_assign_keeps_a_unit_in_place() {
         let note = format!("zsh/late.zsh: var {name} changed later; not deferred");
         assert!(built.stderr.contains(&note), "{late}: {}", built.stderr);
     }
+}
+
+#[test]
+fn a_selected_file_in_an_arm_that_never_runs_leaves_later_units_alone() {
+    let root = fixture();
+    let rc = root.path().join("zsh/rc.zsh");
+    let text = fs::read_to_string(&rc).unwrap().replace(
+        "source \"$CONF/late.zsh\"\n",
+        "never=\nif [[ -n $never ]]; then\n  source \"$CONF/late.zsh\"\nfi\nsource \"$CONF/late.zsh\"\n",
+    );
+    fs::write(&rc, text).unwrap();
+    append(&root.path().join("zsh/late.zsh"), "late_var=1\n");
+    append(&root.path().join("zsh/after.zsh"), "late_var=2\n");
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(
+        built
+            .stderr
+            .contains("zsh/late.zsh: var late_var changed later; not deferred"),
+        "{}",
+        built.stderr
+    );
+    let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert!(!bundle.contains("() {\n{\nmark late\n"), "{bundle}");
 }
 
 #[test]

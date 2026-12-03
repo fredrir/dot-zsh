@@ -122,10 +122,9 @@ impl Binding {
 
 pub(crate) fn binding(
     cache: &mut Cache,
-    zsh: &Path,
+    launch: &shell::Launch,
     bundle: &Path,
     text: &str,
-    ambient: &[String],
     record: bool,
     prepare: impl FnOnce() -> Result<()>,
 ) -> Result<Binding, Declined> {
@@ -135,26 +134,26 @@ pub(crate) fn binding(
         format!("{:016x}", script::hash(text)),
         format!("{:016x}", script::hash(&hook)),
     ];
-    let key = Key::new(&identity, zsh, None);
+    let key = Key::new(&identity, launch.zsh, &launch.env);
     let dump = match record {
-        true => cache.get_or_run(key, || -> Result<Outcome> {
-            prepare()?;
-            let scratch = tempfile::Builder::new()
-                .prefix("dot-zsh-autosuggest.")
-                .tempdir()
-                .map_err(Error::Scratch)?;
-            let env = shell::environment(ambient);
-            let dump = shell::run(
-                zsh,
-                scratch.path(),
-                &env,
-                &Startup::Bundle(&[], Some(bundle)),
-                &hook,
-                shell::TIMEOUT,
-            )?;
-            Ok(String::from_utf8(dump).map_err(|_| "record not UTF-8".to_string()))
-        }),
-        false => cache.get_or_run(key, || Err(Declined::NotRecorded)),
+        true => cache
+            .get_or_run(key, || -> Result<Outcome> {
+                prepare()?;
+                let scratch = tempfile::Builder::new()
+                    .prefix("dot-zsh-autosuggest.")
+                    .tempdir()
+                    .map_err(Error::Scratch)?;
+                let dump = shell::run(
+                    launch,
+                    scratch.path(),
+                    &Startup::Bundle(&[], Some(bundle)),
+                    &hook,
+                    shell::TIMEOUT,
+                )?;
+                Ok(String::from_utf8(dump).map_err(|_| "record not UTF-8".to_string()))
+            })
+            .map_err(|error| Declined::Recording(error.to_string()))?,
+        false => cache.get_or_run(key, || Err(Declined::NotRecorded))?,
     };
     Binding::parse(&dump.map_err(Declined::Recording)?)
 }

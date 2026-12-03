@@ -25,6 +25,32 @@ pub(crate) fn ansi(value: &str) -> String {
     out
 }
 
+pub(crate) fn unquoted(word: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = word.chars();
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => out.push(chars.next()?),
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    inner => out.push(inner),
+                }
+            },
+            '"' => loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' | '$' | '`' => return None,
+                    inner => out.push(inner),
+                }
+            },
+            '$' | '`' => return None,
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
 pub(crate) fn is_plain(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'+' | b'@' | b',' | b':')

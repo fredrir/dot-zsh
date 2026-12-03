@@ -76,7 +76,7 @@ fn selection_matches_plugin_names_eval_names_and_root_relative_files() {
             evals: vec!["*-completion".into()],
             files: vec!["zsh/7*-completions.zsh".into()],
         },
-        &root,
+        &config::Paths::new(Some(root.clone()), None),
     )
     .unwrap();
     assert!(deferral.plugin("plugins/gitignore/gitignore.plugin.zsh"));

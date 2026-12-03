@@ -178,6 +178,48 @@ fn builtin_runs_the_command_it_names() {
         touches("builtin", &["setopt", "no_aliases"]),
         vec![define(Namespace::Option, "aliases")]
     );
+    assert_eq!(
+        touches("noglob", &["-", "alias", "ll=ls -l"]),
+        vec![define(Namespace::Alias, "ll")]
+    );
+    assert_eq!(
+        touches("command", &["alias", "ll=ls -l"]),
+        vec![(Touch::Call, (Namespace::Function, "command".into()))]
+    );
+}
+
+#[test]
+fn bodies_read_commands_behind_precommand_modifiers() {
+    let names = body("builtin local own\nown=1\nnoglob typeset scoped=1\nnocorrect alias ll=x");
+    assert!(!names.defined.contains(&(Namespace::Var, "own".into())));
+    assert!(!names.defined.contains(&(Namespace::Var, "scoped".into())));
+    assert!(names.defined.contains(&(Namespace::Alias, "ll".into())));
+}
+
+#[test]
+fn only_local_options_keep_option_changes_in_the_body() {
+    let options = |text: &str| {
+        body(text)
+            .defined
+            .into_iter()
+            .filter(|key| key.0 == Namespace::Option)
+            .count()
+    };
+    assert_eq!(options("emulate -L zsh -o no_multibyte\nsetopt autocd"), 0);
+    assert_eq!(options("builtin 'setopt' local_options autocd"), 0);
+    assert_eq!(options("setopt localtraps autocd"), 2);
+    assert_eq!(options("emulate -- -L zsh\nsetopt autocd"), 1);
+    assert_eq!(
+        options("[[ -n $x ]] && setopt localoptions\nsetopt autocd"),
+        2
+    );
+}
+
+#[test]
+fn a_subscripted_assignment_to_a_local_stays_local() {
+    let names = body("local -A m\nlocal m[k]=2\nm[k]=3\ng[k]=1");
+    assert!(!names.defined.contains(&(Namespace::Var, "m".into())));
+    assert!(names.defined.contains(&(Namespace::Var, "g".into())));
 }
 
 #[test]

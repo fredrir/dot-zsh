@@ -13,7 +13,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("{action} {}: {source}", .path.display())]
+    #[error("{}: {action}: {source}", .path.display())]
     Io {
         action: Action,
         path: PathBuf,
@@ -30,10 +30,10 @@ pub enum Error {
         pattern: String,
         source: glob::PatternError,
     },
-    #[error("dotfiles root not found")]
-    NoRoot,
     #[error("HOME is not set")]
     NoHome,
+    #[error("{}: ZDOTDIR unknown", .0.display())]
+    ZdotdirUnknown(PathBuf),
     #[error("hostname: {0}")]
     Hostname(#[source] nix::Error),
     #[error(transparent)]
@@ -59,8 +59,8 @@ pub enum Error {
     Json(#[source] serde_json::Error),
     #[error("{command}: {source}")]
     Run { command: String, source: io::Error },
-    #[error("_{name}: {source}")]
-    Job { name: String, source: io::Error },
+    #[error("job: {0}")]
+    Job(#[source] io::Error),
     #[error("zcompile {}: {source}", .path.display())]
     Zcompile { path: PathBuf, source: io::Error },
     #[error("zcompile {}: {stderr}", .path.display())]
@@ -73,6 +73,11 @@ pub enum Error {
     NotBuilt(PathBuf),
     #[error("{}: stale", .0.display())]
     Stale(PathBuf),
+    #[error("{label}: {source}")]
+    Prepare {
+        label: &'static str,
+        source: Box<Error>,
+    },
     #[error("{label}: pty: {source}")]
     Pty {
         label: &'static str,
@@ -171,8 +176,13 @@ pub enum ConfigError {
     SystemTargets,
     #[error("fold.commands: empty command")]
     EmptyFoldCommand,
-    #[error("defer.{key}: {pattern}: {source}")]
-    DeferPattern {
+    #[error("target {0}: more than one")]
+    DuplicateTarget(String),
+    #[error("target {0:?}: not a file name")]
+    TargetName(String),
+    #[error("{table}.{key}: {pattern}: {source}")]
+    Pattern {
+        table: &'static str,
         key: &'static str,
         pattern: String,
         source: glob::PatternError,
@@ -195,8 +205,6 @@ pub enum ParseError {
     Syntax(String),
     #[error("parse error")]
     Unspecified,
-    #[error("parser failure")]
-    ParserPanic,
     #[error("incomplete input")]
     Incomplete,
 }
@@ -238,7 +246,7 @@ pub enum Declined {
     Section(ParseError),
     #[error("{}: a directory", .0.display())]
     Directory(PathBuf),
-    #[error("{}: {source}", .path.display())]
+    #[error("{}: read: {source}", .path.display())]
     Unreadable { path: PathBuf, source: io::Error },
     #[error("{}: unsupported name {name:?}", .dir.display())]
     UnsupportedName { dir: PathBuf, name: OsString },
@@ -298,7 +306,6 @@ pub enum Diagnostic {
     },
     FoldFailed(String),
     CachedEvalUnparsed(Vec<String>),
-    DeferUndefined,
     DeferUnrecognized(u64),
     NotDeferred {
         place: PathBuf,
@@ -339,9 +346,6 @@ impl fmt::Display for Diagnostic {
                 "cached_eval {}: output does not parse",
                 command.join(" ")
             ),
-            Self::DeferUndefined => {
-                formatter.write_str("defer: not defined; [defer] code runs in place")
-            }
             Self::DeferUnrecognized(fingerprint) => write!(
                 formatter,
                 "defer: unrecognized definition {fingerprint:#018x}; [defer] code runs in place"

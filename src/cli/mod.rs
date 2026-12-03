@@ -5,9 +5,9 @@ use std::io;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser};
-use dot_zsh::diag::{Error, Result};
+use dot_zsh::diag::Result;
 use dot_zsh::verify;
-use dot_zsh::{Options, build, default_root, origins};
+use dot_zsh::{Options, build, origins};
 
 use args::{Cli, Command};
 
@@ -20,23 +20,25 @@ pub(crate) fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     run(cli).unwrap_or_else(|error| {
-        eprintln!("{PROGRAM}: {error}");
+        render::message(&error);
         ExitCode::FAILURE
     })
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    let root = cli.root.or_else(default_root).ok_or(Error::NoRoot)?;
+    let config = cli.config;
     match cli.command {
-        Some(Command::Where { names }) => Ok(render::locations(&origins(&root)?, &names)),
+        Some(Command::Where { names }) => {
+            Ok(render::locations(&origins(config.as_deref())?, &names))
+        }
         Some(Command::Verify {
             verbose,
             direct,
             json,
-        }) => render::verified(&verify::verify(&root, direct)?, verbose, json),
+        }) => render::verified(&verify::verify(config.as_deref(), direct)?, verbose, json),
         None => {
             let built = build(&Options {
-                root,
+                config,
                 dry_run: cli.dry_run,
             })?;
             render::built(&built, cli.dry_run, cli.json)

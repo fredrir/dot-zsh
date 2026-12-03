@@ -14,6 +14,7 @@ fn dump(records: &[(&str, &str, &str)]) -> Dump {
 fn compare(bundle: &[(&str, &str, &str)], sources: &[(&str, &str, &str)]) -> Vec<String> {
     let expected = Expected {
         completions: vec!["/build/zshrc.completions".to_string()],
+        ignored: vec![Pattern::new("ATUIN_SESSION").unwrap()],
     };
     differences(&dump(bundle), &dump(sources), &expected)
         .into_iter()

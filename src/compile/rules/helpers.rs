@@ -1,10 +1,19 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use super::function_call;
-use crate::compile::{Compiler, Cx, Mode, Origin, unique};
+use crate::compile::{Compiler, Cx, HELPERS, Mode, Origin, unique};
 use crate::diag::Diagnostic;
-use crate::eval::expand::{Env, Var};
-use crate::syntax::quote;
+use crate::eval::expand::{self, Env, Var};
+use crate::syntax::script::Script;
+use crate::syntax::{Command, List, quote, walk};
+
+const OMZ_SOURCE: u64 = 0x6f4a_075e_829d_c6e7;
+
+const EVAL_CACHE: &str = "${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/eval";
+
+pub(in crate::compile) const BUNDLED_DEFER: &str = "_dot_zsh_defer";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::compile) enum Helper {
@@ -35,23 +44,22 @@ impl Helper {
     }
 
     fn name(self) -> &'static str {
-        self.definition().0
+        match self {
+            Self::AddPath => "add_path",
+            Self::AddPluginPath => "add_plugin_path",
+            Self::AddPlugins => "add_plugins",
+            Self::AddFpath => "add_fpath",
+            Self::HasCmd => "has_cmd",
+            Self::CachedEval => "cached_eval",
+            Self::OmzSource => "_omz_source",
+            Self::Defer => "defer",
+        }
     }
 
     fn recognizes(self, fingerprint: u64) -> bool {
-        self.definition().1 == fingerprint
-    }
-
-    fn definition(self) -> (&'static str, u64) {
         match self {
-            Self::AddPath => ("add_path", 0x2a20_51ac_049b_befa),
-            Self::AddPluginPath => ("add_plugin_path", 0xc225_d977_0b51_6305),
-            Self::AddPlugins => ("add_plugins", 0x8b6e_264c_e287_3e54),
-            Self::AddFpath => ("add_fpath", 0x6d14_a6de_c586_6662),
-            Self::HasCmd => ("has_cmd", 0x1b16_8d4d_4e28_aec0),
-            Self::CachedEval => ("cached_eval", 0x238b_d9fa_ed4b_32a7),
-            Self::OmzSource => ("_omz_source", 0xea92_6805_11a2_f97f),
-            Self::Defer => ("defer", 0xa758_6708_26e4_ee04),
+            Self::OmzSource => fingerprint == OMZ_SOURCE,
+            _ => shipped().get(self.name()) == Some(&fingerprint),
         }
     }
 
@@ -105,8 +113,7 @@ impl Compiler {
 
     pub(in crate::compile) fn defer_ok(&mut self) -> bool {
         let Some(function) = self.progress.state.functions.get(Helper::Defer.name()) else {
-            self.progress.diagnostics.warn(Diagnostic::DeferUndefined);
-            return false;
+            return true;
         };
         if Helper::Defer.recognizes(function.fingerprint) {
             return true;
@@ -116,6 +123,49 @@ impl Compiler {
             .warn(Diagnostic::DeferUnrecognized(function.fingerprint));
         false
     }
+
+    pub(in crate::compile) fn defer_command(&self) -> &'static str {
+        match self.helper_matches(Helper::Defer) {
+            true => Helper::Defer.name(),
+            false => BUNDLED_DEFER,
+        }
+    }
+}
+
+pub(in crate::compile) fn bundled_queue() -> &'static str {
+    static QUEUE: LazyLock<String> = LazyLock::new(|| {
+        let start = HELPERS
+            .find("typeset -ga _defer_queue")
+            .unwrap_or(HELPERS.len());
+        HELPERS[start..]
+            .replace("_defer_", &format!("{BUNDLED_DEFER}_"))
+            .replace("\ndefer() {", &format!("\n{BUNDLED_DEFER}() {{"))
+    });
+    &QUEUE
+}
+
+fn shipped() -> &'static BTreeMap<String, u64> {
+    static SHIPPED: LazyLock<BTreeMap<String, u64>> = LazyLock::new(|| {
+        Script::parse(HELPERS.to_string())
+            .map(|script| definitions(&script.program.lists))
+            .unwrap_or_default()
+    });
+    &SHIPPED
+}
+
+fn definitions(lists: &[List]) -> BTreeMap<String, u64> {
+    lists
+        .iter()
+        .filter_map(|list| match walk::sole(list) {
+            Some(Command::Function(node)) if !node.is_anonymous() => Some(node),
+            _ => None,
+        })
+        .flat_map(|node| {
+            node.names
+                .iter()
+                .map(|name| (name.text().to_string(), node.fingerprint()))
+        })
+        .collect()
 }
 
 pub(in crate::compile) fn cached_eval(
@@ -136,13 +186,15 @@ pub(in crate::compile) fn cached_eval(
         Some(None) => return (rewrite.then(|| ":\n".to_string()), false),
         None => return (None, false),
     }
-    let Ok(output) = compiler
+    let output = match compiler
         .folder
         .run_cached(command, &compiler.progress.state)
-    else {
-        return (rewrite.then(|| ":\n".to_string()), false);
+    {
+        Ok(Ok(output)) => output,
+        Ok(Err(_)) => return (rewrite.then(|| ":\n".to_string()), false),
+        Err(_) => return (None, false),
     };
-    let Ok(script) = compiler.parse_generated(&output) else {
+    let Ok(script) = Script::parse(output) else {
         compiler
             .progress
             .diagnostics
@@ -151,7 +203,7 @@ pub(in crate::compile) fn cached_eval(
     };
     if rewrite
         && !cx.analysis
-        && let Some((file, functions)) = compiler.sticky.completions.take(&script)
+        && let Some((file, functions)) = compiler.progress.completions.take(&script)
     {
         for (function, line) in functions {
             let location = format!("{}:{line}", file.display());
@@ -159,24 +211,27 @@ pub(in crate::compile) fn cached_eval(
         }
         return (Some(":\n".to_string()), false);
     }
-    let origin = match compiler.progress.state.var("DOTFILES_ZSH_CACHE") {
-        Var::Scalar(cache) => Some(PathBuf::from(cache).join(format!("{name}.zsh"))),
-        _ => None,
-    };
-    let place = origin.clone().unwrap_or_else(|| PathBuf::from(name));
+    let file = |dir: String| PathBuf::from(dir).join(format!("{name}.zsh"));
+    let state = &compiler.progress.state;
+    let origin = expand::scalar(EVAL_CACHE, state).map(file);
+    let reported = origin
+        .clone()
+        .or_else(|| compiler.inputs.resolve(EVAL_CACHE, state).map(file));
+    let place = reported.clone().unwrap_or_else(|| PathBuf::from(name));
     let wanted = compiler.inputs.deferral().eval(name);
     let text = compiler.deferred(wanted, &place, cx, |compiler, cx| {
-        let text = match origin.as_deref() {
-            Some(origin) => {
+        let source = reported.as_deref().and_then(Path::to_str);
+        let text = match (origin.as_deref(), source) {
+            (None, None) => compiler.inline_generated(&script, Mode::Function, rewrite, cx, false),
+            (origin, source) => {
                 let file = Cx {
                     mode: Mode::Function,
-                    origin: Some(origin),
-                    source: origin.to_str().map(Origin::File),
+                    origin,
+                    source: source.map(Origin::File),
                     ..*cx
                 };
                 compiler.inline(&script, file, rewrite, false)
             }
-            None => compiler.inline_generated(&script, Mode::Function, rewrite, cx, false),
         };
         text.map(|text| function_call(&text, command))
     });
@@ -189,12 +244,6 @@ pub(in crate::compile) fn helper(
     args: &[String],
     rewrite: bool,
 ) -> (Option<String>, bool) {
-    let touched: &[&str] = match helper {
-        Helper::AddPath => &["path"],
-        Helper::AddPluginPath => &["zsh_plugin_path"],
-        Helper::AddPlugins => &["plugins", "zsh_plugin_sources"],
-        _ => &[],
-    };
     let result = if compiler.helper_ok(helper) {
         compiler
             .static_args(args)
@@ -205,7 +254,7 @@ pub(in crate::compile) fn helper(
     match result {
         Some(text) => (rewrite.then_some(text), false),
         None => {
-            for variable in touched {
+            for variable in helper.assigns() {
                 compiler.progress.state.forget(variable);
             }
             (None, false)
@@ -231,10 +280,11 @@ fn evaluate(compiler: &mut Compiler, helper: Helper, values: &[String]) -> Optio
         }
         Helper::AddPluginPath => {
             append_unique(compiler, "zsh_plugin_path", &dirs)?;
-            Some(array_append("zsh_plugin_path", &dirs))
+            Some(statement(array_append("zsh_plugin_path", &dirs)))
         }
         Helper::AddFpath => {
             let reversed: Vec<String> = dirs.iter().rev().cloned().collect();
+            prepend_unique(compiler, "fpath", &reversed);
             Some(if dirs.is_empty() {
                 ":\n".to_string()
             } else {
@@ -247,7 +297,7 @@ fn evaluate(compiler: &mut Compiler, helper: Helper, values: &[String]) -> Optio
             append_unique(compiler, "plugins", &plugins)?;
             let text =
                 array_append("zsh_plugin_sources", &sources) + &array_append("plugins", &plugins);
-            Some(text)
+            Some(statement(text))
         }
         _ => None,
     }
@@ -259,8 +309,10 @@ fn plugins(compiler: &Compiler, specs: &[String]) -> Option<(Vec<String>, Vec<St
         Var::Unset => Vec::new(),
         _ => return None,
     };
-    let Var::Scalar(zsh) = compiler.progress.state.var("ZSH") else {
-        return None;
+    let zsh = match compiler.progress.state.var("ZSH") {
+        Var::Scalar(zsh) => Some(zsh).filter(|zsh| !zsh.is_empty()),
+        Var::Unset => None,
+        _ => return None,
     };
     let mut sources = Vec::new();
     let mut plugins = Vec::new();
@@ -283,7 +335,10 @@ fn plugins(compiler: &Compiler, specs: &[String]) -> Option<(Vec<String>, Vec<St
                 }
             }
         }
-        if Path::new(&format!("{zsh}/plugins/{name}")).is_dir() {
+        if zsh
+            .as_ref()
+            .is_some_and(|zsh| Path::new(&format!("{zsh}/plugins/{name}")).is_dir())
+        {
             plugins.push(name.to_string());
         }
     }
@@ -301,6 +356,22 @@ fn append_unique(compiler: &mut Compiler, name: &str, values: &[String]) -> Opti
     Some(())
 }
 
+fn prepend_unique(compiler: &mut Compiler, name: &str, values: &[String]) {
+    let next = match compiler.progress.state.var(name) {
+        Var::Array(current) => Var::Array(unique(values.iter().cloned().chain(current).collect())),
+        Var::Unset => Var::Array(unique(values.to_vec())),
+        _ => Var::Unknown,
+    };
+    compiler.progress.state.set(name, next);
+}
+
+fn statement(text: String) -> String {
+    match text.is_empty() {
+        true => ":\n".to_string(),
+        false => text,
+    }
+}
+
 fn array_append(name: &str, values: &[String]) -> String {
     if values.is_empty() {
         return String::new();
@@ -315,3 +386,7 @@ fn words(values: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/compile/rules/helpers_tests.rs"]
+mod tests;

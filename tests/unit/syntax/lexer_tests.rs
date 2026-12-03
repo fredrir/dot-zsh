@@ -104,3 +104,73 @@ fn quoted_words_are_not_plain() {
     assert_eq!(plain, [true, false, false, false, false, false]);
     assert!(words("print 'unterminated").is_none());
 }
+
+fn commands(text: &str) -> Vec<&str> {
+    command_words(text)
+        .into_iter()
+        .filter(|(_, command)| *command)
+        .map(|(word, _)| word)
+        .collect()
+}
+
+#[test]
+fn double_parens_are_arithmetic_only_when_zsh_reads_them_so() {
+    for (text, expected) in [
+        ("((a) && b)", &["a", "b"][..]),
+        ("(( a )) && b", &["b"]),
+        ("((a) )", &["a"]),
+        ("((a) || (b))", &["a", "b"]),
+        ("((a) && (b)) && c", &["a", "b", "c"]),
+        ("((echo \"a b\") && c)", &["echo", "c"]),
+        ("((cd /tmp) ) && b", &["cd", "b"]),
+        ("(((a)) && b)", &["b"]),
+        ("((( a ))) && c", &["c"]),
+        ("(( a[1] )) && b", &["b"]),
+        ("(( a] )) && b", &["a]", "b"]),
+        ("(( a \\) )) && b", &["b"]),
+        ("(( a \\( )) && b", &["a", "b"]),
+        ("(( \"a)\" )) && b", &["\"a)\"", "b"]),
+        ("(( \"(\" )) && b", &["\"(\"", "b"]),
+        ("(( 'a)' )) && b", &["'a)'", "b"]),
+        ("(( ')' + 1 )) && b", &["')'", "b"]),
+        ("(( $')' )) && b", &["$')'", "b"]),
+        ("(( $(echo ')') )) && b", &["b"]),
+        ("(( x = $((1)) )) && b", &["b"]),
+        ("(( ${x:-)} )) && b", &["b"]),
+        ("(( ${x:-\"}\"} )) && b", &["b"]),
+        ("(( \"${x:-)}\" )) && b", &["b"]),
+        ("(( ${x:-'}'} )) && b", &["b"]),
+        ("(( ${x:-\\}} )) && b", &["b"]),
+        ("(( ${x//\\)/y} )) && b", &["b"]),
+        ("(( `echo )` )) && b", &["`echo )`", "b"]),
+        ("(( `echo ')'` )) && b", &["`echo ')'`", "b"]),
+        ("(( $[1] )) && b", &["b"]),
+        ("for ((i = 0; i < 3; i++)) do x; done", &["x"]),
+    ] {
+        assert_eq!(commands(text), expected, "{text}");
+    }
+    assert!(words("((a").is_none());
+    assert!(words("(( $(a ) && b").is_none());
+}
+
+#[test]
+fn case_patterns_keep_their_groups() {
+    let text = "case $x in\n  ((a|b)_pw) c ;;\n  (#i)*url*) d ;;\n  (e|f)g) h ;;\n  (p) q ;;\n  ((r)) s ;;\nesac\n";
+    assert_eq!(commands(text), ["c", "d", "h", "q", "s"]);
+}
+
+#[test]
+fn declarations_are_reserved_words() {
+    assert_eq!(commands("local x; typeset -a y; z"), ["z"]);
+}
+
+#[test]
+fn triple_parens_zsh_reads_as_a_subshell_open_one() {
+    let text = "if ((( a )) && [[ b ]]) ||\n  ((( ! a )) && c); then :; fi\n(((x + 1) * 2 > 3)) && d\n((( ! a ))) && e\n";
+    let commands: Vec<&str> = command_words(text)
+        .into_iter()
+        .filter(|(_, command)| *command)
+        .map(|(word, _)| word)
+        .collect();
+    assert_eq!(commands, ["c", ":", "d", "e"]);
+}

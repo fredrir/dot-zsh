@@ -5,7 +5,7 @@ mod generic;
 mod helpers;
 mod omz;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::syntax::Simple;
 
@@ -18,7 +18,7 @@ use crate::syntax::script::Script;
 use crate::syntax::walk;
 
 pub(super) use generic::{Place, discards_stderr, eval, remove, source, substitute};
-pub(super) use helpers::{Helper, cached_eval, helper};
+pub(super) use helpers::{BUNDLED_DEFER, Helper, bundled_queue, cached_eval, helper};
 pub(super) use omz::omz_source;
 
 pub(super) fn folds(simple: &Simple) -> bool {
@@ -103,9 +103,12 @@ impl Compiler {
         cx: &Cx,
     ) -> Option<String> {
         if cx.is_open(path) {
+            if let Ok(script) = self.read_sourced(path) {
+                self.forget(&script.program.lists);
+            }
             return None;
         }
-        let script = match super::read_script(path) {
+        let script = match self.read_sourced(path) {
             Ok(script) => script,
             Err(reason) => {
                 self.left_to_runtime(Some(path), reason);
@@ -120,6 +123,41 @@ impl Compiler {
             ..cx.in_file(&open)
         };
         self.inline(&script, file, rewrite, false)
+    }
+
+    fn read_sourced(&self, path: &Path) -> Result<Script, Declined> {
+        let text = match (self.inputs.ships(path), self.sticky.regenerated.get(path)) {
+            (true, _) => super::HELPERS.to_string(),
+            (false, Some(text)) => text.clone(),
+            (false, None) => return super::read_script(path),
+        };
+        Script::parse(text).map_err(Declined::Parse)
+    }
+
+    pub(super) fn sourceable(&self, path: &Path) -> bool {
+        self.inputs.ships(path) || path.is_file()
+    }
+
+    pub(super) fn source_path(&self, word: &str) -> Option<PathBuf> {
+        let state = &self.progress.state;
+        let path = match expand::scalar(word, state) {
+            Some(path) => path,
+            None => self
+                .inputs
+                .resolve(word, state)
+                .filter(|path| self.inputs.ships(Path::new(path)))?,
+        };
+        path.starts_with('/').then(|| PathBuf::from(path))
+    }
+
+    pub(super) fn shipped_test(&self, operator: &str, word: &str) -> Option<bool> {
+        self.source_path(word)
+            .filter(|path| self.inputs.ships(path))?;
+        match operator {
+            "-e" | "-a" | "-f" | "-r" | "-w" => Some(true),
+            "-d" | "-x" => Some(false),
+            _ => None,
+        }
     }
 
     fn static_args(&self, args: &[String]) -> Option<Vec<String>> {

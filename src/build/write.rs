@@ -2,14 +2,17 @@ use std::path::{Path, PathBuf};
 
 use super::artifacts::{Artifacts, File, Guard};
 use super::plan::{Plan, Zsh};
+use crate::compile;
+use crate::compile::regenerate::Generated;
 use crate::diag::{Action, Diagnostic, Diagnostics, Error, IoContext, Result, ZshError};
-use crate::emit::compdump;
-use crate::emit::{self, wordcode};
+use crate::emit::{self, compdump, completions, wordcode};
 use crate::exec;
 use crate::exec::cache::Cache;
+use crate::exec::env::Inherited;
 
 pub(super) struct Writer {
     dry_run: bool,
+    refreshed: Vec<PathBuf>,
 }
 
 pub(super) struct Written {
@@ -19,11 +22,14 @@ pub(super) struct Written {
 
 impl Writer {
     pub(super) fn new(dry_run: bool) -> Self {
-        Self { dry_run }
+        Self {
+            dry_run,
+            refreshed: Vec::new(),
+        }
     }
 
     pub(super) fn target(
-        &self,
+        &mut self,
         plan: &Plan,
         artifacts: &Artifacts,
         diagnostics: &mut Diagnostics,
@@ -31,19 +37,26 @@ impl Writer {
         let completions = artifacts.completions.changes();
         self.apply(|| completions.apply())?;
         let completions = completions.written();
-        let mut regenerated = false;
+        let mut changed = completions.changed;
+        let mut rebound: Vec<&Path> = artifacts
+            .completions
+            .dir()
+            .filter(|_| completions.bindings)
+            .into_iter()
+            .collect();
         for file in &artifacts.generated {
-            regenerated |= self.sync(&file.path, &file.text)?;
+            changed |= self.generated(file, &mut rebound)?;
         }
-        let mut changed = differs(&artifacts.bundle.path, &artifacts.bundle.text);
         if let Guard::Remove(path) = &artifacts.guard {
             changed |= self.remove(path)?;
         }
-        if changed {
-            self.write(&artifacts.bundle)?;
-        }
-        changed |= completions.changed || regenerated;
-        changed |= self.wordcode(&plan.zsh, &artifacts.bundle.path, diagnostics);
+        changed |= self.bundle(&artifacts.bundle)?;
+        changed |= self.wordcode(
+            &plan.zsh,
+            &artifacts.bundle.path,
+            &plan.inherited,
+            diagnostics,
+        );
         changed |= self.sync(&artifacts.origins.path, &artifacts.origins.text)?;
         if let Guard::Write { file, sources } = &artifacts.guard {
             let stale = emit::guard_stale(&file.path, &file.text, sources);
@@ -52,12 +65,6 @@ impl Writer {
             }
             changed |= stale;
         }
-        let rebound: Vec<&Path> = artifacts
-            .completions
-            .dir()
-            .filter(|_| completions.bindings)
-            .into_iter()
-            .collect();
         let refresh = compdump::stale(
             plan.zdotdir()?,
             &plan.host,
@@ -65,13 +72,26 @@ impl Writer {
             &rebound,
         );
         self.apply(|| refresh.apply())?;
-        let refreshed = refresh.dumps().to_vec();
+        let refreshed: Vec<PathBuf> = refresh
+            .dumps()
+            .iter()
+            .filter(|dump| !self.refreshed.contains(dump))
+            .cloned()
+            .collect();
+        self.refreshed.extend(refreshed.iter().cloned());
         changed |= !refreshed.is_empty();
         Ok(Written { changed, refreshed })
     }
 
     pub(super) fn cache(&self, cache: &Cache) -> Result<()> {
         self.apply(|| cache.save().map(drop))
+    }
+
+    pub(super) fn helpers(&self, path: Option<&Path>) -> Result<()> {
+        match path {
+            Some(path) => self.sync(path, compile::HELPERS).map(drop),
+            None => Ok(()),
+        }
     }
 
     fn apply(&self, change: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -93,6 +113,27 @@ impl Writer {
         Ok(changed)
     }
 
+    fn generated<'a>(&self, file: &'a Generated, rebound: &mut Vec<&'a Path>) -> Result<bool> {
+        let current = std::fs::read_to_string(&file.path).ok();
+        if current.as_deref() == Some(file.text.as_str()) {
+            return Ok(false);
+        }
+        if completions::rebinds(current.as_deref(), &file.text) {
+            rebound.extend(file.path.parent());
+        }
+        self.apply(|| exec::write_atomic(&file.path, &file.text))?;
+        Ok(true)
+    }
+
+    fn bundle(&self, file: &File) -> Result<bool> {
+        if !differs(&file.path, &file.text) {
+            return Ok(false);
+        }
+        self.remove(&wordcode::path(&file.path))?;
+        self.write(file)?;
+        Ok(true)
+    }
+
     fn remove(&self, path: &Path) -> Result<bool> {
         if path.symlink_metadata().is_err() {
             return Ok(false);
@@ -105,6 +146,7 @@ impl Writer {
         &self,
         zsh: &Result<Zsh, ZshError>,
         bundle: &Path,
+        inherited: &Inherited,
         diagnostics: &mut Diagnostics,
     ) -> bool {
         let compiled = match zsh {
@@ -113,7 +155,7 @@ impl Writer {
                 return false;
             }
             Ok(_) if self.dry_run => return true,
-            Ok(zsh) => wordcode::compile(&zsh.path, bundle),
+            Ok(zsh) => wordcode::compile(&zsh.path, bundle, &inherited.zsh()),
         };
         match compiled {
             Ok(()) => true,

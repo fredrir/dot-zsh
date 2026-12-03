@@ -79,19 +79,18 @@ impl Compiler {
         for env in startup.env {
             result = result.and(self.analyze(env));
         }
-        self.sticky.refusals.clear();
-        let dependencies = self.sticky.dependencies.len();
+        self.progress.refusals.clear();
+        let dependencies = self.progress.dependencies.len();
         let outcome = result.map(|()| self.section(startup));
         let outcome = match outcome {
             Ok(Outcome::Compiled(mut section)) => {
                 section
                     .sources
-                    .extend(self.sticky.dependencies.drain(dependencies..));
+                    .extend(self.progress.dependencies.drain(dependencies..));
                 Ok(Outcome::Compiled(section))
             }
             other => {
                 self.progress.rewind(mark);
-                self.sticky.dependencies.truncate(dependencies);
                 other
             }
         };
@@ -102,7 +101,6 @@ impl Compiler {
     pub(crate) fn startup_aliases(&mut self, state: State, startup: &Startup) -> StartupAliases {
         let saved = std::mem::replace(&mut self.progress.state, state);
         let mark = self.progress.mark();
-        let dependencies = self.sticky.dependencies.len();
         let emulation_changed = self.sticky.emulation_changed;
         self.progress.state.forget("PATH");
         let start = self.progress.state.clone();
@@ -129,7 +127,6 @@ impl Compiler {
         let mut seen = Seen::from_table(&before.alias_table);
         seen.extend(Seen::from_table(&self.progress.state.alias_table));
         self.progress.rewind(mark);
-        self.sticky.dependencies.truncate(dependencies);
         self.sticky.emulation_changed = emulation_changed;
         self.progress.state = saved;
         self.sticky.alias_seen.extend(seen);
@@ -241,7 +238,10 @@ impl Compiler {
         };
         let file = cx.open_file(path);
         let text = self.compile(&script, &cx.in_file(&file), false);
-        match std::mem::take(&mut self.sticky.refusals).into_iter().next() {
+        match std::mem::take(&mut self.progress.refusals)
+            .into_iter()
+            .next()
+        {
             Some(reason) => Err(reason),
             None => text,
         }

@@ -1,4 +1,4 @@
-//! Code run after the first prompt through the dotfiles' `defer`: oh-my-zsh
+//! Code run after the first prompt through the shipped helper `defer`: oh-my-zsh
 //! plugins, `cached_eval` output, sourced files and oh-my-zsh's compinit
 //! section, each wrapped in a function and queued at its original place.
 
@@ -9,22 +9,21 @@ use crate::syntax::{Command, List};
 use glob::Pattern;
 
 use super::ledger::{COMPS, Names, Namespace, Touch, Unit};
-use super::rules::Helper;
+use super::rules::{BUNDLED_DEFER, Helper, bundled_queue};
 use super::{Compiler, Cx, Mode};
 use crate::config;
 use crate::diag::{Diagnostic, Error, Result};
-use crate::eval::expand;
 use crate::integrations::autosuggest;
 use crate::syntax::edits::Edits;
 use crate::syntax::known::Known;
 use crate::syntax::scan;
 use crate::syntax::script::{self, Script};
-use crate::syntax::walk::{self, Visit, local_option};
+use crate::syntax::walk::{self, local_option};
 
 const PROMPT: &str = "[[ -o zle && ! -v ZSH_EXECUTION_STRING && ! -v ZSH_SCRIPT ]]";
 
 const QUEUE: &str = "typeset -ga __dz_fpath=(\"${fpath[@]}\")\n\
-compdef() { defer \"compdef ${(j: :)${(@q)@}}\" }\n";
+compdef() { @DEFER@ \"compdef ${(j: :)${(@q)@}}\" }\n";
 
 const FPATH: &str = "local -a fpath=(\"${__dz_fpath[@]}\")\nunset __dz_fpath\n";
 
@@ -39,15 +38,15 @@ pub(crate) struct Deferral {
 }
 
 impl Deferral {
-    pub(crate) fn new(config: &config::Defer, root: &Path) -> Result<Self> {
-        let patterns = |values: &[String], root: Option<&Path>| {
+    pub(crate) fn new(config: &config::Defer, paths: &config::Paths) -> Result<Self> {
+        let patterns = |values: &[String], paths: Option<&config::Paths>| {
             values
                 .iter()
                 .map(|value| {
-                    let value = root.map_or_else(
-                        || value.clone(),
-                        |root| root.join(value).to_string_lossy().into_owned(),
-                    );
+                    let value = match paths {
+                        Some(paths) => paths.pattern(value)?,
+                        None => value.clone(),
+                    };
                     Pattern::new(&value).map_err(|source| Error::DeferPattern {
                         pattern: value,
                         source,
@@ -59,7 +58,7 @@ impl Deferral {
             compinit: config.compinit,
             plugins: patterns(&config.plugins, None)?,
             evals: patterns(&config.evals, None)?,
-            files: patterns(&config.files, Some(root))?,
+            files: patterns(&config.files, Some(paths))?,
         })
     }
 
@@ -143,10 +142,8 @@ impl Compiler {
         {
             return None;
         }
-        let path =
-            expand::scalar(file, &self.progress.state).filter(|path| path.starts_with('/'))?;
-        let path = PathBuf::from(path);
-        if !path.is_file() {
+        let path = self.source_path(file)?;
+        if !self.sourceable(&path) {
             return None;
         }
         let token = format!(": __dz_queued_{}\n", self.progress.queued.len() + 1);
@@ -178,7 +175,7 @@ impl Compiler {
                 });
             let replacement = match compiled {
                 Some(body) => {
-                    self.sticky.queued_units += 1;
+                    self.progress.queued_units += 1;
                     let name = format!("__dz_queued_{}", index + 1);
                     let newline = if body.ends_with('\n') { "" } else { "\n" };
                     let binding = if binds { autosuggest::PLACEHOLDER } else { "" };
@@ -195,6 +192,7 @@ impl Compiler {
 
     fn may_defer(&mut self, cx: &Cx) -> bool {
         if cx.analysis
+            || cx.scope.dead
             || cx.mode == Mode::Function
             || self.progress.state.in_function()
             || cx.scope.deferral_suspended
@@ -217,16 +215,18 @@ impl Compiler {
         } else {
             "\n"
         };
+        let defer = self.defer_command();
         let (fpath, unqueue, queue, completions) = if compinit {
             self.progress.ledger.compinit = Some(self.progress.ledger.units.len());
             names.defined.insert((Namespace::Var, COMPS.to_string()));
-            (FPATH, UNQUEUE, QUEUE, self.sticky.completions.place())
+            let queue = QUEUE.replace("@DEFER@", defer);
+            (FPATH, UNQUEUE, queue, self.progress.completions.place())
         } else {
-            ("", "", "", String::new())
+            ("", "", String::new(), String::new())
         };
         let head = format!("{name}() {{\n{fpath}");
         let tail = format!(
-            "{newline}{unqueue}}}\n{queue}if {PROMPT}; then\n  defer '{name}; unfunction {name}'\nelse\n  {name}; unfunction {name}\nfi\n"
+            "{newline}{unqueue}}}\n{queue}if {PROMPT}; then\n  {defer} '{name}; unfunction {name}'\nelse\n  {name}; unfunction {name}\nfi\n"
         );
         self.progress.ledger.units.push(Unit {
             head: head.clone(),
@@ -239,7 +239,7 @@ impl Compiler {
     }
 
     fn kept_in_place(&mut self, place: &Path, reason: &str) {
-        let own = place.starts_with(self.inputs.root());
+        let own = self.inputs.owns(place);
         let diagnostic = Diagnostic::NotDeferred {
             place: place.to_path_buf(),
             reason: reason.to_string(),
@@ -285,7 +285,15 @@ impl Compiler {
                 text = text.replacen(&unit.head, "", 1).replacen(&unit.tail, "", 1);
             }
         }
-        let deferred = kept.iter().filter(|kept| !**kept).count() + self.sticky.queued_units;
+        let bundled = format!("  {BUNDLED_DEFER} '");
+        if units
+            .iter()
+            .zip(&kept)
+            .any(|(unit, kept)| !kept && unit.tail.contains(&bundled))
+        {
+            self.use_helper(bundled_queue());
+        }
+        let deferred = kept.iter().filter(|kept| !**kept).count() + self.progress.queued_units;
         (text, deferred)
     }
 
@@ -368,7 +376,7 @@ fn owned_lines(script: &Script, range: &Range<usize>) -> Option<RangeInclusive<u
     let mut index = 0;
     let mut first = None;
     let mut last = None;
-    for segment in script.segments(&script.program.lists, script.line_count()) {
+    for segment in script.segments(&script.program.lists) {
         let covered = segment
             .as_ref()
             .map_or(index..index + 1, |segment| segment.lists.clone());
@@ -387,13 +395,12 @@ fn owned_lines(script: &Script, range: &Range<usize>) -> Option<RangeInclusive<u
 }
 
 fn hazard(lists: &[List]) -> Option<&'static str> {
-    let mut visits = Vec::new();
-    walk::visit(lists, 0, &mut visits);
+    let visits = walk::commands(lists);
     visits.into_iter().find_map(|(depth, visit)| {
-        let Visit::Command(Command::Simple(simple)) = visit else {
+        let Command::Simple(simple) = visit else {
             return None;
         };
-        let words = walk::words(simple);
+        let words = walk::command_words(simple);
         let (name, args) = words.split_first()?;
         let flags: String = args
             .iter()
@@ -426,18 +433,15 @@ fn names_zero(text: &str) -> Option<&'static str> {
 }
 
 fn calls_compinit(lists: &[List]) -> bool {
-    let mut visits = Vec::new();
-    walk::visit(lists, 0, &mut visits);
+    let visits = walk::commands(lists);
     visits.iter().any(|(_, visit)| match visit {
-        Visit::Command(Command::Simple(simple)) => {
-            walk::words(simple)
+        Command::Simple(simple) => {
+            walk::command_words(simple)
                 .first()
                 .and_then(|word| Known::parse(word))
                 == Some(Known::Compinit)
         }
-        Visit::Command(Command::Function(node)) if node.is_anonymous() => {
-            calls_compinit(&node.body.lists)
-        }
+        Command::Function(node) if node.is_anonymous() => calls_compinit(&node.body.lists),
         _ => false,
     })
 }

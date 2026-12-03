@@ -31,23 +31,25 @@ impl Compiler {
             }
         }
         let saved = self.progress.state.clone();
-        self.progress.state.forget(node.state_name());
-        let last = lines.map_or(0, |lines| *lines.end());
+        self.forget_vars(node);
         let body = cx.in_loop();
-        self.lists(
-            script,
-            &node.body.lists,
-            last,
-            lines.is_some(),
-            edits,
-            &body,
-        );
+        self.lists(script, &node.body.lists, lines.is_some(), edits, &body);
         self.progress.state.merge(&saved);
-        self.progress.state.forget(node.state_name());
+        self.forget_vars(node);
         (None, false)
     }
 
+    fn forget_vars(&mut self, node: &For) {
+        for var in &node.vars {
+            self.progress.state.forget(var.text());
+        }
+    }
+
     fn unroll(&mut self, node: &For, values: &[String], cx: &Cx) -> Option<String> {
+        let [var] = node.vars.as_slice() else {
+            return None;
+        };
+        let var = var.text();
         let body = &node.body.lists;
         if walk::contains_loop_control(body) {
             return None;
@@ -59,10 +61,8 @@ impl Compiler {
         let mark = self.progress.mark();
         let mut text = String::new();
         for value in values {
-            self.progress
-                .state
-                .set(node.state_name(), Var::Scalar(value.clone()));
-            text.push_str(&format!("{}={}\n", node.state_name(), quote::word(value)));
+            self.progress.state.set(var, Var::Scalar(value.clone()));
+            text.push_str(&format!("{var}={}\n", quote::word(value)));
             for simple in &simples {
                 let (replacement, ends) = self.simple(simple, true, cx);
                 let piece = match (ends, replacement) {

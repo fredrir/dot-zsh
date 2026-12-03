@@ -198,3 +198,91 @@ fn replacements_reach_only_function_bodies() {
         ));
     }
 }
+
+#[test]
+fn precommand_modifiers_lead_to_the_command_they_run() {
+    let lists = |text: &str| parse(text).unwrap().lists;
+    let first = |text: &str| match sole(&lists(text)[0]) {
+        Some(Command::Simple(simple)) => command_words(simple),
+        _ => panic!("simple command expected"),
+    };
+    assert_eq!(first("- noglob \\builtin 'local' x"), ["local", "x"]);
+    assert_eq!(first("nocorrect noglob ls *"), ["ls", "*"]);
+    assert_eq!(first("x=1 nocorrect ls"), ["ls"]);
+    assert_eq!(first("command -v ls"), ["command", "-v", "ls"]);
+    assert_eq!(first("exec zsh"), ["exec", "zsh"]);
+    assert_eq!(first("'nocorrect' ls"), ["nocorrect", "ls"]);
+    assert!(assigned(&lists("noglob read -r line")).contains(&"line".to_string()));
+    assert!(sets_options(&lists("builtin noglob setopt extendedglob")));
+}
+
+#[test]
+fn returns_are_found_behind_modifiers_and_quotes() {
+    assert_eq!(
+        sites("builtin return 1"),
+        Some(vec![(Some(0), Some("1".into()))])
+    );
+    assert_eq!(sites("\"return\""), Some(vec![(Some(0), None)]));
+    assert_eq!(sites("( noglob return )"), None);
+    assert_eq!(
+        sites("( f() { return 1 } )"),
+        Some(vec![(None, Some("1".into()))])
+    );
+}
+
+#[test]
+fn builtins_run_by_statements_are_command_words() {
+    let runs = |text: &str, builtin: &str| runs(&parse(text).unwrap().lists, &[builtin]);
+    for (text, builtin) in [
+        ("f || return", "return"),
+        ("f && builtin exit 1", "exit"),
+        ("if a; then 'break'; fi", "break"),
+        ("f || ( continue )", "continue"),
+        ("eval 'return 1'", "return"),
+    ] {
+        assert!(runs(text, builtin), "{text}");
+    }
+    for (text, builtin) in [
+        ("print return", "return"),
+        ("g() { return 1 }", "return"),
+        ("() { exit }", "exit"),
+        ("x=$(exit 1)", "exit"),
+    ] {
+        assert!(!runs(text, builtin), "{text}");
+    }
+}
+
+#[test]
+fn local_options_are_on_when_zsh_leaves_them_on() {
+    let local = |text: &str| sets_local_options(&parse(text).unwrap().lists);
+    for text in [
+        "emulate -L zsh",
+        "emulate -LR zsh -o no_multibyte",
+        "builtin emulate -R -L zsh",
+        "emulate zsh -o localoptions",
+        "'setopt' local_options extendedglob",
+        "setopt -o localoptions",
+        "unsetopt nolocaloptions",
+        "set -o localoptions",
+        "options[localoptions]=on",
+        "{ setopt localoptions } always { : }",
+    ] {
+        assert!(local(text), "{text}");
+    }
+    for text in [
+        "emulate -L",
+        "emulate -- -L zsh",
+        "emulate -lL zsh",
+        "emulate zsh -L",
+        "setopt localoptions; emulate zsh",
+        "setopt localoptions; unsetopt localoptions",
+        "setopt nolocaloptions",
+        "setopt localtraps",
+        "options[localoptions]=off",
+        "[[ -n $x ]] && setopt localoptions",
+        "if x; then setopt localoptions; fi",
+        "f() { setopt localoptions }",
+    ] {
+        assert!(!local(text), "{text}");
+    }
+}

@@ -35,8 +35,6 @@ pub(crate) struct Scan {
     pub zero_refs: Vec<ZeroRef>,
     pub unsupported_zero: Vec<usize>,
     pub words: Vec<Word>,
-    pub array_newlines: Vec<usize>,
-    pub subshell_parens: Vec<usize>,
     pub assigned: Vec<String>,
     pub arithmetic: Vec<Range<usize>>,
     pub unterminated: bool,
@@ -91,43 +89,8 @@ impl Scanner<'_> {
         word_start(self.bytes, self.pos)
     }
 
-    fn opens_array(&self) -> bool {
-        let Some(head) = self.bytes[..self.pos].strip_suffix(b"=") else {
-            return false;
-        };
-        let head = head.strip_suffix(b"+").unwrap_or(head);
-        let name = head
-            .iter()
-            .rev()
-            .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
-            .count();
-        let start = head.len() - name;
-        name > 0 && !head[start].is_ascii_digit() && word_start(head, start)
-    }
-
-    fn opens_subshell(&self) -> bool {
-        if !self.starts_with(b"(((")
-            || !self.at_word_start()
-            || self.bytes[..self.pos].ends_with(b"(")
-        {
-            return false;
-        }
-        let mut depth = 0usize;
-        for (offset, byte) in self.bytes[self.pos + 2..].iter().enumerate() {
-            match byte {
-                b'(' => depth += 1,
-                b')' if depth > 0 => depth -= 1,
-                b')' => return self.bytes.get(self.pos + 3 + offset) != Some(&b')'),
-                _ => {}
-            }
-        }
-        false
-    }
-
     fn normal(&mut self, stop: Stop) -> bool {
         let mut parens = 0usize;
-        let mut array: Option<(usize, Vec<usize>)> = None;
-        let mut comment = false;
         while let Some(byte) = self.peek(0) {
             match byte {
                 b')' if stop == Stop::Paren && parens == 0 => {
@@ -135,19 +98,10 @@ impl Scanner<'_> {
                     return true;
                 }
                 b'(' => {
-                    if self.opens_subshell() {
-                        self.out.subshell_parens.push(self.pos);
-                    }
                     parens += 1;
-                    if stop == Stop::Eof && array.is_none() && self.opens_array() {
-                        array = Some((parens, Vec::new()));
-                    }
                     self.pos += 1;
                 }
                 b')' => {
-                    if let Some((_, newlines)) = array.take_if(|(depth, _)| *depth == parens) {
-                        self.out.array_newlines.extend(newlines);
-                    }
                     parens = parens.saturating_sub(1);
                     self.pos += 1;
                 }
@@ -157,7 +111,6 @@ impl Scanner<'_> {
                 b'`' => self.backtick(false),
                 b'$' => self.dollar(false),
                 b'#' if self.at_word_start() => {
-                    comment = true;
                     while let Some(byte) = self.peek(0) {
                         if byte == b'\n' {
                             break;
@@ -168,13 +121,6 @@ impl Scanner<'_> {
                 b'<' if self.starts_with(b"<<<") => self.pos += 3,
                 b'<' if self.starts_with(b"<<") => self.heredoc_start(),
                 b'\n' => {
-                    if let Some((depth, newlines)) = &mut array
-                        && *depth == parens
-                        && !comment
-                    {
-                        newlines.push(self.pos);
-                    }
-                    comment = false;
                     self.pos += 1;
                     self.heredoc_bodies();
                 }

@@ -1,11 +1,8 @@
-use std::path::PathBuf;
-
 use crate::syntax::{Redirect, RedirectKind, Simple};
 
 use crate::compile::ledger::{ANY, Namespace};
 use crate::compile::{Compiler, Cx, Mode};
-use crate::diag::Diagnostic;
-use crate::eval::expand;
+use crate::diag::{Declined, Diagnostic};
 use crate::eval::state::State;
 use crate::integrations::{path_helper, substitutes};
 use crate::syntax::known::Known;
@@ -34,13 +31,10 @@ pub(in crate::compile) fn source(
     {
         return (generated(compiler, inner, rewrite, cx), false);
     }
-    let Some(path) =
-        expand::scalar(arg, &compiler.progress.state).filter(|path| path.starts_with('/'))
-    else {
+    let Some(path) = compiler.source_path(arg) else {
         return (None, false);
     };
-    let path = PathBuf::from(path);
-    if !path.is_file() {
+    if !compiler.sourceable(&path) {
         return (None, false);
     }
     let wanted = compiler.inputs.deferral().file(&path);
@@ -100,17 +94,16 @@ fn output(compiler: &mut Compiler, argv: &[String]) -> Option<Script> {
     if !compiler.folder.applies(argv, &compiler.progress.state) {
         return None;
     }
-    let output = match compiler.folder.run(argv, &compiler.progress.state) {
-        Ok(output) => output,
-        Err(failure) => {
-            compiler
-                .progress
-                .diagnostics
-                .warn(Diagnostic::FoldFailed(failure));
-            return None;
-        }
+    let failure = match compiler.folder.run(argv, &compiler.progress.state) {
+        Ok(Ok(output)) => return Script::parse(output).ok(),
+        Ok(Err(failure)) => failure,
+        Err(error) => error.to_string(),
     };
-    compiler.parse_generated(&output).ok()
+    compiler
+        .progress
+        .diagnostics
+        .warn(Diagnostic::FoldFailed(failure));
+    None
 }
 
 fn substitution(arg: &str) -> Option<(&str, bool)> {
@@ -140,16 +133,17 @@ fn emulated(compiler: &mut Compiler, simple: &Simple, rewrite: bool) -> Option<S
     let helper = match path_helper::PathHelper::load(compiler.inputs.path_helper_root()) {
         Ok(helper) => helper,
         Err(reason) => {
+            let unreadable = matches!(reason, Declined::Unreadable { .. });
             compiler
                 .progress
                 .diagnostics
-                .skip(Diagnostic::PathHelperLeft(reason));
+                .push(Diagnostic::PathHelperLeft(reason), unreadable);
             return None;
         }
     };
     let text = helper.code(&original);
     script::parse(&text).ok()?;
-    compiler.sticky.dependencies.extend(helper.sources);
+    compiler.progress.dependencies.extend(helper.sources);
     rewrite.then_some(text)
 }
 
@@ -198,10 +192,10 @@ fn native_substitute(
             &build_path
         }
     };
-    let matches = compiler
-        .folder
-        .run(argv, state)
-        .is_ok_and(|output| (substitute.matches)(&output));
+    let matches = matches!(
+        compiler.folder.run(argv, state),
+        Ok(Ok(output)) if (substitute.matches)(&output)
+    );
     if !matches {
         compiler
             .progress

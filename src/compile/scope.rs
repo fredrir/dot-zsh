@@ -91,7 +91,7 @@ impl<'a> Cx<'a> {
         Self { scope, ..*self }
     }
 
-    pub(super) fn in_dead_arm(&self) -> Self {
+    pub(super) fn in_dead_code(&self) -> Self {
         let scope = Scope {
             dead: true,
             ..self.scope

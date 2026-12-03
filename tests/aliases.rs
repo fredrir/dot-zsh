@@ -52,7 +52,7 @@ const DUMP: &str =
 fn fixture() -> tempfile::TempDir {
     tree_pairs(&[
         (
-            "config/zsh/build.toml",
+            "config.toml",
             "output = \".cache/build\"\nambient = [\"HOME\"]\n\n[[target]]\nname = \"zshrc\"\nsource = \"zsh/rc.zsh\"\nenv = [\"zsh/env.zsh\"]\n\n[defer]\nfiles = [\"zsh/late.zsh\"]\n",
         ),
         ("zsh/env.zsh", "export CONF=\"$HOME/zsh\"\n"),
@@ -67,9 +67,9 @@ fn fixture() -> tempfile::TempDir {
 
 fn build(root: &Path) -> Ran {
     Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
-        .arg("--root")
-        .arg(root)
-        .env("HOME", root)
+        .arg("--config")
+        .arg(root.join("config.toml"))
+        .home(root)
         .env("PATH", "/usr/bin:/bin")
         .run()
 }
@@ -91,7 +91,7 @@ fn run(root: &Path, bundle: bool, terminal: Option<&str>, script: &str) -> Ran {
             &format!("source zsh/env.zsh; source zsh/rc.zsh; {script}"),
         ])
         .current_dir(root)
-        .env("HOME", root)
+        .home(root)
         .env("PATH", "/usr/bin:/bin")
         .env_remove("TERM_PROGRAM");
     if let Some(terminal) = terminal {
@@ -215,7 +215,7 @@ source "$CONF/use.zsh"
 fn paths_fixture(late: &str, use_file: &str) -> tempfile::TempDir {
     tree_pairs(&[
         (
-            "config/zsh/build.toml",
+            "config.toml",
             "output = \".cache/build\"\nambient = [\"HOME\"]\n\n[[target]]\nname = \"zshrc\"\nsource = \"zsh/rc.zsh\"\nenv = [\"zsh/env.zsh\"]\n\n[defer]\nfiles = [\"zsh/late.zsh\"]\n",
         ),
         ("zsh/env.zsh", "export CONF=\"$HOME/zsh\"\n"),
@@ -347,4 +347,65 @@ fn a_statement_parsed_when_it_runs_stops_its_file_on_an_error_as_in_the_sources(
             "text {terminal:?}"
         );
     }
+}
+
+#[test]
+fn an_alias_left_unexpanded_in_a_loop_the_build_cannot_unroll_is_reported() {
+    let root = paths_fixture(
+        "alias late='print -r -- LATE'\n",
+        "alias piped='ls -l | wc -l'\nfor file in \"$CONF/part.zsh\"; do\n  source $file\n  piped\n  exit\ndone\n",
+    );
+    fs::write(root.path().join("zsh/part.zsh"), "part=1\n").unwrap();
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(
+        built.stderr.contains(
+            "zsh/use.zsh:4: alias piped: value is not one command of plain words; not expanded"
+        ),
+        "{built:?}"
+    );
+}
+
+#[test]
+fn aliases_set_by_a_function_defined_in_code_that_never_runs_stay_known() {
+    for use_file in [
+        "alias lx='ls -x'\nnever=\nif [[ -n $never ]]; then\n  drop() { unalias lx }\nfi\ndrop 2>/dev/null\nf_lx() { lx }\n",
+        "alias lx='ls -x'\nsource \"$CONF/early.zsh\"\ndrop 2>/dev/null\nf_lx() { lx }\n",
+    ] {
+        let root = paths_fixture("alias late='print -r -- LATE'\n", use_file);
+        fs::write(
+            root.path().join("zsh/early.zsh"),
+            "return\ndrop() { unalias lx }\n",
+        )
+        .unwrap();
+        let built = build(root.path());
+        assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+        let text = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+        assert!(text.contains("\nf_lx() { ls -x }"), "{text}");
+        assert_eq!(
+            shell(root.path(), true, None, DUMP),
+            shell(root.path(), false, None, DUMP)
+        );
+    }
+}
+
+#[test]
+fn an_alias_set_before_a_return_that_never_runs_stays_known() {
+    let root = paths_fixture(
+        "alias late='print -r -- LATE'\n",
+        "alias lx='ls -x'\nsource \"$CONF/exits.zsh\"\nf_lx() { lx }\n",
+    );
+    fs::write(
+        root.path().join("zsh/exits.zsh"),
+        "return\nalias lx='ls -1'; return\n",
+    )
+    .unwrap();
+    let built = build(root.path());
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let text = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert!(text.contains("\nf_lx() { ls -x }"), "{text}");
+    assert_eq!(
+        shell(root.path(), true, None, DUMP),
+        shell(root.path(), false, None, DUMP)
+    );
 }

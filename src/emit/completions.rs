@@ -65,13 +65,15 @@ impl Completions {
             if current.as_deref() == Some(text.as_str()) {
                 continue;
             }
-            changes.bindings |= current
-                .as_deref()
-                .is_none_or(|current| current.lines().next() != text.lines().next());
+            changes.bindings |= rebinds(current.as_deref(), text);
             changes.updated.push((path, text));
         }
         changes
     }
+}
+
+pub(crate) fn rebinds(current: Option<&str>, text: &str) -> bool {
+    current.is_none_or(|current| current.lines().next() != text.lines().next())
 }
 
 #[cfg(test)]

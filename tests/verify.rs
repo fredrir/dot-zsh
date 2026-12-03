@@ -33,12 +33,12 @@ const INIT: &str = "#!/bin/sh\ncase $1 in\n  --zsh) printf 'init_fn() { print -r
 fn fixture() -> tempfile::TempDir {
     let root = tree_pairs(&[
         (
-            "config/zsh/build.toml",
+            "config.toml",
             "output = \".cache/build\"\nambient = [\"HOME\"]\n\n[[target]]\nname = \"zshrc\"\nsource = \"zsh/rc.zsh\"\nenv = [\"zsh/env.zsh\"]\n\n[defer]\nfiles = [\"zsh/late.zsh\"]\n\n[fold]\ncommands = [\"init --zsh\", \"init --frames\"]\n",
         ),
         (
             "zsh/env.zsh",
-            "export CONF=\"$HOME/zsh\"\nexport DOTFILES_ZSH_CACHE=\"$HOME/.cache/zsh\"\n",
+            "export CONF=\"$HOME/zsh\"\nexport XDG_CACHE_HOME=\"$HOME/.cache\"\n",
         ),
         ("zsh/rc.zsh", RC),
         ("zsh/utils.zsh", UTILS),
@@ -60,15 +60,14 @@ fn dot_zsh(root: &Path, args: &[&str]) -> Ran {
 
 fn in_terminal(root: &Path, args: &[&str], terminal: Option<&str>) -> Ran {
     let command = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
-        .arg("--root")
-        .arg(root)
+        .arg("--config")
+        .arg(root.join("config.toml"))
         .args(args)
-        .env("HOME", root)
+        .home(root)
         .env(
             "PATH",
             format!("{}:/usr/bin:/bin", root.join("bin").display()),
         )
-        .env_remove("ZDOTDIR")
         .env_remove("TERM_PROGRAM");
     match terminal {
         Some(terminal) => command.env("TERM_PROGRAM", terminal).run(),
@@ -116,6 +115,55 @@ fn an_alias_the_build_expands_in_a_function_matches() {
     fs::write(&rc, text).unwrap();
     assert!(dot_zsh(root.path(), &[]).success());
     assert!(bundle(root.path()).contains("lsl() { ls -F -l \"$@\" }"));
+    let verified = dot_zsh(root.path(), &["verify"]);
+    assert!(verified.success(), "{verified:?}");
+    assert_eq!(verified.stdout, "bundle matches sources\n");
+}
+
+#[test]
+fn verify_starts_from_a_zdotdir_the_zshenv_sets_without_exporting_it() {
+    let home = tree_pairs(&[
+        (".zshenv", "ZDOTDIR=$HOME/zdot\n"),
+        (
+            "zdot/.zshrc",
+            "# dot-zsh: omit\nif [[ -z $DOT_ZSH_SKIP && -r ~/.cache/dot-zsh/zshrc.zsh ]]; then\n  source ~/.cache/dot-zsh/zshrc.zsh\n  return\nfi\ngreet() { print -r -- hello }\n",
+        ),
+    ]);
+    let run = |args: &[&str]| {
+        Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
+            .args(args)
+            .home(home.path())
+            .env_remove("ZDOTDIR")
+            .env("PATH", "/usr/bin:/bin")
+            .run()
+    };
+    let built = run(&[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let verified = run(&["verify"]);
+    assert!(verified.success(), "{verified:?}");
+    assert_eq!(verified.stdout, "bundle matches sources\n");
+}
+
+#[test]
+fn deferred_code_without_the_shipped_helpers_matches_its_sources() {
+    let root = fixture();
+    let utils = include_str!("fixtures/utils.zsh");
+    fs::write(root.path().join("zsh/utils.zsh"), utils).unwrap();
+    let rc = root.path().join("zsh/rc.zsh");
+    let text = fs::read_to_string(&rc)
+        .unwrap()
+        .replace("add_path \"$HOME/bin\"\n", "path=(\"$HOME/bin\" $path)\n");
+    fs::write(&rc, text).unwrap();
+    let built = dot_zsh(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    assert!(built.stdout.contains("  1 deferred"), "{built:?}");
+    let text = bundle(root.path());
+    assert!(
+        text.contains("_dot_zsh_defer '__dz_defer_1; unfunction __dz_defer_1'"),
+        "{text}"
+    );
+    assert!(text.contains("\n_dot_zsh_defer() {"), "{text}");
+    assert!(!text.contains("\ndefer() {"), "{text}");
     let verified = dot_zsh(root.path(), &["verify"]);
     assert!(verified.success(), "{verified:?}");
     assert_eq!(verified.stdout, "bundle matches sources\n");
@@ -265,4 +313,122 @@ fn stale_wordcode_stops_verify_before_a_shell_recompiles_it() {
         verified.stderr
     );
     assert_eq!(fs::read(&wordcode).unwrap(), compiled);
+}
+
+#[test]
+fn verify_passes_the_listed_variables_and_ignores_the_listed_parameters() {
+    let root = fixture();
+    append(
+        &root.path().join("zsh/rc.zsh"),
+        "[[ -n $PASSED_ON ]] && shell_pid=$$\n",
+    );
+    let built = dot_zsh(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let verify = || {
+        Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
+            .arg("--config")
+            .arg(root.path().join("config.toml"))
+            .arg("verify")
+            .home(root.path())
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.path().join("bin").display()),
+            )
+            .env_remove("TERM_PROGRAM")
+            .env("PASSED_ON", "1")
+            .run()
+    };
+    let withheld = verify();
+    assert_eq!(withheld.stdout, "bundle matches sources\n", "{withheld:?}");
+
+    let config = root.path().join("config.toml");
+    append(&config, "\n[verify]\nenv = [\"PASSED_*\"]\n");
+    let passed = verify();
+    assert_eq!(passed.code(), Some(1), "{passed:?}");
+    assert!(
+        passed
+            .stdout
+            .starts_with("parameters\n  shell_pid  bundle: "),
+        "{passed:?}"
+    );
+
+    append(&config, "ignore = [\"shell_*\"]\n");
+    let ignored = verify();
+    assert_eq!(ignored.stdout, "bundle matches sources\n", "{ignored:?}");
+}
+
+#[test]
+fn completion_dumps_stay_in_the_scratch_dir() {
+    let root = fixture();
+    append(
+        &root.path().join("zsh/rc.zsh"),
+        "autoload -Uz compinit\ncompinit\nZSH_COMPDUMP=${ZSH_COMPDUMP:-$HOME/.zcompdump-omz}\ncompinit -d $ZSH_COMPDUMP\n",
+    );
+    let built = dot_zsh(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let verified = dot_zsh(root.path(), &["verify"]);
+    assert_eq!(verified.stdout, "bundle matches sources\n", "{verified:?}");
+    let dumps: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with(".zcompdump"))
+        .collect();
+    assert_eq!(dumps, Vec::<std::ffi::OsString>::new());
+}
+
+#[test]
+fn startup_files_that_read_zdotdir_find_the_users() {
+    let root = fixture();
+    let zdotdir = root.path().join("zdot");
+    fs::create_dir_all(&zdotdir).unwrap();
+    fs::rename(root.path().join(".zshrc"), zdotdir.join(".zshrc")).unwrap();
+    fs::write(zdotdir.join("aliases.zsh"), "alias zz='print zz'\n").unwrap();
+    append(
+        &root.path().join("zsh/env.zsh"),
+        "export ZDOTDIR=$HOME/zdot\n",
+    );
+    append(
+        &root.path().join("zsh/rc.zsh"),
+        "source \"$ZDOTDIR/aliases.zsh\"\n",
+    );
+    let run = |args: &[&str]| {
+        Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
+            .arg("--config")
+            .arg(root.path().join("config.toml"))
+            .args(args)
+            .home(root.path())
+            .env("ZDOTDIR", &zdotdir)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.path().join("bin").display()),
+            )
+            .run()
+    };
+    let built = run(&[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    assert!(bundle(root.path()).contains("alias zz='print zz'"));
+    let verified = run(&["verify"]);
+    assert_eq!(verified.stdout, "bundle matches sources\n", "{verified:?}");
+}
+
+#[test]
+fn a_zshenv_that_sets_zdotdir_starts_both_shells_from_there() {
+    let root = built();
+    let zdotdir = root.path().join("zdot");
+    fs::create_dir_all(&zdotdir).unwrap();
+    fs::rename(root.path().join(".zshrc"), zdotdir.join(".zshrc")).unwrap();
+    append(&root.path().join(".zshenv"), "export ZDOTDIR=$HOME/zdot\n");
+    let verified = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
+        .arg("--config")
+        .arg(root.path().join("config.toml"))
+        .arg("verify")
+        .home(root.path())
+        .env("ZDOTDIR", &zdotdir)
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", root.path().join("bin").display()),
+        )
+        .env_remove("TERM_PROGRAM")
+        .run();
+    assert_eq!(verified.stdout, "bundle matches sources\n", "{verified:?}");
 }

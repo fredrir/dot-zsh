@@ -5,21 +5,30 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::cache::{self, Cache, Key, Outcome};
+use super::env::{Inherited, Vars};
+use crate::diag::Result;
 use crate::eval::state::State;
 
 pub(crate) struct Folder {
     allowed: Vec<Vec<String>>,
     timeout: Duration,
-    runs: BTreeMap<Vec<String>, Outcome>,
+    runs: BTreeMap<(Vec<String>, Vars), Outcome>,
+    pub inherited: Inherited,
     pub cache: Cache,
 }
 
 impl Folder {
-    pub(crate) fn new(allowed: Vec<Vec<String>>, timeout: Duration, cache: Cache) -> Self {
+    pub(crate) fn new(
+        allowed: Vec<Vec<String>>,
+        timeout: Duration,
+        cache: Cache,
+        inherited: Inherited,
+    ) -> Self {
         Self {
             allowed,
             timeout,
             runs: BTreeMap::new(),
+            inherited,
             cache,
         }
     }
@@ -41,37 +50,40 @@ impl Folder {
         self.allows(argv) && matches!(state.command(&argv[0]), Some(Some(_)))
     }
 
-    pub(crate) fn run(&mut self, argv: &[String], state: &State) -> Outcome {
+    pub(crate) fn run(&mut self, argv: &[String], state: &State) -> Result<Outcome> {
         self.output(argv, state, self.allows(argv))
     }
 
-    pub(crate) fn run_cached(&mut self, argv: &[String], state: &State) -> Outcome {
+    pub(crate) fn run_cached(&mut self, argv: &[String], state: &State) -> Result<Outcome> {
         self.output(argv, state, true)
     }
 
-    fn output(&mut self, argv: &[String], state: &State, keep: bool) -> Outcome {
-        if let Some(previous) = self.runs.get(argv) {
-            return previous.clone();
+    fn output(&mut self, argv: &[String], state: &State, keep: bool) -> Result<Outcome> {
+        let env = self.inherited.command(state);
+        let run = (argv.to_vec(), env);
+        if let Some(previous) = self.runs.get(&run) {
+            return Ok(previous.clone());
         }
-        let result = self.execute(argv, state, keep);
-        self.runs.insert(argv.to_vec(), result.clone());
-        result
+        let result = self.execute(argv, state, &run.1, keep)?;
+        self.runs.insert(run, result.clone());
+        Ok(result)
     }
 
-    fn execute(&mut self, argv: &[String], state: &State, keep: bool) -> Outcome {
+    fn execute(
+        &mut self,
+        argv: &[String],
+        state: &State,
+        env: &Vars,
+        keep: bool,
+    ) -> Result<Outcome> {
         let program = match state.command(&argv[0]) {
             Some(Some(program)) => program,
-            Some(None) => return Err(format!("{}: not found", argv[0])),
-            None => return Err(format!("{}: search path unknown", argv[0])),
+            Some(None) => return Ok(Err(format!("{}: not found", argv[0]))),
+            None => return Ok(Err(format!("{}: search path unknown", argv[0]))),
         };
-        let path = state
-            .path()
-            .and_then(|path| std::env::join_paths(path).ok());
-        let key = keep
-            .then(|| Key::new(argv, &program, path.as_deref()))
-            .flatten();
+        let key = keep.then(|| Key::new(argv, &program, env)).flatten();
         let timeout = self.timeout;
         self.cache
-            .get_or_run(key, || cache::run(argv, &program, path.as_deref(), timeout))
+            .get_or_run(key, || cache::run(argv, &program, env, timeout))
     }
 }

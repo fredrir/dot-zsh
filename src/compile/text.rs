@@ -7,10 +7,9 @@ use crate::syntax::{Command, List, Program, Simple, Try};
 
 use super::ledger::{ANY, Namespace};
 use super::{Compiler, Cx, Mode, RESUME, block, rules};
-use crate::diag::{Diagnostic, ParseError};
+use crate::diag::Diagnostic;
 use crate::eval::alias;
 use crate::eval::expand::{self, Mode as Expand};
-use crate::exec::probe;
 use crate::syntax::edits::Edits;
 use crate::syntax::scan::{self, ZeroForm, ZeroRef};
 use crate::syntax::script::{self, Script};
@@ -216,8 +215,7 @@ impl Compiler {
             text: value,
             program,
             ..
-        } = self
-            .parse_generated(&output)
+        } = Script::parse(output)
             .ok()
             .filter(|script| !script.program.lists.is_empty())?;
         let top = walk::top_level_text(&program.lists);
@@ -238,13 +236,6 @@ impl Compiler {
         }
         self.sticky.emulation_changed |= walk::changes_emulation_in(&program.lists, true);
         Some((statement, value, program))
-    }
-
-    pub(super) fn parse_generated(&mut self, text: &str) -> Result<Script, ParseError> {
-        Script::parse_generated(text, |respelled| match self.inputs.zsh() {
-            Some(zsh) => probe::same_code(zsh, text, respelled, &mut self.folder.cache),
-            None => false,
-        })
     }
 
     fn parse_options_changed(&self) -> bool {
@@ -296,11 +287,17 @@ impl Compiler {
             return None;
         }
         match self.folder.run(&argv, &self.progress.state) {
-            Ok(output) => Some(output.trim_end_matches('\n').to_string()),
-            Err(failure) => {
+            Ok(Ok(output)) => Some(output.trim_end_matches('\n').to_string()),
+            Ok(Err(failure)) => {
                 self.progress
                     .diagnostics
                     .warn(Diagnostic::FoldFailed(failure));
+                None
+            }
+            Err(error) => {
+                self.progress
+                    .diagnostics
+                    .warn(Diagnostic::FoldFailed(error.to_string()));
                 None
             }
         }

@@ -22,11 +22,14 @@ impl Compiler {
             return (None, false);
         }
         let words = walk::words(simple);
-        let name =
-            expand::scalar(&words[0], &self.progress.state).unwrap_or_else(|| words[0].clone());
+        let invoked = walk::invoked(&words);
+        let Some(first) = invoked.first() else {
+            return (None, false);
+        };
+        let name = expand::scalar(first, &self.progress.state).unwrap_or_else(|| first.clone());
         let rewrite = rewrite && simple.assigns.is_empty() && simple.redirects.is_empty();
-        let args = &words[1..];
-        let aliases_applied = self.alias_call(&name, args);
+        let args = &invoked[1..];
+        let aliases_applied = invoked.len() == words.len() && self.alias_call(&name, args);
         self.record_command(&name, args, aliases_applied);
         let in_function = cx.mode == Mode::Function || self.progress.state.in_function();
         self.sticky.emulation_changed |= walk::sets_emulation(simple, in_function);
@@ -57,11 +60,11 @@ impl Compiler {
             }
             Some(Known::Eval) => rules::eval(self, simple, args, rewrite, cx),
             Some(Known::Emulate) if cx.scope.startup => {
-                self.sticky.refusals.push(Declined::Emulate);
+                self.progress.refusals.push(Declined::Emulate);
                 (None, false)
             }
             Some(Known::Command) if args.first().is_some_and(|arg| arg == "rm") => {
-                (rules::remove(&words, rewrite), false)
+                (rules::remove(invoked, rewrite), false)
             }
             Some(command @ (Known::Alias | Known::Unalias | Known::Disable | Known::Enable)) => {
                 self.alias_command(command, args);
@@ -143,8 +146,22 @@ impl Compiler {
         let global = flags.contains('g') || command == Known::Export;
         let local = command == Known::Local || (self.progress.state.in_function() && !global);
         let array = flags.contains('a') || flags.contains('A');
+        let exported = match command {
+            Known::Export => Some(true),
+            _ => args
+                .iter()
+                .rev()
+                .find_map(|arg| match arg.split_at_checked(1) {
+                    Some(("-", flags)) if flags.contains('x') => Some(true),
+                    Some(("+", flags)) if flags.contains('x') => Some(false),
+                    _ => None,
+                }),
+        };
         for assign in &simple.assigns {
             self.assign(assign, local);
+            if let Some(exported) = exported {
+                self.progress.state.export(assign.name.text(), exported);
+            }
         }
         for arg in args.iter().filter(|arg| !arg.starts_with(['-', '+'])) {
             match arg.split_once('=') {
@@ -177,11 +194,15 @@ impl Compiler {
                 }
                 None => {}
             }
+            if let Some(exported) = exported {
+                let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+                self.progress.state.export(name, exported);
+            }
         }
     }
 
     fn assign(&mut self, assign: &Assign, local: bool) {
-        let name = assign.state_name();
+        let name = assign.name.text();
         self.record_assignment(assign, local);
         if local {
             self.progress.state.declare_local(name);

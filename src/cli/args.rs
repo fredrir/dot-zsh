@@ -13,8 +13,8 @@ pub(crate) struct Cli {
     #[arg(short = 'n', long)]
     pub dry_run: bool,
 
-    #[arg(long, global = true, value_hint = ValueHint::DirPath)]
-    pub root: Option<PathBuf>,
+    #[arg(long, global = true, value_name = "FILE", value_hint = ValueHint::FilePath)]
+    pub config: Option<PathBuf>,
 
     #[arg(long)]
     pub json: bool,

@@ -1,6 +1,6 @@
 use std::ops::{Range, RangeInclusive};
 
-use crate::syntax::{If, List, Logic, Program, same_structure};
+use crate::syntax::{If, List, Logic, Program};
 
 use super::truth::Decide;
 use super::{Compiler, Cx};
@@ -88,7 +88,6 @@ impl Compiler {
         edits: &mut Edits,
         cx: &Cx,
     ) -> (Option<String>, bool) {
-        let last = lines.map_or(0, |lines| *lines.end());
         let owned = lines.is_some();
         let conds = std::iter::once(&node.cond).chain(node.elif.iter().map(|(cond, _)| cond));
         for cond in conds {
@@ -100,9 +99,9 @@ impl Compiler {
         if let Some(body) = &node.else_ {
             arms.push((None, body));
         }
-        let kept = lines
-            .filter(|_| cx.eliminates())
-            .and_then(|lines| self.kept_arm(script, &arms, *lines.end(), cx));
+        let kept = (owned && cx.eliminates())
+            .then(|| self.kept_arm(script, &arms, cx))
+            .flatten();
         let mut exits = Vec::new();
         let mut decided = false;
         for (cond, body) in &arms {
@@ -113,11 +112,11 @@ impl Compiler {
             };
             if decided || taken == Some(false) {
                 if kept.is_none() {
-                    self.dead_arm(script, body, last, owned, edits, cx);
+                    self.dead_arm(script, body, owned, edits, cx);
                 }
                 continue;
             }
-            if !self.lists(script, &body.lists, last, owned, edits, cx) {
+            if !self.lists(script, &body.lists, owned, edits, cx) {
                 exits.push(self.progress.state.clone());
             }
             decided |= taken == Some(true);
@@ -150,7 +149,7 @@ impl Compiler {
             for (index, (_, body)) in arms.iter().enumerate() {
                 if kept.index != Some(index) {
                     self.progress.state = saved.clone();
-                    self.dead_arm(script, body, last, owned, edits, cx);
+                    self.dead_arm(script, body, owned, edits, cx);
                 }
             }
             self.progress.state = after;
@@ -165,21 +164,19 @@ impl Compiler {
         &mut self,
         script: &Script,
         body: &Program,
-        last: usize,
         owned: bool,
         edits: &mut Edits,
         cx: &Cx,
     ) {
-        let mark = self.progress.mark_dead_arm();
-        self.lists(script, &body.lists, last, owned, edits, &cx.in_dead_arm());
-        self.progress.rewind_dead_arm(mark);
+        let effects = self.progress.effects();
+        self.lists(script, &body.lists, owned, edits, &cx.in_dead_code());
+        self.progress.undo_effects(effects);
     }
 
     fn kept_arm(
         &self,
         script: &Script,
         arms: &[(Option<&Program>, &Program)],
-        last: usize,
         cx: &Cx,
     ) -> Option<Kept> {
         let mut index = None;
@@ -195,7 +192,7 @@ impl Compiler {
             None => None,
             Some(position) => {
                 let lists = &arms[position].1.lists;
-                let segments = script.segments(lists, last);
+                let segments = script.segments(lists);
                 let owned: Vec<&Segment> = segments.iter().flatten().collect();
                 let (first, end) = (owned.first()?, owned.last()?);
                 if owned.len() != segments.len() {
@@ -238,20 +235,26 @@ impl Compiler {
         };
         let range = script.byte_range(lines);
         let text = &script.text[range.clone()];
+        let Some(split) = rest
+            .start
+            .checked_sub(range.start)
+            .filter(|split| *split <= text.len())
+        else {
+            return;
+        };
+        let line = *lines.start() + text[..split].matches('\n').count();
         let command = List {
             sublist: (**rest).clone(),
             background: list.background,
             disown: list.disown,
-        };
-        let Some(split) = test_end(text, list, &command) else {
-            return;
+            span: rest.start..list.span.end,
+            line,
         };
         if walk::reads_status(&command) {
             return;
         }
         let start = range.start + split;
         if edits.len() == before {
-            let line = *lines.start() + text[..split].matches('\n').count();
             let commands = std::slice::from_ref(&command);
             self.text_layer(script, start..range.end, line, commands, edits, cx);
         }
@@ -263,32 +266,6 @@ struct Kept {
     index: Option<usize>,
     body: Option<Range<usize>>,
     returns: usize,
-}
-
-fn test_end(text: &str, list: &List, command: &List) -> Option<usize> {
-    let mut test = list.clone();
-    test.sublist.next = None;
-    let reparses = |source: &str, expected: &List| {
-        script::parse(source).is_ok_and(
-            |program| matches!(program.lists.as_slice(), [only] if same_structure(only, expected)),
-        )
-    };
-    let split = text
-        .match_indices("&&")
-        .chain(text.match_indices("||"))
-        .map(|(at, _)| at + 2)
-        .find(|&at| reparses(&text[..at - 2], &test) && reparses(&text[at..], command))?;
-    let mut rest = &text[split..];
-    loop {
-        let trimmed = rest
-            .trim_start_matches([' ', '\t', '\n'])
-            .trim_start_matches("\\\n");
-        if trimmed.len() == rest.len() {
-            break;
-        }
-        rest = trimmed;
-    }
-    Some(text.len() - rest.len())
 }
 
 fn drop_code(

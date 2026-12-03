@@ -1,26 +1,19 @@
-//! dot-zsh's own syntax tree, built from the parser's tree by `zshrs::lower`.
+//! dot-zsh's own syntax tree, built from the parser's tree by `shucked::parse`.
 
-use super::zshrs::{self, Fingerprint};
+use std::ops::Range;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Word {
     text: String,
-    spelling: Option<Box<str>>,
 }
 
 impl Word {
-    pub(super) fn new(text: String, spelling: String) -> Self {
-        let spelling = (spelling != text).then(|| spelling.into_boxed_str());
-        Self { text, spelling }
+    pub(super) fn new(text: impl Into<String>) -> Self {
+        Self { text: text.into() }
     }
 
     pub(crate) fn text(&self) -> &str {
         &self.text
-    }
-
-    // the parser's own spelling: comparisons use it so they agree with the parser
-    pub(super) fn spelling(&self) -> &str {
-        self.spelling.as_deref().unwrap_or(&self.text)
     }
 }
 
@@ -34,6 +27,8 @@ pub(crate) struct List {
     pub sublist: Sublist,
     pub background: bool,
     pub disown: bool,
+    pub span: Range<usize>,
+    pub line: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +37,7 @@ pub(crate) struct Sublist {
     pub next: Option<(Logic, Box<Sublist>)>,
     pub negated: bool,
     pub coproc: bool,
+    pub start: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +50,6 @@ pub(crate) enum Logic {
 pub(crate) struct Pipe {
     pub command: Command,
     pub next: Option<Box<Pipe>>,
-    pub line: usize,
     pub stderr: bool,
 }
 
@@ -90,13 +85,6 @@ pub(crate) struct Assign {
     pub append: bool,
 }
 
-impl Assign {
-    // state keys have always used the parser's spelling, subscript tokens included
-    pub(crate) fn state_name(&self) -> &str {
-        self.name.spelling()
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) enum Value {
     Scalar(Word),
@@ -129,8 +117,6 @@ pub(crate) enum RedirectKind {
     ErrClobber,
     ErrAppend,
     ErrAppendClobber,
-    InPipe,
-    OutPipe,
 }
 
 #[derive(Debug, Clone)]
@@ -142,17 +128,10 @@ pub(crate) struct Heredoc {
 
 #[derive(Debug, Clone)]
 pub(crate) struct For {
-    pub var: Word,
+    pub vars: Vec<Word>,
     pub list: ForList,
     pub body: Program,
     pub select: bool,
-}
-
-impl For {
-    // see Assign::state_name
-    pub(crate) fn state_name(&self) -> &str {
-        self.var.spelling()
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -208,8 +187,6 @@ pub(crate) struct Function {
     pub names: Vec<Word>,
     pub arguments: Option<Vec<Word>>,
     pub body: Program,
-    pub tracing: bool,
-    pub source: Option<Word>,
 }
 
 impl Function {
@@ -217,8 +194,8 @@ impl Function {
         self.arguments.is_some()
     }
 
-    pub(crate) fn fingerprint(&self) -> Fingerprint {
-        zshrs::body_fingerprint(&self.body)
+    pub(crate) fn fingerprint(&self) -> u64 {
+        fingerprint(&self.body.lists)
     }
 }
 
@@ -230,6 +207,7 @@ pub(crate) enum Cond {
     Unary(Word, Word),
     Binary(Word, Word, Word),
     Regex(Word, Word),
+    Module(Word, Vec<Word>),
 }
 
 #[derive(Debug, Clone)]
@@ -245,297 +223,348 @@ impl List {
                 pipe: Pipe {
                     command,
                     next: None,
-                    line: 0,
                     stderr: false,
                 },
                 next: None,
                 negated: false,
                 coproc: false,
+                start: 0,
             },
             background: false,
             disown: false,
+            span: 0..0,
+            line: 0,
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Compare {
-    Structure,
+    Words,
     Shape,
-    Exact,
 }
 
-trait Same {
-    fn same(&self, other: &Self, compare: Compare) -> bool;
+// a canonical text of the parts two trees are compared on: spans, lines and comments are left out
+struct Encoder {
+    out: String,
+    compare: Compare,
 }
 
-fn all<T: Same>(left: &[T], right: &[T], compare: Compare) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(left, right)| left.same(right, compare))
-}
-
-fn both<T: Same>(left: Option<&T>, right: Option<&T>, compare: Compare) -> bool {
-    match (left, right) {
-        (None, None) => true,
-        (Some(left), Some(right)) => left.same(right, compare),
-        _ => false,
+impl Encoder {
+    fn encode(compare: Compare, write: impl FnOnce(&mut Self)) -> String {
+        let mut encoder = Self {
+            out: String::new(),
+            compare,
+        };
+        write(&mut encoder);
+        encoder.out
     }
-}
 
-impl<T: Same> Same for Box<T> {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        (**self).same(other, compare)
+    fn tag(&mut self, tag: &str) {
+        self.out.push_str(tag);
+        self.out.push(' ');
     }
-}
 
-impl Same for Word {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        match compare {
-            Compare::Shape => true,
-            Compare::Structure => zshrs::same_spelling(self.spelling(), other.spelling()),
-            Compare::Exact => self.spelling() == other.spelling(),
+    fn flag(&mut self, value: bool) {
+        self.out.push(if value { '1' } else { '0' });
+    }
+
+    fn count(&mut self, count: usize) {
+        self.out.push_str(&count.to_string());
+        self.out.push(':');
+    }
+
+    fn word(&mut self, word: &Word) {
+        if self.compare == Compare::Words {
+            self.count(word.text.len());
+            self.out.push_str(&word.text);
+        }
+        self.out.push('w');
+    }
+
+    fn words(&mut self, words: &[Word]) {
+        self.count(words.len());
+        for word in words {
+            self.word(word);
+        }
+    }
+
+    fn program(&mut self, program: &Program) {
+        self.lists(&program.lists);
+    }
+
+    fn lists(&mut self, lists: &[List]) {
+        self.count(lists.len());
+        for list in lists {
+            self.sublist(&list.sublist);
+            self.flag(list.background);
+            self.flag(list.disown);
+        }
+    }
+
+    fn sublist(&mut self, sublist: &Sublist) {
+        self.tag("sublist");
+        self.pipe(&sublist.pipe);
+        self.flag(sublist.negated);
+        self.flag(sublist.coproc);
+        match &sublist.next {
+            None => self.tag("end"),
+            Some((logic, next)) => {
+                match (self.compare, logic) {
+                    (Compare::Shape, _) => self.tag("then"),
+                    (Compare::Words, Logic::And) => self.tag("and"),
+                    (Compare::Words, Logic::Or) => self.tag("or"),
+                }
+                self.sublist(next);
+            }
+        }
+    }
+
+    fn pipe(&mut self, pipe: &Pipe) {
+        self.command(&pipe.command);
+        self.flag(pipe.stderr);
+        match &pipe.next {
+            None => self.tag("end"),
+            Some(next) => {
+                self.tag("pipe");
+                self.pipe(next);
+            }
+        }
+    }
+
+    fn command(&mut self, command: &Command) {
+        match command {
+            Command::Simple(simple) => self.simple(simple),
+            Command::Subshell(body) => {
+                self.tag("subshell");
+                self.program(body);
+            }
+            Command::Group(body) => {
+                self.tag("group");
+                self.program(body);
+            }
+            Command::For(node) => self.for_loop(node),
+            Command::Case(node) => {
+                self.tag("case");
+                self.word(&node.word);
+                self.count(node.arms.len());
+                for arm in &node.arms {
+                    self.words(&arm.patterns);
+                    self.program(&arm.body);
+                    if self.compare == Compare::Words {
+                        self.tag(match arm.end {
+                            ArmEnd::Break => "break",
+                            ArmEnd::FallThrough => "fall",
+                            ArmEnd::TestNext => "next",
+                        });
+                    }
+                }
+            }
+            Command::If(node) => {
+                self.tag("if");
+                self.program(&node.cond);
+                self.program(&node.then);
+                self.count(node.elif.len());
+                for (cond, body) in &node.elif {
+                    self.program(cond);
+                    self.program(body);
+                }
+                match &node.else_ {
+                    None => self.tag("fi"),
+                    Some(body) => {
+                        self.tag("else");
+                        self.program(body);
+                    }
+                }
+            }
+            Command::While(node) => {
+                self.tag(if node.until { "until" } else { "while" });
+                self.program(&node.cond);
+                self.program(&node.body);
+            }
+            Command::Repeat(node) => {
+                self.tag("repeat");
+                self.word(&node.count);
+                self.program(&node.body);
+            }
+            Command::Function(node) => {
+                match &node.arguments {
+                    Some(arguments) => {
+                        self.tag("anonymous");
+                        self.words(arguments);
+                    }
+                    None => {
+                        self.tag("function");
+                        self.words(&node.names);
+                    }
+                }
+                self.program(&node.body);
+            }
+            Command::Time(timed) => {
+                self.tag("time");
+                match timed {
+                    None => self.tag("none"),
+                    Some(sublist) => self.sublist(sublist),
+                }
+            }
+            Command::Cond(cond) => {
+                self.tag("cond");
+                self.cond(cond);
+            }
+            Command::Arith(expr) => {
+                self.tag("arith");
+                self.word(expr);
+            }
+            Command::Try(node) => {
+                self.tag("try");
+                self.program(&node.body);
+                self.program(&node.always);
+            }
+            Command::Redirected(inner, redirects) => {
+                self.tag("redirected");
+                self.command(inner);
+                self.redirects(redirects);
+            }
+        }
+    }
+
+    fn simple(&mut self, simple: &Simple) {
+        self.tag("simple");
+        self.count(simple.assigns.len());
+        for assign in &simple.assigns {
+            self.word(&assign.name);
+            self.flag(assign.append);
+            match &assign.value {
+                Value::Scalar(value) => {
+                    self.tag("scalar");
+                    self.word(value);
+                }
+                Value::Array(values) => {
+                    self.tag("array");
+                    self.words(values);
+                }
+            }
+        }
+        if self.compare == Compare::Words {
+            self.words(&simple.words);
+        }
+        self.redirects(&simple.redirects);
+    }
+
+    fn redirects(&mut self, redirects: &[Redirect]) {
+        self.count(redirects.len());
+        for redirect in redirects {
+            if self.compare == Compare::Words {
+                self.tag(&format!("{:?}", redirect.kind));
+            }
+            self.count(usize::try_from(redirect.fd).unwrap_or(usize::MAX));
+            self.word(&redirect.target);
+            match &redirect.heredoc {
+                None => self.tag("none"),
+                Some(heredoc) => {
+                    self.tag("heredoc");
+                    self.word(&heredoc.body);
+                    self.word(&heredoc.terminator);
+                    self.flag(heredoc.quoted);
+                }
+            }
+            match &redirect.variable {
+                None => self.tag("none"),
+                Some(variable) => self.word(variable),
+            }
+        }
+    }
+
+    fn for_loop(&mut self, node: &For) {
+        self.tag(if node.select { "select" } else { "for" });
+        self.words(&node.vars);
+        match &node.list {
+            ForList::Words(words) => {
+                self.tag("in");
+                self.words(words);
+            }
+            ForList::Arithmetic { init, cond, step } => {
+                self.tag("arithmetic");
+                self.word(init);
+                self.word(cond);
+                self.word(step);
+            }
+            ForList::Positional => self.tag("positional"),
+        }
+        self.program(&node.body);
+    }
+
+    fn cond(&mut self, cond: &Cond) {
+        match cond {
+            Cond::Not(inner) => {
+                self.tag("not");
+                self.cond(inner);
+            }
+            Cond::And(left, right) => {
+                self.tag("and");
+                self.cond(left);
+                self.cond(right);
+            }
+            Cond::Or(left, right) => {
+                self.tag("or");
+                self.cond(left);
+                self.cond(right);
+            }
+            Cond::Unary(operator, operand) => {
+                self.tag("unary");
+                self.word(operator);
+                self.word(operand);
+            }
+            Cond::Binary(left, operator, right) => {
+                self.tag("binary");
+                self.word(left);
+                self.word(operator);
+                self.word(right);
+            }
+            Cond::Regex(left, right) => {
+                self.tag("regex");
+                self.word(left);
+                self.word(right);
+            }
+            Cond::Module(name, operands) => {
+                self.tag("module");
+                self.word(name);
+                self.words(operands);
+            }
         }
     }
 }
 
-impl Same for Program {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        all(&self.lists, &other.lists, compare)
-    }
-}
-
-impl Same for List {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        self.sublist.same(&other.sublist, compare)
-            && self.background == other.background
-            && self.disown == other.disown
-    }
-}
-
-impl Same for Sublist {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        let next = match (&self.next, &other.next) {
-            (None, None) => true,
-            (Some((logic, left)), Some((other_logic, right))) => {
-                (compare == Compare::Shape || logic == other_logic) && left.same(right, compare)
-            }
-            _ => false,
-        };
-        next && self.pipe.same(&other.pipe, compare)
-            && self.negated == other.negated
-            && self.coproc == other.coproc
-    }
-}
-
-impl Same for Pipe {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        self.command.same(&other.command, compare)
-            && both(self.next.as_ref(), other.next.as_ref(), compare)
-            && self.stderr == other.stderr
-    }
-}
-
-impl Same for Command {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        match (self, other) {
-            (Command::Simple(left), Command::Simple(right)) => left.same(right, compare),
-            (Command::Subshell(left), Command::Subshell(right))
-            | (Command::Group(left), Command::Group(right)) => left.same(right, compare),
-            (Command::For(left), Command::For(right)) => left.same(right, compare),
-            (Command::Case(left), Command::Case(right)) => left.same(right, compare),
-            (Command::If(left), Command::If(right)) => left.same(right, compare),
-            (Command::While(left), Command::While(right)) => {
-                left.cond.same(&right.cond, compare)
-                    && left.body.same(&right.body, compare)
-                    && left.until == right.until
-            }
-            (Command::Repeat(left), Command::Repeat(right)) => {
-                left.count.same(&right.count, compare) && left.body.same(&right.body, compare)
-            }
-            (Command::Function(left), Command::Function(right)) => left.same(right, compare),
-            (Command::Time(left), Command::Time(right)) => {
-                both(left.as_ref(), right.as_ref(), compare)
-            }
-            (Command::Cond(left), Command::Cond(right)) => left.same(right, compare),
-            (Command::Arith(left), Command::Arith(right)) => left.same(right, compare),
-            (Command::Try(left), Command::Try(right)) => {
-                left.body.same(&right.body, compare) && left.always.same(&right.always, compare)
-            }
-            (
-                Command::Redirected(left, left_redirects),
-                Command::Redirected(right, right_redirects),
-            ) => left.same(right, compare) && all(left_redirects, right_redirects, compare),
-            _ => false,
-        }
-    }
-}
-
-impl Same for Simple {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        all(&self.assigns, &other.assigns, compare)
-            && (compare == Compare::Shape || all(&self.words, &other.words, compare))
-            && all(&self.redirects, &other.redirects, compare)
-    }
-}
-
-impl Same for Assign {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        let value = match (&self.value, &other.value) {
-            (Value::Scalar(left), Value::Scalar(right)) => left.same(right, compare),
-            (Value::Array(left), Value::Array(right)) => all(left, right, compare),
-            _ => false,
-        };
-        value && self.name.same(&other.name, compare) && self.append == other.append
-    }
-}
-
-impl Same for Redirect {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        let heredoc = match (&self.heredoc, &other.heredoc) {
-            (None, None) => true,
-            (Some(left), Some(right)) => {
-                left.body.same(&right.body, compare)
-                    && left.terminator.same(&right.terminator, compare)
-                    && left.quoted == right.quoted
-            }
-            _ => false,
-        };
-        heredoc
-            && (compare == Compare::Shape || self.kind == other.kind)
-            && self.fd == other.fd
-            && self.target.same(&other.target, compare)
-            && both(self.variable.as_ref(), other.variable.as_ref(), compare)
-    }
-}
-
-impl Same for For {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        let list = match (&self.list, &other.list) {
-            (ForList::Words(left), ForList::Words(right)) => all(left, right, compare),
-            (
-                ForList::Arithmetic { init, cond, step },
-                ForList::Arithmetic {
-                    init: other_init,
-                    cond: other_cond,
-                    step: other_step,
-                },
-            ) => {
-                init.same(other_init, compare)
-                    && cond.same(other_cond, compare)
-                    && step.same(other_step, compare)
-            }
-            (ForList::Positional, ForList::Positional) => true,
-            _ => false,
-        };
-        list && self.var.same(&other.var, compare)
-            && self.body.same(&other.body, compare)
-            && self.select == other.select
-    }
-}
-
-impl Same for Case {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        self.word.same(&other.word, compare) && all(&self.arms, &other.arms, compare)
-    }
-}
-
-impl Same for Arm {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        all(&self.patterns, &other.patterns, compare)
-            && self.body.same(&other.body, compare)
-            && (compare == Compare::Shape || self.end == other.end)
-    }
-}
-
-impl Same for If {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        let elif = self.elif.len() == other.elif.len()
-            && self.elif.iter().zip(&other.elif).all(|(left, right)| {
-                left.0.same(&right.0, compare) && left.1.same(&right.1, compare)
-            });
-        elif && self.cond.same(&other.cond, compare)
-            && self.then.same(&other.then, compare)
-            && both(self.else_.as_ref(), other.else_.as_ref(), compare)
-    }
-}
-
-impl Same for Function {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        let names = match (&self.arguments, &other.arguments) {
-            (Some(left), Some(right)) => all(left, right, compare),
-            (None, None) => all(&self.names, &other.names, compare),
-            _ => false,
-        };
-        let source =
-            compare == Compare::Shape || both(self.source.as_ref(), other.source.as_ref(), compare);
-        names && source && self.tracing == other.tracing && self.body.same(&other.body, compare)
-    }
-}
-
-impl Same for Cond {
-    fn same(&self, other: &Self, compare: Compare) -> bool {
-        match (self, other) {
-            (Cond::Not(left), Cond::Not(right)) => left.same(right, compare),
-            (Cond::And(left, left_next), Cond::And(right, right_next))
-            | (Cond::Or(left, left_next), Cond::Or(right, right_next)) => {
-                left.same(right, compare) && left_next.same(right_next, compare)
-            }
-            (Cond::Unary(left, left_operand), Cond::Unary(right, right_operand))
-            | (Cond::Regex(left, left_operand), Cond::Regex(right, right_operand)) => {
-                left.same(right, compare) && left_operand.same(right_operand, compare)
-            }
-            (
-                Cond::Binary(left, left_op, left_right),
-                Cond::Binary(right, right_op, right_right),
-            ) => {
-                left.same(right, compare)
-                    && left_op.same(right_op, compare)
-                    && left_right.same(right_right, compare)
-            }
-            _ => false,
-        }
-    }
-}
-
-pub(crate) fn same_structure(left: &List, right: &List) -> bool {
-    left.same(right, Compare::Structure)
-}
-
-pub(crate) fn same_lists(left: &[List], right: &[List]) -> bool {
-    all(left, right, Compare::Structure)
+pub(crate) fn fingerprint(lists: &[List]) -> u64 {
+    super::script::hash(&Encoder::encode(Compare::Words, |encoder| {
+        encoder.lists(lists);
+    }))
 }
 
 pub(crate) fn same_shape(left: &[List], right: &[List]) -> bool {
-    all(left, right, Compare::Shape)
+    let encode = |lists| Encoder::encode(Compare::Shape, |encoder| encoder.lists(lists));
+    encode(left) == encode(right)
 }
 
-pub(super) fn same_exactly(left: &Simple, right: &Simple) -> bool {
-    left.same(right, Compare::Exact)
+pub(super) fn same_simple(left: &Simple, right: &Simple) -> bool {
+    let encode = |simple| Encoder::encode(Compare::Words, |encoder| encoder.simple(simple));
+    encode(left) == encode(right)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Bodies {
-    Enter,
-    Skip,
-}
-
-pub(super) fn each_word<'a>(lists: &'a [List], bodies: Bodies, visit: &mut dyn FnMut(&'a Word)) {
+pub(super) fn words_outside_functions<'a>(lists: &'a [List], visit: &mut dyn FnMut(&'a Word)) {
     for list in lists {
-        sublist_words(&list.sublist, bodies, visit);
+        sublist_words(&list.sublist, visit);
     }
 }
 
-fn sublist_words<'a>(sublist: &'a Sublist, bodies: Bodies, visit: &mut dyn FnMut(&'a Word)) {
+fn sublist_words<'a>(sublist: &'a Sublist, visit: &mut dyn FnMut(&'a Word)) {
     let mut pipe = Some(&sublist.pipe);
     while let Some(stage) = pipe {
-        command_words(&stage.command, bodies, visit);
+        command_words(&stage.command, visit);
         pipe = stage.next.as_deref();
     }
     if let Some((_, next)) = &sublist.next {
-        sublist_words(next, bodies, visit);
+        sublist_words(next, visit);
     }
 }
 
@@ -580,15 +609,21 @@ fn cond_words<'a>(cond: &'a Cond, visit: &mut dyn FnMut(&'a Word)) {
             visit(operator);
             visit(right);
         }
+        Cond::Module(name, operands) => {
+            visit(name);
+            operands.iter().for_each(&mut *visit);
+        }
     }
 }
 
-fn command_words<'a>(command: &'a Command, bodies: Bodies, visit: &mut dyn FnMut(&'a Word)) {
+fn command_words<'a>(command: &'a Command, visit: &mut dyn FnMut(&'a Word)) {
     match command {
         Command::Simple(simple) => simple_words(simple, visit),
-        Command::Subshell(body) | Command::Group(body) => each_word(&body.lists, bodies, visit),
+        Command::Subshell(body) | Command::Group(body) => {
+            words_outside_functions(&body.lists, visit);
+        }
         Command::For(node) => {
-            visit(&node.var);
+            node.vars.iter().for_each(&mut *visit);
             match &node.list {
                 ForList::Words(words) => words.iter().for_each(&mut *visit),
                 ForList::Arithmetic { init, cond, step } => {
@@ -598,55 +633,48 @@ fn command_words<'a>(command: &'a Command, bodies: Bodies, visit: &mut dyn FnMut
                 }
                 ForList::Positional => {}
             }
-            each_word(&node.body.lists, bodies, visit);
+            words_outside_functions(&node.body.lists, visit);
         }
         Command::Case(node) => {
             visit(&node.word);
             for arm in &node.arms {
                 arm.patterns.iter().for_each(&mut *visit);
-                each_word(&arm.body.lists, bodies, visit);
+                words_outside_functions(&arm.body.lists, visit);
             }
         }
         Command::If(node) => {
-            each_word(&node.cond.lists, bodies, visit);
-            each_word(&node.then.lists, bodies, visit);
+            words_outside_functions(&node.cond.lists, visit);
+            words_outside_functions(&node.then.lists, visit);
             for (cond, body) in &node.elif {
-                each_word(&cond.lists, bodies, visit);
-                each_word(&body.lists, bodies, visit);
+                words_outside_functions(&cond.lists, visit);
+                words_outside_functions(&body.lists, visit);
             }
             if let Some(body) = &node.else_ {
-                each_word(&body.lists, bodies, visit);
+                words_outside_functions(&body.lists, visit);
             }
         }
         Command::While(node) => {
-            each_word(&node.cond.lists, bodies, visit);
-            each_word(&node.body.lists, bodies, visit);
+            words_outside_functions(&node.cond.lists, visit);
+            words_outside_functions(&node.body.lists, visit);
         }
         Command::Repeat(node) => {
             visit(&node.count);
-            each_word(&node.body.lists, bodies, visit);
+            words_outside_functions(&node.body.lists, visit);
         }
-        Command::Function(node) => {
-            node.names.iter().for_each(&mut *visit);
-            if bodies == Bodies::Enter {
-                each_word(&node.body.lists, bodies, visit);
-                node.arguments.iter().flatten().for_each(&mut *visit);
-                node.source.iter().for_each(&mut *visit);
-            }
-        }
+        Command::Function(node) => node.names.iter().for_each(&mut *visit),
         Command::Time(sublist) => {
             if let Some(sublist) = sublist {
-                sublist_words(sublist, bodies, visit);
+                sublist_words(sublist, visit);
             }
         }
         Command::Cond(cond) => cond_words(cond, visit),
         Command::Arith(expr) => visit(expr),
         Command::Try(node) => {
-            each_word(&node.body.lists, bodies, visit);
-            each_word(&node.always.lists, bodies, visit);
+            words_outside_functions(&node.body.lists, visit);
+            words_outside_functions(&node.always.lists, visit);
         }
         Command::Redirected(inner, redirects) => {
-            command_words(inner, bodies, visit);
+            command_words(inner, visit);
             redirect_words(redirects, visit);
         }
     }

@@ -2,12 +2,12 @@
 
 use std::ops::{Range, RangeInclusive};
 
-use crate::syntax::List;
+use crate::syntax::{self, List};
 
 use crate::syntax::script::{Script, Segment};
 use crate::syntax::walk;
 
-const SECTION: u64 = 0x59ca_f595_845c_10b3;
+const SECTION: u64 = 0xbcc4_7d1b_3a24_559e;
 
 pub(crate) struct Section {
     pub segments: Range<usize>,
@@ -15,11 +15,7 @@ pub(crate) struct Section {
     pub lines: RangeInclusive<usize>,
 }
 
-pub(crate) fn find(
-    script: &Script,
-    lists: &[List],
-    segments: &[Option<Segment>],
-) -> Option<Section> {
+pub(crate) fn find(lists: &[List], segments: &[Option<Segment>]) -> Option<Section> {
     let first = segments.iter().position(|segment| {
         segment
             .as_ref()
@@ -46,7 +42,7 @@ pub(crate) fn find(
         .map(Option::as_ref)
         .collect::<Option<_>>()?;
     let lists_range = owned[0].lists.start..owned[owned.len() - 1].lists.end;
-    if script.fingerprint(&owned) != Some(SECTION) {
+    if syntax::fingerprint(&lists[lists_range.clone()]) != SECTION {
         return None;
     }
     Some(Section {

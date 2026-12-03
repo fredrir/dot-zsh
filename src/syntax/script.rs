@@ -1,27 +1,28 @@
 //! Parsed source text, and the line ranges each statement owns.
 
-use std::ops::RangeInclusive;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::{Range, RangeInclusive};
 
-use super::tree::{Command, List, Program, Simple, Value, Word, same_exactly, same_lists};
-use super::zshrs::{self, Fingerprint, Reading};
+use super::shucked;
+use super::tree::{Command, List, Program, Simple, Value, Word, same_simple};
 use crate::diag::ParseError;
 
 pub(crate) struct Script {
     pub text: String,
     line_starts: Vec<usize>,
     pub program: Program,
-    reading: Reading,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Segment {
-    pub lists: std::ops::Range<usize>,
+    pub lists: Range<usize>,
     pub lines: RangeInclusive<usize>,
 }
 
 impl Script {
     pub(crate) fn parse(text: String) -> Result<Self, ParseError> {
-        let (program, reading) = zshrs::parse(&text)?;
+        let program = parse(&text)?;
         let mut line_starts = vec![0];
         line_starts.extend(
             text.bytes()
@@ -36,29 +37,10 @@ impl Script {
             text,
             line_starts,
             program,
-            reading,
         })
     }
 
-    pub(crate) fn parse_generated(
-        text: &str,
-        accept: impl FnOnce(&str) -> bool,
-    ) -> Result<Self, ParseError> {
-        let error = match Self::parse(text.to_string()) {
-            Ok(script) => return Ok(script),
-            Err(error) => error,
-        };
-        match zshrs::respace(text).and_then(|text| Self::parse(text).ok()) {
-            Some(script) if accept(&script.text) => Ok(script),
-            _ => Err(error),
-        }
-    }
-
-    pub(crate) fn line_count(&self) -> usize {
-        self.line_starts.len()
-    }
-
-    pub(crate) fn byte_range(&self, lines: &RangeInclusive<usize>) -> std::ops::Range<usize> {
+    pub(crate) fn byte_range(&self, lines: &RangeInclusive<usize>) -> Range<usize> {
         let start = self.line_starts[lines.start() - 1];
         let end = self
             .line_starts
@@ -72,76 +54,98 @@ impl Script {
         &self.text[self.byte_range(lines)]
     }
 
-    pub(crate) fn segments(&self, lists: &[List], last: usize) -> Vec<Option<Segment>> {
-        let starts: Vec<usize> = lists.iter().map(start_line).collect();
+    fn line(&self, offset: usize) -> usize {
+        self.line_starts.partition_point(|start| *start <= offset)
+    }
+
+    fn end_line(&self, list: &List) -> usize {
+        self.line(list.span.end.saturating_sub(1).max(list.span.start))
+    }
+
+    pub(crate) fn segments(&self, lists: &[List]) -> Vec<Option<Segment>> {
         let mut segments = Vec::new();
         let mut index = 0;
         while index < lists.len() {
-            let first = next_group(&starts, index);
-            let mut group = first;
-            let mut found = None;
-            for _ in 0..MAX_JOINED {
-                let lines = if group < lists.len() {
-                    Some(starts[index]..=starts[group].saturating_sub(1).max(starts[index]))
-                        .filter(|lines| self.reproduces(lines, &lists[index..group]))
-                } else {
-                    (starts[index]..=last)
-                        .map(|end| starts[index]..=end)
-                        .find(|lines| self.reproduces(lines, &lists[index..group]))
-                };
-                if lines.is_some() || group >= lists.len() {
-                    found = lines;
-                    break;
-                }
-                group = next_group(&starts, group);
+            let start = index;
+            let mut end = self.end_line(&lists[index]);
+            index += 1;
+            while index < lists.len() && self.line(lists[index].span.start) <= end {
+                end = end.max(self.end_line(&lists[index]));
+                index += 1;
             }
-            match found {
-                Some(lines) => {
-                    segments.push(Some(Segment {
-                        lists: index..group,
-                        lines,
-                    }));
-                    index = group;
-                }
-                None => {
-                    segments.extend((index..first).map(|_| None));
-                    index = first;
-                }
+            let last = lists
+                .get(index)
+                .map_or(end, |next| self.line(next.span.start) - 1);
+            let lines = self.line(lists[start].span.start)..=last;
+            match self.owns(&lists[start..index], &lines) {
+                true => segments.push(Some(Segment {
+                    lists: start..index,
+                    lines,
+                })),
+                false => segments.extend((start..index).map(|_| None)),
             }
         }
         segments
     }
 
-    fn reproduces(&self, lines: &RangeInclusive<usize>, lists: &[List]) -> bool {
-        if *lines.end() > self.line_count() || lines.start() > lines.end() {
-            return false;
-        }
-        zshrs::parse_as(self.lines(lines), self.reading)
-            .is_ok_and(|program| same_lists(&program.lists, lists))
-    }
-
-    pub(crate) fn fingerprint(&self, segments: &[&Segment]) -> Option<Fingerprint> {
-        let texts = segments.iter().map(|segment| self.lines(&segment.lines));
-        zshrs::fingerprint(texts, self.reading)
+    fn owns(&self, lists: &[List], lines: &RangeInclusive<usize>) -> bool {
+        let range = self.byte_range(lines);
+        let spans = lists.iter().map(|list| list.span.clone());
+        uncovered(range, spans).all(|gap| self.text.get(gap).is_some_and(blank))
     }
 }
 
-fn next_group(starts: &[usize], index: usize) -> usize {
-    let mut next = index + 1;
-    while next < starts.len() && starts[next] == starts[index] {
-        next += 1;
-    }
-    next
+thread_local! {
+    static PARSED: RefCell<HashMap<String, Result<Program, ParseError>>> =
+        RefCell::new(HashMap::new());
 }
-
-pub(crate) fn start_line(list: &List) -> usize {
-    list.sublist.pipe.line.max(1)
-}
-
-const MAX_JOINED: usize = 4;
 
 pub(crate) fn parse(text: &str) -> Result<Program, ParseError> {
-    zshrs::parse(text).map(|(program, _)| program)
+    if let Some(parsed) = PARSED.with_borrow(|parsed| parsed.get(text).cloned()) {
+        return parsed;
+    }
+    let parsed = parse_complete(text);
+    PARSED.with_borrow_mut(|memo| memo.insert(text.to_string(), parsed.clone()));
+    parsed
+}
+
+fn parse_complete(text: &str) -> Result<Program, ParseError> {
+    let program = shucked::parse(text)?;
+    let spans = program.lists.iter().map(|list| list.span.clone());
+    let complete = uncovered(0..text.len(), spans).all(|gap| text.get(gap).is_some_and(blank));
+    match complete {
+        true => Ok(program),
+        false => Err(ParseError::Incomplete),
+    }
+}
+
+fn uncovered(
+    range: Range<usize>,
+    spans: impl Iterator<Item = Range<usize>>,
+) -> impl Iterator<Item = Range<usize>> {
+    let mut position = range.start;
+    let mut gaps: Vec<Range<usize>> = Vec::new();
+    for span in spans {
+        gaps.push(position..span.start.clamp(position, range.end));
+        position = position.max(span.end);
+    }
+    gaps.push(position.min(range.end)..range.end);
+    gaps.into_iter()
+}
+
+fn blank(text: &str) -> bool {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', '\n']);
+        if let Some(after) = rest.strip_prefix("\\\n") {
+            rest = after;
+            continue;
+        }
+        match rest.strip_prefix('#') {
+            Some(comment) => rest = comment.find('\n').map_or("", |at| &comment[at..]),
+            None => return rest.is_empty(),
+        }
+    }
 }
 
 pub(crate) fn reprint(simple: &Simple) -> Option<String> {
@@ -158,7 +162,7 @@ pub(crate) fn reprint(simple: &Simple) -> Option<String> {
                 values.iter().map(Word::text).collect::<Vec<_>>().join(" ")
             ),
         };
-        parts.push(format!("{}{operator}{value}", assign.state_name()));
+        parts.push(format!("{}{operator}{value}", assign.name.text()));
     }
     parts.extend(simple.words.iter().map(|word| word.text().to_string()));
     let text = parts.join(" ");
@@ -167,7 +171,7 @@ pub(crate) fn reprint(simple: &Simple) -> Option<String> {
         return None;
     };
     match &list.sublist.pipe.command {
-        Command::Simple(reparsed) if same_exactly(simple, reparsed) => Some(text),
+        Command::Simple(reparsed) if same_simple(simple, reparsed) => Some(text),
         _ => None,
     }
 }

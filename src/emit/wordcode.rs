@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::diag::{Action, Error, IoContext, Result};
+use crate::exec::env::Vars;
 use crate::exec::probe::TIMEOUT;
 use crate::exec::process::output;
 
@@ -38,10 +39,10 @@ pub(crate) fn current(source: &Path, wordcode: &Path, version: &str) -> bool {
     newer && self::version(wordcode).as_deref() == Some(version)
 }
 
-pub(crate) fn compile(zsh: &Path, source: &Path) -> Result<()> {
+pub(crate) fn compile(zsh: &Path, source: &Path, env: &Vars) -> Result<()> {
     let wordcode = path(source);
     let staging = PathBuf::from(format!("{}.{}.zwc", source.display(), std::process::id()));
-    let result = zcompile(zsh, &staging, source).and_then(|()| {
+    let result = zcompile(zsh, &staging, source, env).and_then(|()| {
         let source_time = modified(source).ok_or_else(|| Error::NoMtime(source.to_path_buf()))?;
         if modified(&staging).is_none_or(|time| time <= source_time) {
             fs::File::open(&staging)
@@ -56,12 +57,14 @@ pub(crate) fn compile(zsh: &Path, source: &Path) -> Result<()> {
     result
 }
 
-fn zcompile(zsh: &Path, staging: &Path, source: &Path) -> Result<()> {
+fn zcompile(zsh: &Path, staging: &Path, source: &Path, env: &Vars) -> Result<()> {
     let mut command = Command::new(zsh);
     command
         .args(["-fc", "zcompile -U -- \"$1\" \"$2\"", "zsh"])
         .arg(staging)
         .arg(source)
+        .env_clear()
+        .envs(env)
         .stdin(Stdio::null());
     let captured = output(&mut command, TIMEOUT).map_err(|error| Error::Zcompile {
         path: source.to_path_buf(),
