@@ -199,13 +199,15 @@ fn variables_passed_to_verify_do_not_reach_the_recording_shell() {
 }
 
 #[test]
-fn a_dry_run_records_nothing() {
+fn a_dry_run_records_in_scratch_and_writes_nothing() {
     let root = fixture();
     let dry = dot_zsh(root.path(), &["--dry-run"], &[]);
     assert!(dry.success() && dry.stderr.is_empty(), "{dry:?}");
     assert!(dry.stdout.contains("would update"), "{dry:?}");
-    assert_eq!(bound(root.path()), "");
-    assert!(!root.path().join(".cache/build/zshrc.zsh").exists());
+    assert!(bound(root.path()).contains("bundle"));
+    for written in ["zshrc.zsh", "zshrc.zsh.zwc", "commands.json"] {
+        assert!(!root.path().join(".cache/build").join(written).exists());
+    }
 }
 
 fn modified(path: &Path) -> std::time::SystemTime {
@@ -246,4 +248,47 @@ fn a_dry_run_reports_a_recorded_binding_the_build_left_to_the_plugin() {
     let dry = dot_zsh(root.path(), &["--dry-run"], &[]);
     assert!(dry.stdout.contains("  current  "), "{dry:?}");
     assert_eq!(dry.stderr, note);
+}
+
+const WEZTERM: [(&str, &str); 4] = [
+    ("TERM", "xterm-256color"),
+    ("COLORTERM", "truecolor"),
+    ("TERM_PROGRAM", "WezTerm"),
+    ("TERM_PROGRAM_VERSION", "20240203-110809-5046fc22"),
+];
+
+const ITERM: [(&str, &str); 6] = [
+    ("TERM", "xterm-256color"),
+    ("COLORTERM", "truecolor"),
+    ("TERM_PROGRAM", "iTerm.app"),
+    ("TERM_PROGRAM_VERSION", "3.5.11"),
+    ("LC_TERMINAL", "iTerm2"),
+    ("LC_TERMINAL_VERSION", "3.5.11"),
+];
+
+const APPLE_TERMINAL: [(&str, &str); 3] = [
+    ("TERM", "xterm-256color"),
+    ("TERM_PROGRAM", "Apple_Terminal"),
+    ("TERM_PROGRAM_VERSION", "455.1"),
+];
+
+#[test]
+fn a_bundle_built_in_one_terminal_is_current_in_another() {
+    let root = fixture();
+    let built = dot_zsh(root.path(), &[], &WEZTERM);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    assert!(bound(root.path()).contains("bundle"));
+
+    let again = dot_zsh(root.path(), &[], &ITERM);
+    assert!(again.stdout.contains("  current  "), "{again:?}");
+    assert_eq!(bound(root.path()), "");
+    let verified = dot_zsh(root.path(), &["verify"], &ITERM);
+    assert_eq!(verified.stdout, "bundle matches sources\n", "{verified:?}");
+    assert!(verified.stderr.is_empty(), "{verified:?}");
+
+    let verified = dot_zsh(root.path(), &["verify"], &APPLE_TERMINAL);
+    assert_eq!(verified.stdout, "bundle matches sources\n", "{verified:?}");
+    assert!(verified.stderr.is_empty(), "{verified:?}");
+    let dry = dot_zsh(root.path(), &["--dry-run"], &APPLE_TERMINAL);
+    assert!(dry.stdout.contains("  current  "), "{dry:?}");
 }

@@ -100,6 +100,16 @@ impl Table {
             .insert(name.to_string(), Entry::Unknown { global: None });
     }
 
+    pub(crate) fn names(&self, name: &str) -> bool {
+        self.names.contains_key(name) || self.suffixes.contains_key(name)
+    }
+
+    pub(crate) fn expands_at(&self, name: &str, command: bool) -> bool {
+        self.names
+            .get(name)
+            .is_some_and(|entry| command || entry.global() != Some(false))
+    }
+
     pub(crate) fn forget_all(&mut self) {
         self.any = true;
     }

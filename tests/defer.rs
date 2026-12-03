@@ -530,6 +530,98 @@ fn a_unit_whose_key_bindings_later_code_changes_stays_in_place() {
 }
 
 #[test]
+fn code_that_may_end_the_shell_keeps_deferral_as_zsh_would_run_it() {
+    let root = fixture();
+    append(
+        &root.path().join("zsh/late.zsh"),
+        "[[ -n $LATE_EXIT ]] && exit 3\n",
+    );
+    let built = build(root.path());
+    assert!(
+        built
+            .stderr
+            .contains("zsh/late.zsh: exit or exec; not deferred"),
+        "{}",
+        built.stderr
+    );
+    let root = fixture();
+    append(
+        &root.path().join("zsh/after.zsh"),
+        "[[ -n $AFTER_EXIT ]] && exit 3\n",
+    );
+    let built = build(root.path());
+    assert!(
+        built
+            .stderr
+            .contains("zsh/late.zsh: the shell may end later; not deferred"),
+        "{}",
+        built.stderr
+    );
+}
+
+#[test]
+fn a_parameter_a_unit_sets_and_later_code_reads_keeps_the_unit_in_place() {
+    let root = fixture();
+    append(&root.path().join("zsh/late.zsh"), "late_var=1\n");
+    append(
+        &root.path().join("zsh/after.zsh"),
+        "print -r -- \"seen=${late_var-unset}\" > $HOME/seen\n",
+    );
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(
+        built
+            .stderr
+            .contains("zsh/late.zsh: var late_var changed later; not deferred"),
+        "{}",
+        built.stderr
+    );
+    let mut shell = Shell::spawn(root.path(), &["-di"], &[]);
+    shell.wait_until(prompt);
+    let seen = shell.wait_for_file(&root.path().join("seen"));
+    assert_eq!(seen, "seen=1\n");
+}
+
+#[test]
+fn notes_that_only_follow_from_code_the_build_cannot_read_are_not_printed() {
+    let root = fixture();
+    append(
+        &root.path().join("zsh/late.zsh"),
+        "alpha_fn\neval \"$NOPE\"\nlx\n[[ -r \"$CONF\" ]] && lx\n",
+    );
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    let late = root.path().join("zsh/late.zsh");
+    let lines: Vec<&str> = built.stderr.lines().collect();
+    assert!(
+        lines.contains(
+            &format!(
+                "dot-zsh: {}:4: eval: NOPE unknown; nothing known after it",
+                late.display()
+            )
+            .as_str()
+        ),
+        "{}",
+        built.stderr
+    );
+    assert!(
+        built
+            .stderr
+            .contains("alpha.plugin.zsh: function alpha_fn changed later; not deferred"),
+        "{}",
+        built.stderr
+    );
+    for absent in [
+        "* changed later",
+        "names set at runtime",
+        "alias lx:",
+        "alias -r:",
+    ] {
+        assert!(!built.stderr.contains(absent), "{absent}: {}", built.stderr);
+    }
+}
+
+#[test]
 fn names_set_in_code_the_compiler_does_not_follow_keep_a_unit_in_place() {
     let root = fixture();
     append(

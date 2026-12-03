@@ -1,0 +1,667 @@
+//! What zsh builtins, the functions zsh ships and word expansions change, as ledger names.
+
+use crate::syntax::{Command, Cond, For, ForList, Plain, Redirect, Word};
+
+use super::ledger::{
+    ANY, Key, Namespace, Touch, assigned, expansion_assigned, loop_assigned, option_arguments,
+    options, static_name,
+};
+use crate::eval::options::letter_option;
+use crate::syntax::known::Known;
+use crate::syntax::script;
+use crate::syntax::walk::{self, option_name};
+
+pub(super) fn table_touches(command: Known, values: &[String], flags: &str) -> Vec<(Touch, Key)> {
+    let define = |kind: Namespace, name: &str| (Touch::Define, (kind, static_name(name)));
+    let operands = values
+        .iter()
+        .map(String::as_str)
+        .filter(|value| !value.starts_with(['-', '+']));
+    match command {
+        Known::Unfunction if flags.contains('m') => vec![define(Namespace::Function, ANY)],
+        Known::Unset if flags.contains('m') => match flags.contains('f') {
+            true => vec![define(Namespace::Function, ANY)],
+            false => vec![define(Namespace::Var, ANY)],
+        },
+        Known::Unfunction => operands
+            .map(|name| define(Namespace::Function, name))
+            .collect(),
+        Known::Unset if flags.contains('f') => operands
+            .map(|name| define(Namespace::Function, name))
+            .collect(),
+        Known::Unset => operands
+            .map(|name| (Touch::Define, assigned(name)))
+            .collect(),
+        Known::Setopt | Known::Unsetopt if flags.contains('m') => {
+            vec![define(Namespace::Option, ANY)]
+        }
+        Known::Setopt | Known::Unsetopt => operands
+            .map(|option| define(Namespace::Option, &option_name(option)))
+            .collect(),
+        Known::Set => set_touches(values),
+        Known::Emulate => vec![define(Namespace::Option, ANY)],
+        Known::Autoload if flags.contains('X') => Vec::new(),
+        Known::Autoload => operands
+            .map(|name| define(Namespace::Function, name))
+            .collect(),
+        Known::Disable | Known::Enable => {
+            let kind = match () {
+                () if flags.contains(['a', 's']) => Namespace::Alias,
+                () if flags.contains('f') => Namespace::Function,
+                () if flags.contains(['p', 'r']) => return vec![define(Namespace::Option, ANY)],
+                () => return Vec::new(),
+            };
+            operands.map(|name| define(kind, name)).collect()
+        }
+        Known::Compinit => compinit_touches(),
+        _ => Vec::new(),
+    }
+}
+
+pub(super) fn builtin_touches(
+    name: &str,
+    values: &[String],
+    flags: &str,
+) -> Option<Vec<(Touch, Key)>> {
+    let assign = |name: &str| (Touch::Define, assigned(name));
+    let operands: Vec<&str> = values
+        .iter()
+        .map(String::as_str)
+        .filter(|value| !value.starts_with(['-', '+']))
+        .collect();
+    let argument =
+        |takes: &'static str, letter: char| option_arguments(values, takes, letter).map(assign);
+    let named = |names: &[&str]| names.iter().map(|name| assign(name)).collect::<Vec<_>>();
+    let defines = |kind: Namespace, names: &[&str]| {
+        names
+            .iter()
+            .map(|name| (Touch::Define, (kind, static_name(name))))
+            .collect::<Vec<_>>()
+    };
+    Some(match name {
+        "vared" | "getln" | "zuntie" => named(&operands),
+        "shift" => operands
+            .iter()
+            .filter(|operand| !operand.bytes().all(|byte| byte.is_ascii_digit()))
+            .map(|name| assign(name))
+            .collect(),
+        "dirs" => named(&["dirstack"]),
+        "cd" | "chdir" | "pushd" | "popd" => {
+            let mut out = named(&["PWD", "OLDPWD", "dirstack"]);
+            if !flags.contains('q') {
+                out.extend(unknown_calls());
+            }
+            out
+        }
+        "hash" | "unhash" if flags.contains('d') => named(&["nameddirs"]),
+        "hash" if operands.iter().any(|operand| operand.contains('=')) => named(&["path"]),
+        "unhash" if flags.contains('f') => defines(Namespace::Function, &operands),
+        "unhash" if flags.contains(['a', 's']) => defines(Namespace::Alias, &operands),
+        "functions" if flags.contains('c') => {
+            defines(Namespace::Function, operands.get(1..).unwrap_or_default())
+        }
+        "functions" if flags.contains(['u', 'U']) => defines(Namespace::Function, &operands),
+        "r" => unknown(),
+        "fc" if flags.contains('e') => unknown(),
+        "fc" if flags.contains(['p', 'P']) => named(&["HISTFILE", "HISTSIZE", "SAVEHIST"]),
+        "private" => declare_touches(values),
+        "zformat" => argument("fa", 'f').chain(argument("fa", 'a')).collect(),
+        "zregexparse" => named(operands.get(..2).unwrap_or(&operands)),
+        "strftime" => argument("s", 's').collect(),
+        "sysread" => {
+            let (found, rest) = options(values, "cost", "");
+            found
+                .iter()
+                .filter(|(letter, _)| *letter == 'c')
+                .filter_map(|(_, argument)| *argument)
+                .chain([rest.first().copied().unwrap_or("REPLY")])
+                .map(assign)
+                .collect()
+        }
+        "syswrite" => argument("co", 'c').collect(),
+        "sysopen" => argument("umo", 'u').collect(),
+        "syserror" => argument("ep", 'e').collect(),
+        "zsystem" => argument("ft", 'f').collect(),
+        "zselect" => {
+            let targets: Vec<_> = argument("aArtw", 'a')
+                .chain(argument("aArtw", 'A'))
+                .collect();
+            match targets.is_empty() {
+                true => named(&["reply"]),
+                false => targets,
+            }
+        }
+        "zstat" | "stat" => argument("AHf", 'A').chain(argument("AHf", 'H')).collect(),
+        "pcre_match" => argument("van", 'v')
+            .chain(argument("van", 'a'))
+            .chain(named(&["MATCH", "match"]))
+            .collect(),
+        "ztcp" | "zsocket" => named(&["REPLY"]),
+        "zpty" if flags.contains('r') => named(operands.get(1..2).unwrap_or_default()),
+        "zgetattr" => named(operands.get(2..3).unwrap_or_default()),
+        "zlistattr" => named(operands.get(1..2).unwrap_or_default()),
+        "ztie" => operands
+            .last()
+            .map(|name| assign(name))
+            .into_iter()
+            .collect(),
+        _ => return shipped_function_touches(name, &operands),
+    })
+}
+
+fn shipped_function_touches(name: &str, operands: &[&str]) -> Option<Vec<(Touch, Key)>> {
+    let define = |kind: Namespace, name: &str| (Touch::Define, (kind, static_name(name)));
+    Some(match name {
+        "is-at-least" | "zrecompile" | "compaudit" => Vec::new(),
+        "regexp-replace" => {
+            let target = operands.first().map(|name| (Touch::Define, assigned(name)));
+            let replacement = operands
+                .get(2)
+                .map(|text| text_touches(&script::word(text)));
+            target
+                .into_iter()
+                .chain(replacement.into_iter().flatten())
+                .collect()
+        }
+        "bashcompinit" => ["_bash_complete", "compgen", "complete", "bashcompinit"]
+            .iter()
+            .map(|name| define(Namespace::Function, name))
+            .collect(),
+        "colors" => [
+            "color",
+            "colour",
+            "reset_color",
+            "bold_color",
+            "fg",
+            "fg_bold",
+            "fg_no_bold",
+            "bg",
+            "bg_bold",
+            "bg_no_bold",
+        ]
+        .iter()
+        .map(|name| (Touch::Define, assigned(name)))
+        .collect(),
+        "add-zle-hook-widget" => {
+            let hook = operands
+                .first()
+                .map_or(ANY, |hook| hook.trim_start_matches("zle-"));
+            let hook = match static_name(hook).as_str() {
+                ANY => ANY.to_string(),
+                hook => format!("zle-{hook}"),
+            };
+            vec![
+                define(Namespace::Widget, &hook),
+                define(Namespace::Zstyle, &format!("{hook} widgets")),
+                define(Namespace::Zstyle, "zle-hook types"),
+                define(Namespace::Function, &format!("azhw:{hook}")),
+            ]
+        }
+        "select-word-style" => {
+            const WIDGETS: &[&str] = &[
+                "backward-kill-word",
+                "backward-word",
+                "capitalize-word",
+                "down-case-word",
+                "forward-word",
+                "kill-word",
+                "transpose-words",
+                "up-case-word",
+            ];
+            let styles = ["word-chars", "skip-whitespace-first", "word-style"]
+                .map(|style| define(Namespace::Zstyle, &format!(":zle:* {style}")));
+            let widgets = WIDGETS.iter().flat_map(|widget| {
+                [
+                    define(Namespace::Widget, widget),
+                    define(Namespace::Function, &format!("{widget}-match")),
+                ]
+            });
+            styles.into_iter().chain(widgets).collect()
+        }
+        _ => return None,
+    })
+}
+
+pub(super) fn set_touches(values: &[String]) -> Vec<(Touch, Key)> {
+    let option = |name: &str| (Touch::Define, (Namespace::Option, option_name(name)));
+    let mut out = Vec::new();
+    let mut rest = values.iter();
+    while let Some(value) = rest.next() {
+        match value.as_str() {
+            "-o" | "+o" => out.extend(rest.next().map(|name| option(name))),
+            "-A" | "+A" => {
+                out.extend(rest.next().map(|name| (Touch::Define, assigned(name))));
+                break;
+            }
+            flags if flags.len() > 1 && flags != "--" && flags.starts_with(['-', '+']) => {
+                out.extend(
+                    flags
+                        .chars()
+                        .skip(1)
+                        .map(|letter| option(letter_option(letter).unwrap_or(ANY))),
+                );
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+pub(super) fn declare_touches(values: &[String]) -> Vec<(Touch, Key)> {
+    let flags: String = values
+        .iter()
+        .filter(|value| value.starts_with(['-', '+']))
+        .flat_map(|value| value.chars().skip(1))
+        .collect();
+    let operands = values
+        .iter()
+        .map(String::as_str)
+        .filter(|value| !value.starts_with(['-', '+']));
+    let assign = |operand: &str| {
+        let name = operand.split_once('=').map_or(operand, |(name, _)| name);
+        (Touch::Define, assigned(name))
+    };
+    match () {
+        () if flags.contains('f') && flags.contains(['u', 'U']) => operands
+            .map(|operand| (Touch::Define, (Namespace::Function, static_name(operand))))
+            .collect(),
+        () if flags.contains('f') => Vec::new(),
+        () if flags.contains('m') => vec![(Touch::Define, (Namespace::Var, ANY.to_string()))],
+        () if flags.contains('p') => operands
+            .filter(|operand| operand.contains('='))
+            .map(assign)
+            .collect(),
+        () => operands.map(assign).collect(),
+    }
+}
+
+// compinit as zsh ships it: the dump it reads holds only these tables, autoloads and bindings
+pub(super) fn compinit_touches() -> Vec<(Touch, Key)> {
+    const VARS: &[&str] = &[
+        "_comps",
+        "_services",
+        "_patcomps",
+        "_postpatcomps",
+        "_compautos",
+        "_comp_assocs",
+        "_lastcomp",
+        "_comp_dumpfile",
+        "_comp_options",
+        "_comp_setup",
+        "_comp_secure",
+        "compprefuncs",
+        "comppostfuncs",
+    ];
+    const FUNCTIONS: &[&str] = &[
+        "compdef",
+        "compinit",
+        "compaudit",
+        "compdump",
+        "compinstall",
+    ];
+    let vars = VARS
+        .iter()
+        .map(|name| (Touch::Define, (Namespace::Var, (*name).to_string())));
+    let functions = FUNCTIONS
+        .iter()
+        .map(|name| (Touch::Define, (Namespace::Function, (*name).to_string())));
+    vars.chain(functions).collect()
+}
+
+pub(super) fn unknown() -> Vec<(Touch, Key)> {
+    let any = |kind| (Touch::Define, (kind, ANY.to_string()));
+    let mut out = vec![
+        any(Namespace::Alias),
+        (Touch::Define, (Namespace::Bindkey, format!("{ANY} {ANY}"))),
+        any(Namespace::Completion),
+        any(Namespace::Function),
+        any(Namespace::Option),
+        any(Namespace::Var),
+        any(Namespace::Widget),
+        any(Namespace::Zstyle),
+    ];
+    out.extend(unknown_calls());
+    out
+}
+
+pub(super) fn unknown_calls() -> Vec<(Touch, Key)> {
+    vec![
+        (Touch::Call, (Namespace::Function, ANY.to_string())),
+        (Touch::Call, (Namespace::Var, ANY.to_string())),
+    ]
+}
+
+pub(super) fn redirect_touches(redirects: &[Redirect]) -> Vec<(Touch, Key)> {
+    redirects
+        .iter()
+        .filter_map(|redirect| redirect.variable.as_ref())
+        .map(|variable| (Touch::Define, assigned(variable.text())))
+        .collect()
+}
+
+// glob qualifiers and `(e)` run code
+pub(super) fn text_touches(word: &Word) -> Vec<(Touch, Key)> {
+    let text = word.text();
+    if runs_code(text) {
+        return unknown();
+    }
+    let matched = match_references(text).into_iter().map(str::to_string);
+    let arithmetic = text.contains("((") || text.contains("$[");
+    let defines = expansion_assigned(word)
+        .into_iter()
+        .chain(matched)
+        .map(|name| (Touch::Define, assigned(&name)));
+    let values = arithmetic_expansion_texts(text)
+        .into_iter()
+        .flat_map(value_touches);
+    defines
+        .chain(values)
+        .chain(parameter_reads(text, arithmetic))
+        .collect()
+}
+
+pub(super) fn parameter_reads(text: &str, arithmetic: bool) -> Vec<(Touch, Key)> {
+    let name_end = |rest: &str| {
+        rest.find(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
+            .unwrap_or(rest.len())
+    };
+    let mut names = Vec::new();
+    for (at, _) in text.match_indices('$') {
+        let rest = &text[at + 1..];
+        let rest = match rest.strip_prefix('{') {
+            Some(inner) => {
+                let (flags, inner) = match inner.strip_prefix('(') {
+                    Some(flagged) => flagged.split_once(')').unwrap_or(("", flagged)),
+                    None => ("", inner),
+                };
+                if flags.contains('P') {
+                    names.push(ANY.to_string());
+                }
+                inner.trim_start_matches(['#', '+', '=', '~', '^', '!'])
+            }
+            None => rest,
+        };
+        let name = &rest[..name_end(rest)];
+        if name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) {
+            names.push(name.to_string());
+        }
+    }
+    if arithmetic {
+        let mut rest = text;
+        while let Some(start) = rest.find(|c: char| c == '_' || c.is_ascii_alphabetic()) {
+            let previous = rest[..start].chars().next_back();
+            let tail = &rest[start..];
+            let end = name_end(tail);
+            if !previous.is_some_and(|c| c.is_ascii_alphanumeric()) {
+                names.push(tail[..end].to_string());
+            }
+            rest = &tail[end..];
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|name| (Touch::Call, (Namespace::Var, name)))
+        .collect()
+}
+
+// zsh reads a value in arithmetic as an expression, which may assign
+pub(super) fn value_touches(arithmetic: &str) -> Vec<(Touch, Key)> {
+    let mut out = Vec::new();
+    let mut skip = 0;
+    for (at, _) in arithmetic.match_indices('$') {
+        if at < skip {
+            continue;
+        }
+        let rest = &arithmetic[at + 1..];
+        if rest.starts_with('{') {
+            skip = at + 1 + braced_group_len(rest);
+        }
+        let name = match rest.chars().next() {
+            Some('#' | '+' | '?' | '$' | '!' | '0'..='9') | None => continue,
+            Some('(') if rest.starts_with("((") => continue,
+            Some('(' | '`') => ANY,
+            Some('{') => match rest[1..].chars().next() {
+                Some('#' | '+') => continue,
+                Some('(') => ANY,
+                _ if is_index_lookup(&rest[1..]) => continue,
+                _ => name_of(&rest[1..]),
+            },
+            Some(_) => name_of(rest),
+        };
+        if !name.is_empty() {
+            out.push((Touch::Define, (Namespace::Var, format!("${name}"))));
+        }
+    }
+    let named = parameter_reads(arithmetic, true)
+        .into_iter()
+        .map(|(_, (_, name))| name);
+    out.extend(
+        named
+            .filter(|name| name != ANY)
+            .map(|name| (Touch::Define, (Namespace::Var, format!("${name}")))),
+    );
+    out
+}
+
+fn braced_group_len(text: &str) -> usize {
+    let mut depth = 0usize;
+    for (at, c) in text.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' if depth <= 1 => return at + 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+fn is_index_lookup(text: &str) -> bool {
+    let after = &text[name_of(text).len()..];
+    after
+        .strip_prefix("[(")
+        .and_then(|flags| flags.split_once(')'))
+        .is_some_and(|(flags, _)| flags.contains(['i', 'I']))
+}
+
+fn name_of(text: &str) -> &str {
+    let end = text
+        .find(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+fn arithmetic_expansion_texts(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for (open, close) in [("$((", "))"), ("$[", "]")] {
+        for (at, _) in text.match_indices(open) {
+            let rest = &text[at + open.len()..];
+            out.push(rest.find(close).map_or(rest, |end| &rest[..end]));
+        }
+    }
+    out
+}
+
+// `repeat` and `[[ -eq ]]` evaluate their operands as arithmetic
+fn arithmetic_operand_touches(word: &Word) -> Vec<(Touch, Key)> {
+    let mut out = text_touches(word);
+    out.extend(parameter_reads(word.text(), true));
+    out.extend(value_touches(word.text()));
+    let Some(Plain::Literal(text)) = word.plain() else {
+        return out;
+    };
+    let names = expression_assigned(text);
+    out.extend(names.iter().map(|name| (Touch::Define, assigned(name))));
+    out
+}
+
+pub(super) fn expression_assigned(text: &str) -> Vec<String> {
+    match script::parse(&format!("(( {text} ))")) {
+        Ok(program) => walk::commands(&program.lists)
+            .into_iter()
+            .filter_map(|(_, command)| match command {
+                Command::Arith(expr) => Some(expansion_assigned(expr)),
+                _ => None,
+            })
+            .flatten()
+            .collect(),
+        Err(_) => vec![ANY.to_string()],
+    }
+}
+
+fn match_references(text: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for (at, _) in text.match_indices("(#") {
+        let flags = text[at + 2..].split(')').next().unwrap_or_default();
+        if flags.contains('b') {
+            out.extend(["match", "mbegin", "mend"]);
+        }
+        if flags.contains('m') {
+            out.extend(["MATCH", "MBEGIN", "MEND"]);
+        }
+    }
+    out
+}
+
+pub(super) fn runs_code(text: &str) -> bool {
+    let flagged = text.match_indices("${(").any(|(at, _)| {
+        let flags = text[at + 3..].split(')').next().unwrap_or_default();
+        flags.contains('e')
+    });
+    let qualified = trailing_glob_qualifiers(text).is_some_and(|(open, qualifiers)| {
+        let code = qualifiers.char_indices().any(|(at, letter)| {
+            letter == '+'
+                || (letter == 'e'
+                    && qualifiers[at + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|next| !next.is_ascii_alphanumeric()))
+        });
+        let pattern = text[..open]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || "*?]/._-~".contains(c));
+        code && pattern
+    });
+    flagged || qualified
+}
+
+fn trailing_glob_qualifiers(text: &str) -> Option<(usize, &str)> {
+    let text = text.trim_end();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut opened = Vec::new();
+    let mut group = None;
+    for (at, c) in text.char_indices() {
+        group = None;
+        match (quote, c) {
+            _ if escaped => escaped = false,
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => escaped = true,
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => opened.push(at),
+            (None, ')') => {
+                let open = opened.pop()?;
+                group = opened.is_empty().then_some((open, &text[open + 1..at]));
+            }
+            _ => {}
+        }
+    }
+    group
+}
+
+pub(super) fn node_touches(command: &Command) -> Vec<(Touch, Key)> {
+    match command {
+        Command::For(node) => {
+            let mut out: Vec<(Touch, Key)> = loop_assigned(node)
+                .iter()
+                .map(|name| (Touch::Define, assigned(name)))
+                .collect();
+            out.extend(for_touches(node));
+            out
+        }
+        Command::Arith(expr) => {
+            let mut out = text_touches(expr);
+            out.extend(parameter_reads(expr.text(), true));
+            out.extend(value_touches(expr.text()));
+            out
+        }
+        Command::Repeat(node) => arithmetic_operand_touches(&node.count),
+        Command::Case(node) => {
+            let patterns = node.arms.iter().flat_map(|arm| &arm.patterns);
+            std::iter::once(&node.word)
+                .chain(patterns)
+                .flat_map(text_touches)
+                .collect()
+        }
+        Command::Cond(cond) => cond_touches(cond),
+        Command::Redirected(_, redirects) => {
+            let mut out = redirect_touches(redirects);
+            let targets = redirects.iter().flat_map(|redirect| {
+                let body = redirect.heredoc.as_ref().map(|heredoc| &heredoc.body);
+                std::iter::once(&redirect.target).chain(body)
+            });
+            out.extend(targets.flat_map(text_touches));
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub(super) fn for_touches(node: &For) -> Vec<(Touch, Key)> {
+    match &node.list {
+        ForList::Words(list) => list.iter().flat_map(text_touches).collect(),
+        ForList::Arithmetic { init, cond, step } => [init, cond, step]
+            .into_iter()
+            .flat_map(|expr| {
+                let mut out = parameter_reads(expr.text(), true);
+                out.extend(value_touches(expr.text()));
+                out
+            })
+            .collect(),
+        ForList::Positional => Vec::new(),
+    }
+}
+
+fn cond_touches(cond: &Cond) -> Vec<(Touch, Key)> {
+    match cond {
+        Cond::Not(inner) => cond_touches(inner),
+        Cond::And(left, right) | Cond::Or(left, right) => {
+            let mut out = cond_touches(left);
+            out.extend(cond_touches(right));
+            out
+        }
+        Cond::Unary(_, operand) => text_touches(operand),
+        Cond::Binary(left, operator, right)
+            if ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"].contains(&operator.text()) =>
+        {
+            let mut out = arithmetic_operand_touches(left);
+            out.extend(arithmetic_operand_touches(right));
+            out
+        }
+        Cond::Binary(left, _, right) => {
+            let mut out = text_touches(left);
+            out.extend(text_touches(right));
+            out
+        }
+        Cond::Regex(left, right) => {
+            let mut out = text_touches(left);
+            out.extend(text_touches(right));
+            let set = [
+                "MATCH",
+                "MBEGIN",
+                "MEND",
+                "match",
+                "mbegin",
+                "mend",
+                "BASH_REMATCH",
+            ];
+            out.extend(set.iter().map(|name| (Touch::Define, assigned(name))));
+            out
+        }
+        Cond::Module(_, operands) => operands.iter().flat_map(text_touches).collect(),
+    }
+}

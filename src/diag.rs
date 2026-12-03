@@ -213,14 +213,110 @@ pub enum ParseError {
 #[error("dump incomplete")]
 pub struct DumpIncomplete;
 
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum Undeferred {
+    #[error("compiled code does not parse")]
+    Unparsed,
+    #[error("compiled section does not parse")]
+    SectionUnparsed,
+    #[error("local outside a function")]
+    Local,
+    #[error("declaration without -g")]
+    Declaration,
+    #[error("trap")]
+    Trap,
+    #[error("local options")]
+    LocalOptions,
+    #[error("return")]
+    Return,
+    #[error("exit or exec")]
+    EndsShell,
+    #[error("the shell may end later")]
+    EndsLater,
+    #[error("loop control outside a loop")]
+    LoopControl,
+    #[error("precmd hook")]
+    PrecmdHook,
+    #[error("fpath set with compinit")]
+    FpathWithCompinit,
+    #[error("$0 reference")]
+    ZeroReference,
+    #[error("compinit section not found")]
+    NoCompinitSection,
+    #[error("return in the compinit section")]
+    CompinitReturn,
+    #[error("compinit section shares lines")]
+    CompinitSharesLines,
+    #[error("{kind} {name} changed later")]
+    ChangedLater { kind: &'static str, name: String },
+    #[error("{kind} names set at runtime, {kind} {name} changed later")]
+    SetAtRuntime { kind: &'static str, name: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Error)]
+pub enum Unexpanded {
+    #[error("names a function")]
+    NamesFunction,
+    #[error("value is not one command of plain words")]
+    NotPlainWords,
+    #[error("aliases option not known on every path")]
+    OptionVaries,
+    #[error("set by code the build does not follow")]
+    Unfollowed,
+    #[error("not known on every path")]
+    Varies,
+    #[error("zsh not found")]
+    NoZsh,
+    #[error("zsh reads the expansion otherwise")]
+    ReadOtherwise,
+    #[error("statement not read by the build")]
+    NotRead,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum Unknowable {
+    #[error("{0} unknown")]
+    Parameter(String),
+    #[error("function not read")]
+    FunctionNotRead,
+    #[error("text does not parse")]
+    Unparsed,
+    #[error("file unreadable")]
+    Unreadable,
+    #[error("sourced too deep")]
+    TooDeep,
+    #[error("does not settle")]
+    Unsettled,
+    #[error("output unknown")]
+    Output,
+    #[error("read otherwise with rc_quotes")]
+    RcQuotes,
+    #[error("runs code at points it does not know")]
+    Fires,
+    #[error("runs code in an expansion")]
+    RunsCode,
+    #[error("{0}")]
+    Alias(Unexpanded),
+    #[error("may change any name")]
+    AnyName,
+}
+
+impl Unexpanded {
+    // reasons that hold on some paths only: zsh can parse the statement when it runs
+    pub(crate) fn varies(self) -> bool {
+        matches!(
+            self,
+            Self::Varies | Self::OptionVaries | Self::NamesFunction
+        )
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum Declined {
     #[error("return inside a subshell")]
     SubshellReturn,
     #[error("top-level return not rewritable")]
     TopLevelReturn,
-    #[error("unbalanced quoting")]
-    UnbalancedQuoting,
     #[error("prompt file reference not rewritable")]
     PromptReference,
     #[error("$0 reference with no source file")]
@@ -233,6 +329,8 @@ pub enum Declined {
     Parse(ParseError),
     #[error("emulate is not modeled")]
     Emulate,
+    #[error("rc_quotes on or not known")]
+    RcQuotes,
     #[error("_{0}: zstyle set for it")]
     CompletionStyled(String),
     #[error("_{name}: {failure}")]
@@ -254,8 +352,6 @@ pub enum Declined {
     UnsortableName(PathBuf),
     #[error("{}: unsupported entry", .0.display())]
     UnsupportedEntry(PathBuf),
-    #[error("not recorded")]
-    NotRecorded,
     #[error("{0}")]
     Recording(String),
     #[error("record incomplete")]
@@ -309,12 +405,17 @@ pub enum Diagnostic {
     DeferUnrecognized(u64),
     NotDeferred {
         place: PathBuf,
-        reason: String,
+        reason: Undeferred,
     },
     AliasNotExpanded {
         place: String,
         alias: Option<String>,
-        reason: &'static str,
+        reason: Unexpanded,
+    },
+    UnknownAfter {
+        place: String,
+        command: String,
+        reason: Unknowable,
     },
     GlobalRcsKept {
         path: Option<PathBuf>,
@@ -361,6 +462,14 @@ impl fmt::Display for Diagnostic {
                 Some(name) => write!(formatter, "{place}: alias {name}: {reason}; not expanded"),
                 None => write!(formatter, "{place}: aliases: {reason}; not expanded"),
             },
+            Self::UnknownAfter {
+                place,
+                command,
+                reason,
+            } => write!(
+                formatter,
+                "{place}: {command}: {reason}; nothing known after it"
+            ),
             Self::GlobalRcsKept { path, reason } => match path {
                 Some(path) => write!(
                     formatter,
@@ -418,6 +527,29 @@ impl Diagnostics {
             true => self.warn(diagnostic),
             false => self.skip(diagnostic),
         }
+    }
+
+    pub(crate) fn unknown_after_since(&self, from: usize) -> Vec<Diagnostic> {
+        let unknown = self.warnings.iter().filter_map(|warning| match warning {
+            Diagnostic::UnknownAfter {
+                place,
+                command,
+                reason,
+            } => Some(Diagnostic::UnknownAfter {
+                place: place.clone(),
+                command: command.clone(),
+                reason: reason.clone(),
+            }),
+            _ => None,
+        });
+        unknown.skip(from).collect()
+    }
+
+    pub(crate) fn unknown_after(&self) -> usize {
+        self.warnings
+            .iter()
+            .filter(|warning| matches!(warning, Diagnostic::UnknownAfter { .. }))
+            .count()
     }
 
     pub(crate) fn mark(&self) -> Mark {

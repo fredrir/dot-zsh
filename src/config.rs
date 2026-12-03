@@ -76,10 +76,13 @@ impl Default for System {
 }
 
 fn default_global_dir() -> PathBuf {
-    PathBuf::from(if cfg!(target_os = "macos") {
-        "/etc"
-    } else {
-        "/etc/zsh"
+    global_dir(cfg!(target_os = "macos"), Path::new("/etc/zsh").is_dir())
+}
+
+fn global_dir(macos: bool, etc_zsh: bool) -> PathBuf {
+    PathBuf::from(match macos || !etc_zsh {
+        true => "/etc",
+        false => "/etc/zsh",
     })
 }
 

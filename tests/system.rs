@@ -305,7 +305,11 @@ fn an_alias_only_login_files_set_expands_in_login_shells_only() {
     append(&root.path().join("sys/zshrc"), "hello\n");
     append(&root.path().join("zsh/rc.zsh"), "hello\n");
     let built = build(root.path());
-    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let unknown_after = built
+        .stderr
+        .lines()
+        .all(|line| line.contains(": alias hello: ") && line.ends_with("; nothing known after it"));
+    assert!(built.success() && unknown_after, "{built:?}");
     assert!(same(root.path(), "-filc", &[]).contains("hi\nhi\n"));
     assert!(same_as_text(root.path(), "-filc").contains("hi\nhi\n"));
     assert!(!same(root.path(), "-fic", &[]).contains("hi\n"));

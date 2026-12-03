@@ -9,6 +9,17 @@ use crate::syntax::walk;
 
 const SECTION: u64 = 0xbcc4_7d1b_3a24_559e;
 
+// what compaudit, which compinit -C skips, defines where getent is not a command
+const GETENT: &str = "[[ -n $commands[getent] ]] || getent() {\n\
+                      if [[ $1 = hosts ]]; then\n\
+                      \\sed 's/#.*//' /etc/$1 | \\grep -w $2\n\
+                      elif [[ $2 = <-> ]]; then\n\
+                      \\grep \":$2:[^:]*$\" /etc/$1\n\
+                      else\n\
+                      \\grep \"^$2:\" /etc/$1\n\
+                      fi\n\
+                      }\n";
+
 pub(crate) struct Section {
     pub segments: Range<usize>,
     pub lists: Range<usize>,
@@ -58,6 +69,7 @@ pub(crate) fn text(script: &Script, section: &Section) -> String {
     format!(
         "if [[ -r $ZSH_COMPDUMP && -r $ZSH_COMPDUMP.fpath && ! $ZSH_COMPDUMP -nt $ZSH_COMPDUMP.fpath && \"$(<$ZSH_COMPDUMP.fpath)\" == \"${{(F)fpath}}\" ]]; then\n\
          compinit -C -d \"$ZSH_COMPDUMP\"\n\
+         {GETENT}\
          unset zcompdump_revision zcompdump_fpath zcompdump_refresh\n\
          unset -f _omz_compdump_has_metadata\n\
          else\n\

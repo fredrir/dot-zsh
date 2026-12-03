@@ -15,7 +15,7 @@ use crate::eval::expand::{Env, Var};
 use crate::eval::state::State;
 use crate::exec::cache::{self, Cache};
 use crate::exec::fold::Folder;
-use crate::exec::{probe, process};
+use crate::exec::{probe, process, shell};
 
 const LOCATIONS: [&str; 3] = ["HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"];
 
@@ -97,7 +97,7 @@ impl Layout {
             Var::Unset => home,
             Var::Scalar(dir) if dir.is_empty() => home,
             Var::Scalar(dir) => PathBuf::from(dir),
-            Var::Unknown | Var::Array(_) => ask_zsh(environment, &zshenv)?,
+            Var::Unknown | Var::Array(_) => ask_zsh(environment, &self.config.ambient, &zshenv)?,
         }))
     }
 
@@ -191,12 +191,14 @@ fn directory(file: &Path) -> Result<Option<PathBuf>> {
     Ok(file.parent().map(Path::to_path_buf))
 }
 
-fn ask_zsh(environment: &Environment, zshenv: &Path) -> Result<PathBuf> {
+fn ask_zsh(environment: &Environment, ambient: &[String], zshenv: &Path) -> Result<PathBuf> {
     let search = State::new(BTreeMap::new(), String::new(), environment.path());
     let zsh = probe::shell(environment.shell(), &search).ok_or(ZshError::NotFound)?;
     let mut command = Command::new(&zsh);
     command
         .args(["-c", ZDOTDIR])
+        .env_clear()
+        .envs(shell::environment(environment.vars(), ambient, &[]))
         .env_remove("ZDOTDIR")
         .stdin(Stdio::null());
     let captured = process::output(&mut command, probe::TIMEOUT).map_err(|source| Error::Run {

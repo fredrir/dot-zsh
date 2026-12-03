@@ -1,11 +1,13 @@
 use std::path::Path;
 
-use crate::syntax::{Command, Cond, Logic, Program, Sublist};
+use crate::syntax::{Command, Cond, List, Logic, Program, Simple, Sublist};
 
 use super::Compiler;
-use super::rules::Helper;
-use crate::eval::expand::{self, Env, Opaque};
+use super::rules::{self, Helper};
+use crate::eval::expand::{self, Env, Opaque, Var};
+use crate::exec::probe;
 use crate::syntax::known::Known;
+use crate::syntax::script;
 use crate::syntax::walk;
 
 impl Compiler {
@@ -27,7 +29,7 @@ impl Compiler {
         Some(status)
     }
 
-    fn pipe_truth(&self, node: &Sublist, decide: Decide) -> Option<bool> {
+    pub(super) fn pipe_truth(&self, node: &Sublist, decide: Decide) -> Option<bool> {
         if node.pipe.next.is_some() || node.coproc {
             return None;
         }
@@ -38,24 +40,37 @@ impl Compiler {
     pub(super) fn truth(&self, cmd: &Command, decide: Decide) -> Option<bool> {
         match cmd {
             Command::Cond(cond) => self.cond(cond, decide),
-            Command::Arith(expr) => {
-                let (name, negated) = walk::command_test(expr.text())?;
-                Some(self.progress.state.command(name)?.is_some() != negated)
+            Command::Arith(expr) => self.arithmetic_truth(expr.text(), decide),
+            Command::Simple(simple)
+                if simple.assigns.is_empty()
+                    && simple.redirects.iter().all(rules::discards_stderr)
+                    && let Some(module) = zmodload_module(simple) =>
+            {
+                self.sticky.modules.get(&module).copied()
             }
             Command::Simple(simple) if simple.assigns.is_empty() && simple.redirects.is_empty() => {
-                let words = walk::words(simple);
+                let words = &simple.words;
                 match words.as_slice() {
-                    [word] => match Known::parse(word) {
+                    [word] => match Known::parse(word.text()) {
                         Some(Known::True | Known::Colon) => Some(true),
                         Some(Known::False) => Some(false),
                         _ => None,
                     },
                     [word, name]
-                        if Helper::parse(word) == Some(Helper::HasCmd)
+                        if Helper::parse(word.text()) == Some(Helper::HasCmd)
                             && self.helper_matches(Helper::HasCmd) =>
                     {
-                        let name = expand::scalar(name, self.env(decide))?;
+                        let name = expand::arg(name, self.env(decide))?;
                         Some(self.progress.state.command(&name)?.is_some())
+                    }
+                    [test, left, operator, right, close]
+                        if test.text() == "["
+                            && close.text() == "]"
+                            && matches!(operator.text(), "=" | "==" | "!=") =>
+                    {
+                        let name = expand::arg(right, &Opaque);
+                        self.caller_is(left.text(), name, decide)
+                            .map(|truth| truth == (operator.text() != "!="))
                     }
                     _ => None,
                 }
@@ -78,11 +93,11 @@ impl Compiler {
             },
             Cond::Unary(operator, operand) => {
                 if decide == Decide::State
-                    && let Some(truth) = self.shipped_test(operator.text(), operand.text())
+                    && let Some(truth) = self.shipped_test(operator.text(), operand)
                 {
                     return Some(truth);
                 }
-                let value = expand::scalar(operand.text(), env)?;
+                let value = expand::scalar(operand, env)?;
                 match operator.text() {
                     "-n" => Some(!value.is_empty()),
                     "-z" => Some(value.is_empty()),
@@ -101,8 +116,12 @@ impl Compiler {
                 if !matches!(operator, "==" | "=" | "!=") {
                     return None;
                 }
-                let left = expand::scalar(left.text(), env)?;
-                let pattern = expand::pattern(right.text(), env)?;
+                let name = expand::scalar(right, &Opaque);
+                if let Some(truth) = self.caller_is(left.text(), name, decide) {
+                    return Some(truth == (operator != "!="));
+                }
+                let left = expand::scalar(left, env)?;
+                let pattern = expand::pattern(right, env)?;
                 let options = glob::MatchOptions {
                     case_sensitive: true,
                     require_literal_separator: false,
@@ -114,12 +133,204 @@ impl Compiler {
         }
     }
 
+    // at startup `$funcstack[1]` is a path, `(anon)`, `(eval)`, a bundle wrapper or a function a call runs
+    fn caller_is(&self, left: &str, name: Option<String>, decide: Decide) -> Option<bool> {
+        let unquoted = left.trim_matches('"');
+        if decide == Decide::Commands || !matches!(unquoted, "$funcstack[1]" | "${funcstack[1]}") {
+            return None;
+        }
+        let name = name?;
+        let possible = name.contains('/')
+            || name.starts_with("__dz")
+            || matches!(name.as_str(), "(anon)" | "(eval)")
+            || self.sticky.calls.contains(&name);
+        (!possible).then_some(false)
+    }
+
     fn env(&self, decide: Decide) -> &dyn Env {
         match decide {
             Decide::State => &self.progress.state,
             Decide::Commands => &Opaque,
         }
     }
+
+    fn arithmetic_truth(&self, expr: &str, decide: Decide) -> Option<bool> {
+        let expr = expr.trim();
+        for operator in ["||", "&&"] {
+            if let Some((left, right)) = split_at_last_top_level(expr, operator) {
+                let left = self.arithmetic_truth(left, decide);
+                return match (operator, left) {
+                    ("||", Some(true)) => Some(true),
+                    ("&&", Some(false)) => Some(false),
+                    _ => match (left, self.arithmetic_truth(right, decide)) {
+                        (Some(_), right) => right,
+                        (None, Some(right)) if right == (operator == "||") => Some(right),
+                        (None, _) => None,
+                    },
+                };
+            }
+        }
+        if let Some(inner) = expr.strip_prefix('!') {
+            return self.arithmetic_truth(inner, decide).map(|truth| !truth);
+        }
+        if let Some(inner) = expr
+            .strip_prefix('(')
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            return self.arithmetic_truth(inner, decide);
+        }
+        if let Some(name) = set_test(expr) {
+            return self.is_set(name, decide);
+        }
+        if let Some(name) = function_test(expr) {
+            let state = &self.progress.state;
+            return match () {
+                () if decide == Decide::Commands => None,
+                () if self.sticky.modules.get(PARAMETER) != Some(&true) => None,
+                () if state.functions.contains_key(name) || state.opaque(name, true) => Some(true),
+                () if state.opaque(name, false) => None,
+                () => Some(false),
+            };
+        }
+        if let Some(name) = command_test_expansion(expr) {
+            let name = expand::scalar(&script::word(name), self.env(decide))?;
+            return Some(self.progress.state.command(&name)?.is_some());
+        }
+        let (name, negated) = walk::command_test(expr)?;
+        Some(self.progress.state.command(name)?.is_some() != negated)
+    }
+
+    // the parameters zsh/parameter provides are set wherever the build's zsh loads it
+    fn is_set(&self, name: &str, decide: Decide) -> Option<bool> {
+        let provided =
+            PARAMETER_MODULE.contains(&name) && self.sticky.modules.get(PARAMETER) == Some(&true);
+        match self.env(decide).var(name) {
+            _ if provided => Some(true),
+            Var::Unknown => None,
+            Var::Unset => Some(false),
+            Var::Scalar(_) | Var::Array(_) => Some(true),
+        }
+    }
+
+    pub(super) fn probe_modules(&mut self, lists: &[List]) {
+        let Some(zsh) = self.inputs.zsh().map(Path::to_path_buf) else {
+            return;
+        };
+        let mut wanted = Vec::new();
+        for (_, command) in walk::commands(lists) {
+            match command {
+                Command::Simple(simple) => wanted.extend(zmodload_module(simple)),
+                Command::Arith(expr) => {
+                    let provided = PARAMETER_MODULE
+                        .iter()
+                        .any(|name| expr.text().contains(&format!("+{name}")));
+                    wanted.extend(provided.then(|| PARAMETER.to_string()));
+                }
+                _ => {}
+            }
+        }
+        for module in wanted {
+            if !self.sticky.modules.contains_key(&module) {
+                let loads = probe::loads_module(&zsh, &module, &mut self.folder);
+                self.sticky.modules.insert(module, loads);
+            }
+        }
+    }
+}
+
+const PARAMETER: &str = "zsh/parameter";
+
+const PARAMETER_MODULE: &[&str] = &[
+    "aliases",
+    "builtins",
+    "commands",
+    "dirstack",
+    "dis_aliases",
+    "dis_builtins",
+    "dis_functions",
+    "dis_functions_source",
+    "dis_galiases",
+    "dis_patchars",
+    "dis_reswords",
+    "dis_saliases",
+    "funcfiletrace",
+    "funcsourcetrace",
+    "funcstack",
+    "functions",
+    "functions_source",
+    "functrace",
+    "galiases",
+    "history",
+    "historywords",
+    "jobdirs",
+    "jobstates",
+    "jobtexts",
+    "modules",
+    "nameddirs",
+    "options",
+    "parameters",
+    "patchars",
+    "reswords",
+    "saliases",
+    "userdirs",
+    "usergroups",
+];
+
+fn split_at_last_top_level<'a>(expr: &'a str, operator: &str) -> Option<(&'a str, &'a str)> {
+    let mut depth = 0usize;
+    let mut found = None;
+    for (at, c) in expr.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && expr[at..].starts_with(operator) => found = Some(at),
+            _ => {}
+        }
+    }
+    let at = found?;
+    Some((&expr[..at], &expr[at + operator.len()..]))
+}
+
+fn command_test_expansion(expr: &str) -> Option<&str> {
+    let word = expr
+        .strip_prefix("$+commands[")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .or_else(|| {
+            expr.strip_prefix("${+commands[")
+                .and_then(|rest| rest.strip_suffix("]}"))
+        })?;
+    (word.starts_with('$') && !word.contains(['[', ']', '`'])).then_some(word)
+}
+
+fn function_test(expr: &str) -> Option<&str> {
+    let name = expr
+        .strip_prefix("$+functions[")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .or_else(|| {
+            expr.strip_prefix("${+functions[")
+                .and_then(|rest| rest.strip_suffix("]}"))
+        })?;
+    let plain = !name.is_empty() && !name.contains(['$', '"', '\'', '`']);
+    plain.then_some(name)
+}
+
+fn set_test(expr: &str) -> Option<&str> {
+    let expr = expr.trim();
+    let name = expr
+        .strip_prefix("${+")
+        .and_then(|rest| rest.strip_suffix('}'))
+        .or_else(|| expr.strip_prefix("$+"))?;
+    let plain = !name.is_empty() && name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric());
+    plain.then_some(name)
+}
+
+fn zmodload_module(simple: &Simple) -> Option<String> {
+    let [command, module] = simple.words.as_slice() else {
+        return None;
+    };
+    let command = expand::arg(command, &Opaque)?;
+    let module = expand::arg(module, &Opaque).filter(|module| !module.starts_with(['-', '+']))?;
+    (command == "zmodload").then_some(module)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

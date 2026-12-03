@@ -12,6 +12,9 @@ use crate::exec::cache::{self, Cache};
 use crate::exec::env::Inherited;
 use crate::exec::probe;
 
+// zsh reads its startup files from there, so it is as the build environment has it
+const ZDOTDIR: &str = "ZDOTDIR";
+
 pub(super) struct Plan {
     pub config: Config,
     pub paths: Paths,
@@ -36,10 +39,13 @@ pub(super) struct Zsh {
 impl Plan {
     pub(super) fn new(layout: Layout, environment: &Environment) -> Result<(Self, Cache)> {
         let config = layout.config;
-        let ambient = environment.ambient(&config.ambient);
+        let zdotdir = environment.ambient(&[ZDOTDIR.to_string()]);
+        let mut ambient = zdotdir.clone();
+        ambient.extend(environment.ambient(&config.ambient));
         let host = environment.host()?;
         let path = environment.path();
-        let system_ambient = environment.ambient(&config.system.ambient);
+        let mut system_ambient = zdotdir;
+        system_ambient.extend(environment.ambient(&config.system.ambient));
         let mut cache = Cache::load(layout.output.join(cache::FILE));
         let inherited = environment.inherited();
         let search = State::new(BTreeMap::new(), host.clone(), path.clone());

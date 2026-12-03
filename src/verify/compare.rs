@@ -39,6 +39,10 @@ impl Dump {
     pub(super) fn function(&self, name: &str) -> Option<&String> {
         self.0.get("functions")?.get(name)
     }
+
+    fn widget(&self, name: &str) -> Option<&String> {
+        self.0.get("widgets")?.get(name)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -118,6 +122,7 @@ fn cut(text: &str, width: usize) -> String {
 pub(super) fn differences(bundle: &Dump, sources: &Dump, expected: &Expected) -> Vec<Difference> {
     let bundle = normalize(bundle, Some(expected));
     let sources = normalize(sources, None);
+    let rerouted = rerouted(&bundle, &sources);
     let empty = BTreeMap::new();
     let tables: BTreeSet<&String> = bundle.0.keys().chain(sources.0.keys()).collect();
     let mut found = Vec::new();
@@ -129,7 +134,10 @@ pub(super) fn differences(bundle: &Dump, sources: &Dump, expected: &Expected) ->
         let names: BTreeSet<&String> = left.keys().chain(right.keys()).collect();
         for name in names {
             let (left, right) = (left.get(name), right.get(name));
-            if !same(table, name, left, right, expected) {
+            let rerouted = rerouted
+                .get(table.as_str())
+                .is_some_and(|names| names.contains(name));
+            if !rerouted && !same(table, name, left, right, expected) {
                 found.push(Difference {
                     table: table.clone(),
                     name: name.clone(),
@@ -204,6 +212,70 @@ fn hook_order(value: &str) -> String {
         .join("\n")
 }
 
+fn rerouted(bundle: &Dump, sources: &Dump) -> BTreeMap<&'static str, BTreeSet<String>> {
+    let hooks: BTreeSet<String> = [bundle, sources].into_iter().flat_map(hooks).collect();
+    let (mut widgets, mut styles) = (BTreeSet::new(), BTreeSet::new());
+    for hook in hooks {
+        if runs(bundle, &hook) != runs(sources, &hook) {
+            continue;
+        }
+        for (side, other) in [(bundle, sources), (sources, bundle)] {
+            widgets.extend(
+                listed(side, &hook)
+                    .into_iter()
+                    .filter(|name| side.widget(name) == Some(name) && other.widget(name).is_none()),
+            );
+        }
+        styles.insert(format!("{hook} widgets"));
+        widgets.insert(hook);
+    }
+    BTreeMap::from([("widgets", widgets), ("zstyles", styles)])
+}
+
+fn hooks(dump: &Dump) -> Vec<String> {
+    let widgets = dump.0.get("widgets").into_iter().flat_map(BTreeMap::keys);
+    let styles = dump
+        .0
+        .get("zstyles")
+        .into_iter()
+        .flat_map(BTreeMap::keys)
+        .filter_map(|name| name.strip_suffix(" widgets"));
+    widgets
+        .map(String::as_str)
+        .chain(styles)
+        .filter(|name| name.starts_with("zle-"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn runs(dump: &Dump, hook: &str) -> Vec<String> {
+    let run = |name: &str| match dump.widget(name).map(String::as_str) {
+        Some("builtin") => format!(".{name}"),
+        Some(value) => value.to_string(),
+        None => format!("{name} (none)"),
+    };
+    match dump.widget(hook) {
+        Some(value) if !azhw(hook, value) => vec![value.clone()],
+        _ => listed(dump, hook).iter().map(|name| run(name)).collect(),
+    }
+}
+
+fn listed(dump: &Dump, hook: &str) -> Vec<String> {
+    match dump.widget(hook) {
+        Some(value) if !azhw(hook, value) => Vec::new(),
+        _ => dump
+            .0
+            .get("zstyles")
+            .and_then(|styles| styles.get(&format!("{hook} widgets")))
+            .map(|value| hook_order(value).lines().map(str::to_string).collect())
+            .unwrap_or_default(),
+    }
+}
+
+fn azhw(hook: &str, value: &str) -> bool {
+    value.strip_prefix("user:azhw:") == Some(hook)
+}
+
 fn same(
     table: &str,
     name: &str,
@@ -216,20 +288,17 @@ fn same(
         (Some(bundle), Some(sources)) if bundle == sources => true,
         (None, _) | (_, None) if table == "types" => true,
         (Some(_), Some(_)) if table == "parameters" && ignored() => true,
-        (Some(bundle), None) if queue_residue(table, name, bundle) => true,
+        (Some(_), None) if queue_residue(table, name) => true,
         _ if complist_wrapped(table, name, bundle, sources) => true,
         (Some(bundle), Some(sources)) if table == "functions" => rewritten(bundle, sources),
         _ => false,
     }
 }
 
-fn queue_residue(table: &str, name: &str, value: &str) -> bool {
+fn queue_residue(table: &str, name: &str) -> bool {
     match table {
         "functions" => name == "add-zle-hook-widget" || name.starts_with("azhw:"),
-        "widgets" => {
-            matches!(name, "_defer_drain" | "_defer_typeahead")
-                || (name.starts_with("zle-") && value.starts_with("user:azhw:"))
-        }
+        "widgets" => matches!(name, "_defer_drain" | "_defer_typeahead"),
         "zstyles" => name == "zle-hook types",
         _ => false,
     }

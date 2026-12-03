@@ -1,34 +1,35 @@
 use std::path::PathBuf;
 
-use super::{Helper, function_call};
+use super::{Helper, function_call, unfollowed};
 use crate::compile::{Compiler, Cx, Mode};
 use crate::eval::expand::{self, Env, Var};
+use crate::syntax::Word;
 
 pub(in crate::compile) fn omz_source(
     compiler: &mut Compiler,
-    args: &[String],
+    args: &[Word],
     rewrite: bool,
     cx: &Cx,
 ) -> (Option<String>, bool) {
     if !compiler.helper_ok(Helper::OmzSource) || compiler.progress.state.omz_alias_styles {
-        return (None, false);
+        return unfollowed(compiler);
     }
     let [arg] = args else {
-        return (None, false);
+        return unfollowed(compiler);
     };
-    let Some(relative) = expand::scalar(arg, &compiler.progress.state) else {
-        return (None, false);
+    let Some(relative) = expand::arg(arg, &compiler.progress.state) else {
+        return unfollowed(compiler);
     };
     let (Var::Scalar(zsh), custom) = (
         compiler.progress.state.var("ZSH"),
         compiler.progress.state.var("ZSH_CUSTOM"),
     ) else {
-        return (None, false);
+        return unfollowed(compiler);
     };
     let custom = match custom {
         Var::Scalar(custom) => custom,
         Var::Unset => String::new(),
-        _ => return (None, false),
+        _ => return unfollowed(compiler),
     };
     let path = [format!("{custom}/{relative}"), format!("{zsh}/{relative}")]
         .into_iter()

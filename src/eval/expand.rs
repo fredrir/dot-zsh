@@ -3,6 +3,9 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use super::options::Opt;
+use crate::syntax::{Brace, BraceKind, Operation, Param, Part, Plain, Subscript, Word};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Var {
     Unknown,
@@ -13,6 +16,10 @@ pub(crate) enum Var {
 
 pub(crate) trait Env {
     fn var(&self, name: &str) -> Var;
+
+    fn option(&self, _: Opt) -> Option<bool> {
+        None
+    }
 }
 
 pub(crate) struct Opaque;
@@ -23,385 +30,946 @@ impl Env for Opaque {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode {
-    Args,
-    Scalar,
-}
-
-pub(crate) fn words(word: &str, env: &dyn Env, mode: Mode) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    let alternatives = if mode == Mode::Args {
-        braces(word)?
-    } else {
-        vec![word.to_string()]
+pub(crate) fn words(word: &Word, env: &dyn Env) -> Option<Vec<String>> {
+    let eval = Eval {
+        env,
+        context: Context::Args,
     };
-    for alternative in alternatives {
-        out.extend(one(&alternative, env, mode)?);
+    let mut out = Vec::new();
+    if let Some(plain) = word.plain() {
+        eval.generate(field(plain)?, &mut out)?;
+        return Some(out);
+    }
+    let parts = word.parts()?;
+    if !eval.expanding(&parts.braces)? {
+        for field in eval.fields(&parts.list)? {
+            if !field.chars.is_empty() || field.kept {
+                eval.generate(field, &mut out)?;
+            }
+        }
+        return Some(out);
+    }
+    for alternative in expand_braces(&parts.list, &parts.braces)? {
+        let [field] = <[Field; 1]>::try_from(eval.fields(&alternative)?).ok()?;
+        eval.generate(field, &mut out)?;
     }
     Some(out)
 }
 
-pub(crate) fn scalar(word: &str, env: &dyn Env) -> Option<String> {
-    let mut values = words(word, env, Mode::Scalar)?;
+pub(crate) fn arg(word: &Word, env: &dyn Env) -> Option<String> {
+    let mut values = words(word, env)?;
     match values.len() {
-        0 => Some(String::new()),
         1 => values.pop(),
         _ => None,
     }
 }
 
+pub(crate) fn scalar(word: &Word, env: &dyn Env) -> Option<String> {
+    Eval::single(env, Context::Scalar, word).map(|field| field.text())
+}
+
+pub(crate) fn assigned(word: &Word, env: &dyn Env) -> Option<String> {
+    Eval::single(env, Context::Assign, word).map(|field| field.text())
+}
+
+pub(crate) fn pattern(word: &Word, env: &dyn Env) -> Option<glob::Pattern> {
+    let field = Eval::single(env, Context::Pattern, word)?;
+    compile_pattern(&field.chars, env)
+}
+
+pub(crate) fn text_pattern(text: &str, env: &dyn Env) -> Option<glob::Pattern> {
+    let chars: Vec<Char> = text
+        .chars()
+        .map(|value| Char {
+            value,
+            active: true,
+        })
+        .collect();
+    compile_pattern(&chars, env)
+}
+
+pub(crate) fn positional(word: &Word) -> Option<usize> {
+    let parts = word.parts()?;
+    let param = match parts.list.as_slice() {
+        [Part::Param(param)] => param,
+        [Part::Double(inner)] => match inner.as_slice() {
+            [Part::Param(param)] => param,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let plain = param.subscript.is_none() && matches!(param.operation, Operation::None);
+    let digits = !param.name.is_empty() && param.name.bytes().all(|b| b.is_ascii_digit());
+    (plain && digits).then(|| param.name.parse().ok()).flatten()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Context {
+    Args,
+    Scalar,
+    Assign,
+    Pattern,
+}
+
 #[derive(Clone, Copy)]
 struct Char {
     value: char,
-    quoted: bool,
+    active: bool,
 }
 
-pub(crate) fn pattern(word: &str, env: &dyn Env) -> Option<glob::Pattern> {
-    let (chars, _) = characters(word, env)?;
-    if chars
-        .iter()
-        .any(|c| !c.quoted && matches!(c.value, '(' | ')' | '|' | '#' | '^' | '~' | '<' | '>'))
-    {
-        return None;
-    }
-    let mut pattern = String::new();
-    for c in &chars {
-        if c.quoted || !matches!(c.value, '*' | '?' | '[' | ']') {
-            pattern.push_str(&glob::Pattern::escape(&c.value.to_string()));
-        } else {
-            pattern.push(c.value);
-        }
-    }
-    glob::Pattern::new(&pattern).ok()
+#[derive(Clone, Default)]
+struct Field {
+    chars: Vec<Char>,
+    kept: bool,
 }
 
-fn characters(word: &str, env: &dyn Env) -> Option<(Vec<Char>, bool)> {
-    let mut parser = Parser {
-        chars: word.chars().collect(),
-        pos: 0,
-        env,
-        out: Vec::new(),
-        any_quote: false,
-    };
-    parser.tilde()?;
-    parser.word(false)?;
-    Some((parser.out, parser.any_quote))
-}
+impl Field {
+    fn literal(text: &str) -> Self {
+        let mut field = Self::default();
+        field.push_str(text);
+        field
+    }
 
-fn one(word: &str, env: &dyn Env, mode: Mode) -> Option<Vec<String>> {
-    if let Some(elements) = whole_array(word, env, mode) {
-        return Some(elements);
+    fn push_str(&mut self, text: &str) {
+        self.chars.extend(text.chars().map(|value| Char {
+            value,
+            active: false,
+        }));
     }
-    let (out, any_quote) = characters(word, env)?;
-    if mode == Mode::Args {
-        if let Some(matches) = glob(&out)? {
-            return Some(matches);
-        }
-        if out.is_empty() && !any_quote {
-            return Some(Vec::new());
-        }
-    }
-    Some(vec![out.iter().map(|c| c.value).collect()])
-}
 
-fn whole_array(word: &str, env: &dyn Env, mode: Mode) -> Option<Vec<String>> {
-    let (name, quoted) = if let Some(inner) = word
-        .strip_prefix("\"${")
-        .and_then(|rest| rest.strip_suffix("[@]}\""))
-    {
-        (inner, true)
-    } else if let Some(inner) = word
-        .strip_prefix("${")
-        .and_then(|rest| rest.strip_suffix('}'))
-    {
-        (inner, false)
-    } else {
-        (word.strip_prefix('$')?, false)
-    };
-    if !is_name(name) {
-        return None;
-    }
-    match env.var(name) {
-        Var::Array(elements) if mode == Mode::Args => Some(if quoted {
-            elements
-        } else {
-            elements
-                .into_iter()
-                .filter(|element| !element.is_empty())
-                .collect()
-        }),
-        _ => None,
+    fn text(&self) -> String {
+        self.chars.iter().map(|c| c.value).collect()
     }
 }
 
-struct Parser<'a> {
-    chars: Vec<char>,
-    pos: usize,
+enum Generated {
+    Literal,
+    Matches(Vec<String>),
+}
+
+enum Value {
+    One(Field),
+    Many(Vec<String>, Option<Subscript>),
+}
+
+struct Eval<'a> {
     env: &'a dyn Env,
-    out: Vec<Char>,
-    any_quote: bool,
+    context: Context,
 }
 
-impl Parser<'_> {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
+impl Eval<'_> {
+    fn single(env: &dyn Env, context: Context, word: &Word) -> Option<Field> {
+        let eval = Eval { env, context };
+        if let Some(plain) = word.plain() {
+            return eval.filename(field(plain)?);
+        }
+        let mut fields = eval.fields(&word.parts()?.list)?;
+        let [field] = fields.as_mut_slice() else {
+            return None;
+        };
+        eval.filename(std::mem::take(field))
     }
 
-    fn push(&mut self, value: char, quoted: bool) {
-        self.out.push(Char { value, quoted });
+    fn generate(&self, field: Field, out: &mut Vec<String>) -> Option<()> {
+        let field = self.filename(field)?;
+        match self.glob(&field.chars)? {
+            Generated::Matches(matches) => out.extend(matches),
+            Generated::Literal => out.push(field.text()),
+        }
+        Some(())
     }
 
-    fn push_str(&mut self, value: &str, quoted: bool) {
-        for character in value.chars() {
-            self.push(character, quoted);
+    fn on(&self, option: Opt) -> Option<bool> {
+        self.env.option(option)
+    }
+
+    fn expanding(&self, braces: &[Brace]) -> Option<bool> {
+        let expanding = braces.iter().any(|brace| brace.kind != BraceKind::Literal);
+        let classes = braces
+            .iter()
+            .any(|brace| brace.kind == BraceKind::Literal && brace.end - brace.start > 2);
+        let refused = (expanding && self.on(Opt::IgnoreBraces) != Some(false))
+            || (classes && self.on(Opt::BraceCcl) != Some(false));
+        (!refused).then_some(expanding)
+    }
+
+    fn fields(&self, parts: &[Part]) -> Option<Vec<Field>> {
+        if let [Part::Double(inner)] = parts
+            && let [Part::Param(param)] = inner.as_slice()
+            && param.subscript == Some(Subscript::All)
+            && self.context == Context::Args
+        {
+            return self.elements(param);
+        }
+        let mut fields = vec![Field::default()];
+        for (index, part) in parts.iter().enumerate() {
+            match part {
+                Part::Text { text, .. } => text_into(text, last(&mut fields))?,
+                Part::Quoted(text) => {
+                    let field = last(&mut fields);
+                    field.push_str(text);
+                    field.kept = true;
+                }
+                Part::Double(inner) => {
+                    for (index, part) in inner.iter().enumerate() {
+                        match part {
+                            Part::Quoted(text) => last(&mut fields).push_str(text),
+                            Part::Param(param) if !modified(param, inner.get(index + 1)) => {
+                                self.param(param, true, &mut fields)?;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    last(&mut fields).kept = true;
+                }
+                Part::Param(param) if !modified(param, parts.get(index + 1)) => {
+                    self.param(param, false, &mut fields)?;
+                }
+                Part::Param(_) | Part::Unknown => return None,
+            }
+        }
+        Some(fields)
+    }
+
+    fn elements(&self, param: &Param) -> Option<Vec<Field>> {
+        if self.on(Opt::KshArrays) != Some(false) {
+            return None;
+        }
+        let elements = match &param.operation {
+            Operation::None => match self.lookup(&param.name)? {
+                Var::Array(elements) => elements,
+                _ => return None,
+            },
+            Operation::Filter(_) => match self.value(param, true)? {
+                Value::Many(elements, _) => elements,
+                Value::One(_) => return None,
+            },
+            _ => return None,
+        };
+        let fields = elements.iter().map(|element| Field {
+            kept: true,
+            ..Field::literal(element)
+        });
+        Some(fields.collect())
+    }
+
+    fn lookup(&self, name: &str) -> Option<Var> {
+        let mut chars = name.chars();
+        let valid = chars
+            .next()
+            .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+            && chars.all(|c| c == '_' || c.is_ascii_alphanumeric());
+        let positional = !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit());
+        (valid || positional).then(|| self.env.var(name))
+    }
+
+    fn param(&self, param: &Param, quoted: bool, fields: &mut Vec<Field>) -> Option<()> {
+        let value = self.value(param, quoted)?;
+        self.place(value, quoted, fields)
+    }
+
+    fn place(&self, value: Value, quoted: bool, fields: &mut Vec<Field>) -> Option<()> {
+        match value {
+            Value::One(field) => {
+                if !quoted {
+                    self.unquoted(&field.text())?;
+                }
+                let target = last(fields);
+                target.chars.extend(field.chars);
+                target.kept |= field.kept;
+            }
+            Value::Many(elements, subscript) => {
+                let joined = quoted || self.context != Context::Args;
+                match (joined, subscript) {
+                    (true, Some(Subscript::All)) if quoted => return None,
+                    (true, _) => {
+                        let value = elements.join(&self.separator()?);
+                        if !quoted {
+                            self.unquoted(&value)?;
+                        }
+                        last(fields).push_str(&value);
+                    }
+                    (false, _) => {
+                        if self.on(Opt::RcExpandParam) != Some(false) {
+                            return None;
+                        }
+                        for element in &elements {
+                            self.unquoted(element)?;
+                        }
+                        let mut elements = elements.iter();
+                        if let Some(first) = elements.next() {
+                            last(fields).push_str(first);
+                        }
+                        fields.extend(elements.map(|element| Field::literal(element)));
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn unquoted(&self, value: &str) -> Option<()> {
+        let split = self.context == Context::Args
+            && self.on(Opt::ShWordSplit) != Some(false)
+            && !value.is_empty()
+            && self
+                .separators()
+                .is_none_or(|ifs| value.contains(|c| ifs.contains(c)));
+        let substituted = self.on(Opt::GlobSubst) != Some(false)
+            && value.contains([
+                '*', '?', '[', ']', '^', '#', '~', '(', ')', '|', '<', '>', '=', '\\',
+            ]);
+        (!split && !substituted).then_some(())
+    }
+
+    fn separators(&self) -> Option<String> {
+        match self.env.var("IFS") {
+            Var::Scalar(ifs) => Some(ifs),
+            Var::Unset => Some(" \t\n\0".to_string()),
+            Var::Unknown | Var::Array(_) => None,
         }
     }
 
-    fn tilde(&mut self) -> Option<()> {
-        if self.peek() != Some('~') {
-            return Some(());
+    fn separator(&self) -> Option<String> {
+        match self.env.var("IFS") {
+            Var::Scalar(ifs) => Some(ifs.chars().take(1).collect()),
+            Var::Unset => Some(" ".to_string()),
+            Var::Unknown | Var::Array(_) => None,
         }
-        let rest = self.chars.get(1).copied();
-        if rest.is_some_and(|c| c != '/') {
+    }
+
+    fn value(&self, param: &Param, quoted: bool) -> Option<Value> {
+        let var = self.lookup(&param.name)?;
+        let arrays = matches!(var, Var::Array(_)) || param.subscript.is_some();
+        if arrays && self.on(Opt::KshArrays) != Some(false) {
+            return None;
+        }
+        match &param.operation {
+            Operation::None => self.plain(var, param.subscript),
+            Operation::Default { colon, word } => match set(&var, *colon)? {
+                true => self.plain(var, param.subscript),
+                false => self.operand(word, quoted),
+            },
+            Operation::Alternate { colon, word } => match set(&var, *colon)? {
+                true => self.operand(word, quoted),
+                false => Some(Value::One(Field::default())),
+            },
+            Operation::Modifiers(modifiers) => {
+                let value = match (var, param.subscript) {
+                    (Var::Scalar(value), None) => value,
+                    (Var::Unset, None) if self.on(Opt::Unset) == Some(true) => String::new(),
+                    _ => return None,
+                };
+                Some(Value::One(Field::literal(&modify_all(&value, modifiers)?)))
+            }
+            Operation::Filter(word) => {
+                let eval = Eval {
+                    env: self.env,
+                    context: Context::Pattern,
+                };
+                let [field] = <[Field; 1]>::try_from(eval.fields(word)?).ok()?;
+                let pattern = compile_pattern(&field.chars, self.env)?;
+                let options = glob::MatchOptions {
+                    case_sensitive: true,
+                    require_literal_separator: false,
+                    require_literal_leading_dot: false,
+                };
+                let kept = |value: &String| !pattern.matches_with(value, options);
+                match (var, param.subscript) {
+                    (Var::Array(elements), subscript) => Some(Value::Many(
+                        elements.into_iter().filter(kept).collect(),
+                        subscript,
+                    )),
+                    (Var::Scalar(value), None) => Some(Value::One(match kept(&value) {
+                        true => Field::literal(&value),
+                        false => Field::default(),
+                    })),
+                    (var, subscript) => self.plain(var, subscript),
+                }
+            }
+        }
+    }
+
+    fn plain(&self, var: Var, subscript: Option<Subscript>) -> Option<Value> {
+        match (var, subscript) {
+            (Var::Unset, _) if self.on(Opt::Unset) == Some(true) => {
+                Some(Value::One(Field::default()))
+            }
+            (Var::Scalar(value), None) => Some(Value::One(Field::literal(&value))),
+            (Var::Array(elements), subscript) => Some(Value::Many(elements, subscript)),
+            (Var::Unknown | Var::Unset | Var::Scalar(_), _) => None,
+        }
+    }
+
+    fn operand(&self, word: &[Part], quoted: bool) -> Option<Value> {
+        let mut fields = vec![Field::default()];
+        for (index, part) in word.iter().enumerate() {
+            match (part, quoted) {
+                (Part::Text { text, .. }, false) => text_into(text, last(&mut fields))?,
+                (Part::Text { text, .. }, true) if !text.contains(['\\', '\'', '"', '`', '$']) => {
+                    let field = last(&mut fields);
+                    field.push_str(text);
+                    field.kept |= !text.is_empty();
+                }
+                (Part::Quoted(text), false) => {
+                    let field = last(&mut fields);
+                    field.push_str(text);
+                    field.kept = true;
+                }
+                (Part::Double(inner), _) => {
+                    for part in inner {
+                        match part {
+                            Part::Quoted(text) => last(&mut fields).push_str(text),
+                            Part::Param(param) if matches!(param.operation, Operation::None) => {
+                                self.param(param, true, &mut fields)?;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    last(&mut fields).kept = true;
+                }
+                (Part::Param(param), _) if !modified(param, word.get(index + 1)) => {
+                    match self.value(param, quoted)? {
+                        Value::Many(..) if !quoted => return None,
+                        value => self.place(value, quoted, &mut fields)?,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let [field] = fields.as_mut_slice() else {
+            return None;
+        };
+        let field = std::mem::take(field);
+        let field = match field.chars.first() {
+            Some(Char {
+                value: '~',
+                active: true,
+            }) => self.tilde(field, 0)?,
+            _ => field,
+        };
+        Some(Value::One(field))
+    }
+
+    fn filename(&self, field: Field) -> Option<Field> {
+        let mut field = match field.chars.first() {
+            Some(Char {
+                value: '~',
+                active: true,
+            }) => self.tilde(field, 0)?,
+            Some(Char {
+                value: '=',
+                active: true,
+            }) if self.on(Opt::Equals) != Some(false) => return None,
+            _ => field,
+        };
+        match self.context {
+            Context::Args => {
+                let magic = self.on(Opt::MagicEqualSubst) != Some(false)
+                    && field
+                        .chars
+                        .iter()
+                        .skip(1)
+                        .position(is_active('='))
+                        .is_some_and(|equals| {
+                            field.chars[equals + 2..]
+                                .iter()
+                                .any(|c| is_active('~')(c) || is_active('=')(c))
+                        });
+                (!magic).then_some(field)
+            }
+            Context::Assign => {
+                let mut index = 0;
+                while index + 1 < field.chars.len() {
+                    if is_active(':')(&field.chars[index]) {
+                        match field.chars[index + 1] {
+                            Char {
+                                value: '~',
+                                active: true,
+                            } => field = self.tilde(field, index + 1)?,
+                            Char {
+                                value: '=',
+                                active: true,
+                            } if self.on(Opt::Equals) != Some(false) => return None,
+                            _ => {}
+                        }
+                    }
+                    index += 1;
+                }
+                let globbed = field
+                    .chars
+                    .iter()
+                    .any(|c| c.active && matches!(c.value, '*' | '?' | '['));
+                (!globbed || self.on(Opt::GlobAssign) == Some(false)).then_some(field)
+            }
+            Context::Scalar | Context::Pattern => Some(field),
+        }
+    }
+
+    fn tilde(&self, mut field: Field, at: usize) -> Option<Field> {
+        let ends = match field.chars.get(at + 1) {
+            None => true,
+            Some(c) => is_active('/')(c) || (self.context == Context::Assign && is_active(':')(c)),
+        };
+        if !ends || self.on(Opt::ShFileExpansion) != Some(false) {
             return None;
         }
         let Var::Scalar(home) = self.env.var("HOME") else {
             return None;
         };
-        self.pos = 1;
-        self.push_str(&home, true);
-        Some(())
+        let home = Field::literal(&home);
+        field.chars.splice(at..=at, home.chars);
+        Some(field)
     }
 
-    fn word(&mut self, in_double: bool) -> Option<()> {
-        while let Some(character) = self.peek() {
-            match character {
-                '"' if in_double => return Some(()),
-                '"' => {
-                    self.pos += 1;
-                    self.any_quote = true;
-                    self.word(true)?;
-                    if self.peek() != Some('"') {
-                        return None;
-                    }
-                    self.pos += 1;
-                }
-                '\'' if !in_double => {
-                    self.pos += 1;
-                    self.any_quote = true;
-                    loop {
-                        let next = self.peek()?;
-                        self.pos += 1;
-                        if next == '\'' {
-                            break;
-                        }
-                        self.push(next, true);
-                    }
-                }
-                '\\' => {
-                    let next = *self.chars.get(self.pos + 1)?;
-                    self.pos += 2;
-                    if in_double && !matches!(next, '$' | '`' | '"' | '\\' | '\n') {
-                        self.push('\\', true);
-                    }
-                    if next != '\n' {
-                        self.push(next, true);
-                    }
-                }
-                '$' => self.dollar(in_double)?,
-                '`' => return None,
-                '=' if self.pos == 0 && !in_double => return None,
-                _ => {
-                    self.pos += 1;
-                    self.push(character, in_double);
-                }
-            }
+    fn glob(&self, chars: &[Char]) -> Option<Generated> {
+        let bracket = matches!(chars, [c] if c.value == '[' || c.value == ']');
+        if bracket || self.on(Opt::Glob) == Some(false) {
+            return Some(Generated::Literal);
         }
-        if in_double { None } else { Some(()) }
-    }
-
-    fn dollar(&mut self, in_double: bool) -> Option<()> {
-        match self.chars.get(self.pos + 1).copied() {
-            Some('\'') if !in_double => {
-                self.pos += 2;
-                self.any_quote = true;
-                loop {
-                    let next = self.peek()?;
-                    self.pos += 1;
-                    match next {
-                        '\'' => break,
-                        '\\' => {
-                            let escaped = self.peek()?;
-                            self.pos += 1;
-                            let value = match escaped {
-                                'n' => '\n',
-                                't' => '\t',
-                                'e' | 'E' => '\x1b',
-                                'a' => '\x07',
-                                '\\' | '\'' | '"' => escaped,
-                                _ => return None,
-                            };
-                            self.push(value, true);
-                        }
-                        _ => self.push(next, true),
-                    }
-                }
-                Some(())
-            }
-            Some('{') => {
-                let start = self.pos + 2;
-                let end = matching_brace(&self.chars, start)?;
-                let inner: String = self.chars[start..end].iter().collect();
-                self.pos = end + 1;
-                let value = self.braced(&inner)?;
-                self.push_str(&value, in_double);
-                Some(())
-            }
-            Some(c) if c == '_' || c.is_ascii_alphabetic() => {
-                let start = self.pos + 1;
-                let mut end = start;
-                while self
-                    .chars
-                    .get(end)
-                    .is_some_and(|c| *c == '_' || c.is_ascii_alphanumeric())
-                {
-                    end += 1;
-                }
-                let name: String = self.chars[start..end].iter().collect();
-                self.pos = end;
-                if self.peek() == Some('[') {
+        let (chars, null) = match chars.last() {
+            Some(last) if is_active(')')(last) => {
+                let open = chars.iter().rposition(is_active('('))?;
+                let qualifiers: String = chars[open + 1..chars.len() - 1]
+                    .iter()
+                    .map(|c| c.value)
+                    .collect();
+                let bare = self.on(Opt::BareGlobQual) == Some(true)
+                    && self.on(Opt::KshGlob) == Some(false)
+                    && self.on(Opt::ShGlob) == Some(false);
+                if qualifiers != "N" || open == 0 || !bare {
                     return None;
                 }
-                let mut value = scalar_value(self.env.var(&name), in_double)?;
-                while self.peek() == Some(':') {
-                    let modifier = self.chars.get(self.pos + 1).copied()?;
-                    if !"Aahtrelu".contains(modifier) {
-                        break;
-                    }
-                    value = modify(&value, modifier)?;
-                    self.pos += 2;
-                }
-                self.push_str(&value, in_double);
-                Some(())
+                (&chars[..open], true)
             }
-            _ => None,
+            _ => (chars, false),
+        };
+        specials(chars, self.env)?;
+        let wild = chars
+            .iter()
+            .any(|c| c.active && matches!(c.value, '*' | '?' | '['));
+        if !wild && !null {
+            return Some(Generated::Literal);
         }
-    }
-
-    fn braced(&self, inner: &str) -> Option<String> {
-        let name_end = inner
-            .find(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
-            .unwrap_or(inner.len());
-        let name = &inner[..name_end];
-        if !is_name(name) {
+        let defaults = [
+            (Opt::Glob, true),
+            (Opt::CaseGlob, true),
+            (Opt::GlobDots, false),
+            (Opt::GlobStarShort, false),
+            (Opt::MarkDirs, false),
+            (Opt::NumericGlobSort, false),
+        ];
+        let absolute = chars.first().is_some_and(|c| c.value == '/');
+        if !absolute
+            || defaults
+                .iter()
+                .any(|(option, on)| self.on(*option) != Some(*on))
+        {
             return None;
         }
-        let rest = &inner[name_end..];
-        let var = self.env.var(name);
-        if rest.is_empty() {
-            return scalar_value(var, true);
+        let options = glob::MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: true,
+        };
+        let mut matches = Vec::new();
+        for path in glob::glob_with(&compile(chars, false)?, options).ok()? {
+            matches.push(path.ok()?.into_os_string().into_string().ok()?);
         }
-        for (operator, colon) in [(":-", true), ("-", false), (":+", true), ("+", false)] {
-            let Some(word) = rest.strip_prefix(operator) else {
-                continue;
-            };
-            let set = match &var {
-                Var::Unknown => return None,
-                Var::Unset => false,
-                Var::Scalar(value) => !(colon && value.is_empty()),
-                Var::Array(values) => !(colon && values.is_empty()),
-            };
-            let use_word = if operator.ends_with('-') { !set } else { set };
-            return if use_word {
-                scalar(word, self.env)
-            } else if operator.ends_with('-') {
-                scalar_value(var, true)
-            } else {
-                Some(String::new())
-            };
-        }
-        if rest.starts_with(':') {
-            let mut value = scalar_value(var, true)?;
-            let mut modifiers = rest.chars();
-            while let Some(colon) = modifiers.next() {
-                if colon != ':' {
-                    return None;
-                }
-                value = modify(&value, modifiers.next()?)?;
-            }
-            return Some(value);
-        }
-        None
+        matches.sort();
+        let ordered = matches.windows(2).all(|pair| collates(&pair[0], &pair[1]));
+        (ordered && (null || !matches.is_empty())).then_some(Generated::Matches(matches))
     }
 }
 
-fn is_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
-        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+fn specials(chars: &[Char], env: &dyn Env) -> Option<()> {
+    let extended = env.option(Opt::ExtendedGlob) != Some(false);
+    let special = chars.iter().filter(|c| c.active).any(|c| match c.value {
+        '(' | ')' | '|' | '<' | '>' => true,
+        '^' | '#' | '~' => extended,
+        _ => false,
+    });
+    (!special).then_some(())
 }
 
-fn scalar_value(var: Var, quoted: bool) -> Option<String> {
-    match var {
-        Var::Unset => Some(String::new()),
-        Var::Scalar(value) => Some(value),
-        Var::Array(values) if quoted => Some(values.join(" ")),
-        Var::Unknown | Var::Array(_) => None,
-    }
+fn compile_pattern(chars: &[Char], env: &dyn Env) -> Option<glob::Pattern> {
+    specials(chars, env)?;
+    glob::Pattern::new(&compile(chars, true)?).ok()
 }
 
-fn matching_brace(chars: &[char], start: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut index = start;
+fn compile(chars: &[Char], matching: bool) -> Option<String> {
+    let mut out = String::new();
+    let mut index = 0;
     while let Some(c) = chars.get(index) {
-        match c {
-            '{' => depth += 1,
-            '}' if depth == 0 => return Some(index),
-            '}' => depth -= 1,
-            '\\' => index += 1,
-            _ => {}
+        let doubled = is_active('*')(c) && chars.get(index + 1).is_some_and(is_active('*'));
+        match (c.active, c.value) {
+            _ if doubled && !matching => return None,
+            _ if doubled => {}
+            (true, '*' | '?') => out.push(c.value),
+            (true, '[') => {
+                index = class(chars, index + 1, &mut out)?;
+                continue;
+            }
+            _ => out.push_str(&glob::Pattern::escape(&c.value.to_string())),
         }
         index += 1;
     }
-    None
+    Some(out)
+}
+
+fn class(chars: &[Char], mut index: usize, out: &mut String) -> Option<usize> {
+    out.push('[');
+    if chars
+        .get(index)
+        .is_some_and(|c| is_active('!')(c) || is_active('^')(c))
+    {
+        out.push('!');
+        index += 1;
+    }
+    let first = index;
+    loop {
+        let c = chars.get(index)?;
+        match (c.active, c.value) {
+            (true, ']') if index > first => {
+                out.push(']');
+                return Some(index + 1);
+            }
+            (true, '[') if chars.get(index + 1).is_some_and(|c| c.value == ':') => return None,
+            (true, ']' | '!' | '^' | '\\') | (false, _) => return None,
+            (true, value) => out.push(value),
+        }
+        index += 1;
+    }
+}
+
+// zsh sorts matches by the locale's collation; an order is kept only where C and UTF-8 locales agree
+fn collates(left: &str, right: &str) -> bool {
+    let class = |byte: u8| match byte {
+        b'0'..=b'9' => Some(Collation::Digit),
+        b'a'..=b'z' => Some(Collation::Lower),
+        b'A'..=b'Z' => Some(Collation::Upper),
+        b' '..=b'/' if cfg!(target_os = "macos") => Some(Collation::Punctuation),
+        _ => None,
+    };
+    let differing = left.bytes().zip(right.bytes()).find(|(l, r)| l != r);
+    match differing.map(|(l, r)| (class(l), class(r))) {
+        None => true,
+        Some((Some(l), Some(r))) => !matches!(
+            (l, r),
+            (Collation::Punctuation, Collation::Punctuation)
+                | (Collation::Lower, Collation::Upper)
+                | (Collation::Upper, Collation::Lower)
+        ),
+        Some(_) => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Collation {
+    Digit,
+    Lower,
+    Upper,
+    Punctuation,
+}
+
+fn is_active(wanted: char) -> impl Fn(&Char) -> bool {
+    move |c| c.active && c.value == wanted
+}
+
+fn last(fields: &mut Vec<Field>) -> &mut Field {
+    if fields.is_empty() {
+        fields.push(Field::default());
+    }
+    let index = fields.len() - 1;
+    &mut fields[index]
+}
+
+fn field(plain: Plain) -> Option<Field> {
+    match plain {
+        Plain::Literal(text) => {
+            let mut field = Field::default();
+            text_into(text, &mut field)?;
+            Some(field)
+        }
+        Plain::Quoted(text) => Some(Field {
+            kept: true,
+            ..Field::literal(text)
+        }),
+    }
+}
+
+fn text_into(text: &str, field: &mut Field) -> Option<()> {
+    let mut chars = text.chars();
+    while let Some(value) = chars.next() {
+        match value {
+            '\\' => match chars.next()? {
+                '\n' => {}
+                escaped => field.chars.push(Char {
+                    value: escaped,
+                    active: false,
+                }),
+            },
+            '\'' | '"' | '`' | '$' => return None,
+            _ => field.chars.push(Char {
+                value,
+                active: true,
+            }),
+        }
+    }
+    field.kept |= !text.is_empty();
+    Some(())
+}
+
+fn modified(param: &Param, next: Option<&Part>) -> bool {
+    let Some(Part::Text { text, .. } | Part::Quoted(text)) = next else {
+        return false;
+    };
+    let mut chars = text.chars();
+    !param.braced
+        && matches!(param.operation, Operation::None)
+        && chars.next() == Some(':')
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '&')
+}
+
+fn set(var: &Var, colon: bool) -> Option<bool> {
+    match var {
+        Var::Unknown => None,
+        Var::Unset => Some(false),
+        Var::Scalar(value) => Some(!(colon && value.is_empty())),
+        Var::Array(elements) if colon && elements.iter().all(String::is_empty) => {
+            elements.is_empty().then_some(false)
+        }
+        Var::Array(_) => Some(true),
+    }
+}
+
+fn expand_braces(list: &[Part], braces: &[Brace]) -> Option<Vec<Vec<Part>>> {
+    let expanding = braces
+        .iter()
+        .filter(|brace| brace.kind != BraceKind::Literal);
+    let Some(brace) = expanding.min_by_key(|brace| (brace.start, usize::MAX - brace.end)) else {
+        return Some(vec![list.to_vec()]);
+    };
+    let (before, rest) = cut(list, brace.start, '{')?;
+    let (inner, after) = cut(&rest, brace.end - 1, '}')?;
+    let inner = strip(inner);
+    let after = strip(after);
+    let later: Vec<Brace> = braces
+        .iter()
+        .filter(|other| other.start >= brace.end)
+        .copied()
+        .collect();
+    let choices = match brace.kind {
+        BraceKind::List => brace_choices(&inner, brace, braces)?,
+        _ => sequence(&inner)?,
+    };
+    let mut out = Vec::new();
+    for (choice, inside) in choices {
+        let parts: Vec<Part> = before
+            .iter()
+            .chain(&choice)
+            .chain(&after)
+            .cloned()
+            .collect();
+        let remaining: Vec<Brace> = inside.into_iter().chain(later.iter().copied()).collect();
+        out.extend(expand_braces(&parts, &remaining)?);
+        if out.len() > ALTERNATIVES {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn cut(list: &[Part], offset: usize, expected: char) -> Option<(Vec<Part>, Vec<Part>)> {
+    let index = list.iter().position(|part| match part {
+        Part::Text { text, at } => *at <= offset && offset < at + text.len(),
+        _ => false,
+    })?;
+    let Part::Text { text, at } = &list[index] else {
+        return None;
+    };
+    let local = offset - at;
+    let tail = text.get(local..)?;
+    if !tail.starts_with(expected) {
+        return None;
+    }
+    let mut before = list[..index].to_vec();
+    if local > 0 {
+        before.push(Part::Text {
+            text: text.get(..local)?.to_string(),
+            at: *at,
+        });
+    }
+    let mut after = vec![Part::Text {
+        text: tail.to_string(),
+        at: offset,
+    }];
+    after.extend_from_slice(&list[index + 1..]);
+    Some((before, after))
+}
+
+fn strip(mut list: Vec<Part>) -> Vec<Part> {
+    if let Some(Part::Text { text, at }) = list.first_mut() {
+        text.remove(0);
+        *at += 1;
+    }
+    list
+}
+
+type Choice = (Vec<Part>, Vec<Brace>);
+
+const ALTERNATIVES: usize = 4096;
+
+fn brace_choices(inner: &[Part], brace: &Brace, braces: &[Brace]) -> Option<Vec<Choice>> {
+    let nested: Vec<Brace> = braces
+        .iter()
+        .filter(|other| other.start > brace.start && other.end < brace.end)
+        .copied()
+        .collect();
+    let inside = |offset: usize| {
+        nested
+            .iter()
+            .any(|other| other.start <= offset && offset < other.end)
+    };
+    let mut choices = Vec::new();
+    let mut current = Vec::new();
+    let mut start = brace.start + 1;
+    for part in inner {
+        let Part::Text { text, at } = part else {
+            current.push(part.clone());
+            continue;
+        };
+        let mut piece = 0;
+        let mut chars = text.char_indices();
+        while let Some((index, c)) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                ',' if !inside(at + index) => {
+                    current.push(Part::Text {
+                        text: text[piece..index].to_string(),
+                        at: at + piece,
+                    });
+                    let within = nested
+                        .iter()
+                        .filter(|other| other.start >= start && other.end <= at + index)
+                        .copied()
+                        .collect();
+                    choices.push((std::mem::take(&mut current), within));
+                    piece = index + 1;
+                    start = at + index + 1;
+                }
+                _ => {}
+            }
+        }
+        current.push(Part::Text {
+            text: text[piece..].to_string(),
+            at: at + piece,
+        });
+    }
+    let within = nested
+        .iter()
+        .filter(|other| other.start >= start)
+        .copied()
+        .collect();
+    choices.push((current, within));
+    (choices.len() > 1).then_some(choices)
+}
+
+fn sequence(inner: &[Part]) -> Option<Vec<Choice>> {
+    let [Part::Text { text, .. }] = inner else {
+        return None;
+    };
+    let (from, to) = text.split_once("..")?;
+    let number = |text: &str| {
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        let padded = digits.len() > 1 && digits.starts_with('0');
+        let valid = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+        (valid && !padded)
+            .then(|| text.parse::<i64>().ok())
+            .flatten()
+    };
+    let (from, to) = (number(from)?, number(to)?);
+    if from.abs_diff(to) >= ALTERNATIVES as u64 {
+        return None;
+    }
+    let values: Vec<i64> = match from <= to {
+        true => (from..=to).collect(),
+        false => (to..=from).rev().collect(),
+    };
+    let choice = |value: i64| (vec![Part::Quoted(value.to_string())], Vec::new());
+    Some(values.into_iter().map(choice).collect())
+}
+
+fn modify_all(value: &str, modifiers: &str) -> Option<String> {
+    let mut chars = modifiers.chars();
+    let mut value = value.to_string();
+    while let Some(colon) = chars.next() {
+        if colon != ':' {
+            return None;
+        }
+        value = modify(&value, chars.next()?)?;
+    }
+    (!modifiers.is_empty()).then_some(value)
 }
 
 fn modify(value: &str, modifier: char) -> Option<String> {
     Some(match modifier {
-        't' => value.rsplit('/').next().unwrap_or(value).to_string(),
-        'h' => match value.rfind('/') {
-            Some(0) => "/".to_string(),
-            Some(index) => value[..index].to_string(),
-            None => ".".to_string(),
-        },
+        'h' => head(value),
+        't' => {
+            let trimmed = value.trim_end_matches('/');
+            trimmed
+                .rfind('/')
+                .map_or(trimmed, |slash| &trimmed[slash + 1..])
+                .to_string()
+        }
         'r' => {
-            let tail_start = value.rfind('/').map_or(0, |index| index + 1);
-            match value[tail_start..].rfind('.') {
-                Some(dot) if dot > 0 => value[..tail_start + dot].to_string(),
-                _ => value.to_string(),
+            let start = value.rfind('/').map_or(0, |slash| slash + 1);
+            match value[start..].rfind('.') {
+                Some(dot) => value[..start + dot].to_string(),
+                None => value.to_string(),
             }
         }
         'e' => {
-            let tail = value.rsplit('/').next().unwrap_or(value);
-            match tail.rfind('.') {
-                Some(dot) if dot > 0 => tail[dot + 1..].to_string(),
-                _ => String::new(),
-            }
+            let start = value.rfind('/').map_or(0, |slash| slash + 1);
+            value[start..]
+                .rfind('.')
+                .map_or_else(String::new, |dot| value[start + dot + 1..].to_string())
         }
         'a' => absolute(value)?,
-        'A' => {
-            let absolute = absolute(value)?;
-            std::fs::canonicalize(&absolute)
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or(absolute)
-        }
-        'l' => value.to_lowercase(),
-        'u' | 'U' => value.to_uppercase(),
+        'A' => real(value)?,
+        'l' if value.is_ascii() => value.to_ascii_lowercase(),
+        'u' if value.is_ascii() => value.to_ascii_uppercase(),
         _ => return None,
     })
+}
+
+fn head(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    while end > 0 && bytes[end - 1] != b'/' {
+        end -= 1;
+    }
+    if end == 0 {
+        return if value.starts_with('/') { "/" } else { "." }.to_string();
+    }
+    let mut slash = end - 1;
+    while slash > 0 && bytes[slash - 1] == b'/' {
+        slash -= 1;
+    }
+    if slash == 0 {
+        slash = match (bytes.get(1), bytes.get(2)) {
+            (Some(b'/'), next) if next != Some(&b'/') => 2,
+            _ => 1,
+        };
+    }
+    value[..slash].to_string()
 }
 
 fn absolute(value: &str) -> Option<String> {
@@ -421,137 +989,18 @@ fn absolute(value: &str) -> Option<String> {
     Some(out.to_string_lossy().into_owned())
 }
 
-fn braces(word: &str) -> Option<Vec<String>> {
-    let chars: Vec<char> = word.chars().collect();
-    let mut quote: Option<char> = None;
-    let mut index = 0;
-    while index < chars.len() {
-        let c = chars[index];
-        match (quote, c) {
-            (None, '\\') => index += 1,
-            (None, '\'' | '"') => quote = Some(c),
-            (Some(open), _) if c == open => quote = None,
-            (None, '$') if chars.get(index + 1) == Some(&'{') => {
-                index = matching_brace(&chars, index + 2)?;
-            }
-            (None, '{') => {
-                if let Some((end, alternatives)) = alternatives(&chars, index)? {
-                    let prefix: String = chars[..index].iter().collect();
-                    let suffix: String = chars[end + 1..].iter().collect();
-                    let mut out = Vec::new();
-                    for alternative in alternatives {
-                        out.extend(braces(&format!("{prefix}{alternative}{suffix}"))?);
-                    }
-                    return Some(out);
-                }
-            }
-            _ => {}
+fn real(value: &str) -> Option<String> {
+    let absolute = absolute(value)?;
+    let mut prefix = PathBuf::from(&absolute);
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(mut real) = std::fs::canonicalize(&prefix) {
+            real.extend(rest.iter().rev());
+            return real.into_os_string().into_string().ok();
         }
-        index += 1;
+        rest.push(prefix.file_name()?.to_os_string());
+        prefix.pop();
     }
-    Some(vec![word.to_string()])
-}
-
-#[allow(clippy::option_option)]
-fn alternatives(chars: &[char], open: usize) -> Option<Option<(usize, Vec<String>)>> {
-    let mut depth = 0usize;
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut index = open + 1;
-    while let Some(&c) = chars.get(index) {
-        match c {
-            '{' => {
-                depth += 1;
-                current.push(c);
-            }
-            '}' if depth == 0 => {
-                parts.push(current);
-                if parts.len() > 1 {
-                    return Some(Some((index, parts)));
-                }
-                let range = parts[0].split_once("..").and_then(|(from, to)| {
-                    Some((from.parse::<i64>().ok()?, to.parse::<i64>().ok()?))
-                });
-                let Some((from, to)) = range else {
-                    return Some(None);
-                };
-                let values: Vec<String> = if from <= to {
-                    (from..=to).map(|n| n.to_string()).collect()
-                } else {
-                    (to..=from).rev().map(|n| n.to_string()).collect()
-                };
-                return Some(Some((index, values)));
-            }
-            '}' => {
-                depth -= 1;
-                current.push(c);
-            }
-            ',' if depth == 0 => parts.push(std::mem::take(&mut current)),
-            '\'' | '"' | '\\' | '$' => return None,
-            _ => current.push(c),
-        }
-        index += 1;
-    }
-    Some(None)
-}
-
-#[allow(clippy::option_option)]
-fn glob(chars: &[Char]) -> Option<Option<Vec<String>>> {
-    let mut chars = chars.to_vec();
-    let mut null_glob = false;
-    if chars.len() >= 3 && !chars[chars.len() - 1].quoted && chars[chars.len() - 1].value == ')' {
-        let open = chars.iter().rposition(|c| c.value == '(' && !c.quoted)?;
-        let qualifiers: String = chars[open + 1..chars.len() - 1]
-            .iter()
-            .map(|c| c.value)
-            .collect();
-        if qualifiers != "N" {
-            return None;
-        }
-        null_glob = true;
-        chars.truncate(open);
-    }
-    let pattern_chars = chars
-        .iter()
-        .any(|c| !c.quoted && matches!(c.value, '*' | '?' | '['));
-    if !pattern_chars && !null_glob {
-        if chars
-            .iter()
-            .any(|c| !c.quoted && matches!(c.value, '^' | '#' | '~' | '(' | '<'))
-        {
-            return None;
-        }
-        return Some(None);
-    }
-    if chars
-        .iter()
-        .any(|c| !c.quoted && matches!(c.value, '^' | '#' | '(' | '|' | '<'))
-    {
-        return None;
-    }
-    let mut pattern = String::new();
-    for c in &chars {
-        if c.quoted || !matches!(c.value, '*' | '?' | '[' | ']') {
-            pattern.push_str(&glob::Pattern::escape(&c.value.to_string()));
-        } else {
-            pattern.push(c.value);
-        }
-    }
-    let options = glob::MatchOptions {
-        case_sensitive: true,
-        require_literal_separator: true,
-        require_literal_leading_dot: true,
-    };
-    let mut matches: Vec<String> = glob::glob_with(&pattern, options)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect();
-    matches.sort();
-    if matches.is_empty() && !null_glob {
-        return None;
-    }
-    Some(Some(matches))
 }
 
 #[cfg(test)]

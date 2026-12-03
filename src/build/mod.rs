@@ -49,7 +49,7 @@ pub(crate) fn run(environment: &Environment, layout: Layout, dry_run: bool) -> R
     let mut built = Vec::new();
     for target in &plan.targets {
         let mut compiled = compile::compile(&plan, target, cache)?;
-        bind::autosuggest(&plan, target, &mut compiled, dry_run)?;
+        bind::autosuggest(&plan, target, &mut compiled)?;
         let (artifacts, mut report) = artifacts::render(target, compiled)?;
         let written = writer.target(&plan, &artifacts, &mut report.diagnostics)?;
         cache = report.cache;

@@ -1,19 +1,27 @@
-//! What startup code defines and calls, in execution order, so deferred code
-//! stays in place when code that runs before it at runtime depends on it.
+//! What startup code defines and calls, in execution order, for deferral and for code the build does not follow.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use crate::syntax::{Assign, Command, For, ForList, List, Simple, Value};
+use crate::syntax::{
+    Assign, Assigned, Command, For, ForList, List, Simple, Value, Word, fingerprint,
+};
 
+use super::changes::{
+    builtin_touches, declare_touches, expression_assigned, for_touches, node_touches,
+    redirect_touches, table_touches, text_touches, unknown,
+};
 use super::rules::Helper;
 use super::{Compiler, Cx, bindkey};
-use crate::eval::expand::{self, Opaque};
+use crate::diag::Undeferred;
+use crate::eval::expand::{self, Env, Opaque, Var};
+use crate::eval::state::Function;
 use crate::syntax::known::Known;
+use crate::syntax::script;
 use crate::syntax::walk::{self, option_name};
-use crate::syntax::{scan, script};
 
 pub(super) const ANY: &str = "*";
 
@@ -69,6 +77,7 @@ pub(super) enum Touch {
     Define,
     Call,
     Queued(usize),
+    Ends,
 }
 
 pub(super) type Key = (Namespace, String);
@@ -80,22 +89,28 @@ pub(super) struct Names {
 }
 
 impl Names {
-    pub(super) fn conflict(&self, touch: Touch, (kind, name): &Key) -> Option<String> {
+    pub(super) fn conflict(&self, touch: Touch, (kind, name): &Key) -> Option<Undeferred> {
+        if touch == Touch::Ends {
+            return Some(Undeferred::EndsLater);
+        }
         let found = |set: &BTreeSet<Key>, covers: &dyn Fn(&str) -> bool| {
             set.iter()
                 .find(|own| own.0 == *kind && covers(&own.1))
-                .map(|own| match own.1 == ANY {
-                    true => format!("{kind} names set at runtime, {kind} {name} changed later"),
-                    false => format!("{kind} {name} changed later"),
+                .map(|own| {
+                    let (kind, name) = (kind.name(), name.clone());
+                    match own.1 == ANY {
+                        true => Undeferred::SetAtRuntime { kind, name },
+                        false => Undeferred::ChangedLater { kind, name },
+                    }
                 })
         };
         let styles = *kind == Namespace::Zstyle;
         let defined = |own: &str| match styles && touch == Touch::Call {
-            true => own == ANY || style_applies(own, name),
+            true => own == ANY || name == ANY || style_applies(own, name),
             false => covers(*kind, own, name),
         };
         let called = |own: &str| match styles {
-            true => own == ANY || style_applies(name, own),
+            true => own == ANY || name == ANY || style_applies(name, own),
             false => covers(*kind, own, name),
         };
         found(&self.defined, &defined).or_else(|| {
@@ -115,12 +130,13 @@ impl Names {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Body {
     names: Names,
     locals: BTreeSet<String>,
     anonymous: Vec<Body>,
     functions: BTreeMap<String, Body>,
+    lists: Rc<[List]>,
 }
 
 #[derive(Debug)]
@@ -191,6 +207,17 @@ impl Ledger {
         self.replaced.push((name.to_string(), previous));
     }
 
+    pub(super) fn has_body(&self, name: &str) -> bool {
+        self.bodies.contains_key(name)
+    }
+
+    pub(super) fn forget_bodies(&mut self) {
+        let names: Vec<String> = self.bodies.keys().cloned().collect();
+        for name in names {
+            self.set_body(&name, None);
+        }
+    }
+
     fn event(&mut self, touch: Touch, key: Key) {
         let touch = match (touch, key.0, self.compinit) {
             (Touch::Define, Namespace::Completion, Some(unit)) => Touch::Queued(unit),
@@ -199,7 +226,11 @@ impl Ledger {
         self.events.push((touch, key));
     }
 
-    fn running(&self, body: &Body) -> (Vec<(Touch, Key)>, BTreeMap<String, Body>) {
+    fn running(
+        &self,
+        body: &Body,
+        opaque: &dyn Fn(&str, bool) -> bool,
+    ) -> (Vec<(Touch, Key)>, BTreeMap<String, Body>) {
         let mut seen = BTreeSet::new();
         let mut defined: BTreeMap<&str, &Body> = BTreeMap::new();
         let mut pending = vec![(body, BTreeSet::new())];
@@ -216,8 +247,11 @@ impl Ledger {
                 match (touch, key) {
                     (_, (Namespace::Var, var)) if locals.contains(var) => continue,
                     (Touch::Call, (Namespace::Function, callee)) => {
-                        let called = defined.get(callee.as_str()).copied();
-                        if let Some(called) = called.or_else(|| self.bodies.get(callee))
+                        let nested = defined.get(callee.as_str()).copied();
+                        let called = nested.or_else(|| self.bodies.get(callee));
+                        if nested.is_none() && (callee == ANY || opaque(callee, called.is_some())) {
+                            out.extend(unknown());
+                        } else if let Some(called) = called
                             && seen.insert((callee, inner.clone()))
                         {
                             pending.push((called, inner.clone()));
@@ -259,25 +293,93 @@ impl Compiler {
         self.touch_with(touch, key, false);
     }
 
-    fn touch_with(&mut self, touch: Touch, key: Key, aliases_applied: bool) {
-        let called = match (touch, &key) {
-            (Touch::Call, (Namespace::Function, name)) => self.progress.ledger.bodies.get(name),
-            _ => None,
+    fn touch_with(&mut self, touch: Touch, key: Key, aliases_applied: bool) -> Vec<(Touch, Key)> {
+        let (touches, functions) = match (touch, &key) {
+            (Touch::Call, (Namespace::Function, name)) => {
+                let state = &self.progress.state;
+                let opaque = |name: &str, read: bool| state.opaque(name, read);
+                match self.progress.ledger.bodies.get(name) {
+                    _ if name == ANY => (unknown(), BTreeMap::new()),
+                    Some(body) if !opaque(name, true) => {
+                        self.progress.ledger.running(body, &opaque)
+                    }
+                    called if opaque(name, called.is_some()) => (unknown(), BTreeMap::new()),
+                    _ => (Vec::new(), BTreeMap::new()),
+                }
+            }
+            _ => (Vec::new(), BTreeMap::new()),
         };
-        let (touches, functions) = called
-            .map(|body| self.progress.ledger.running(body))
-            .unwrap_or_default();
         let assigned = key.0 == Namespace::Var;
         let touches: Vec<(Touch, Key)> = std::iter::once((touch, key)).chain(touches).collect();
         self.alias_touches(&touches[usize::from(!assigned)..], aliases_applied);
-        self.record(touches);
+        let defined = self.defined(&functions);
+        self.record(touches.clone());
+        self.define_bodies(functions, &defined);
+        touches
+    }
+
+    fn defined(&self, functions: &BTreeMap<String, Body>) -> BTreeSet<String> {
+        let state = &self.progress.state;
+        functions
+            .keys()
+            .filter(|name| {
+                self.progress.ledger.bodies.contains_key(*name)
+                    || state.functions.contains_key(*name)
+                    || state.opaque(name, false)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn define_bodies(&mut self, functions: BTreeMap<String, Body>, defined: &BTreeSet<String>) {
         for (name, body) in functions {
+            match defined.contains(&name) {
+                true => self.progress.state.define_opaque(&name),
+                false => self
+                    .progress
+                    .state
+                    .define_function(&name, defined_by(&body.lists)),
+            }
             self.progress.ledger.set_body(&name, Some(body));
         }
     }
 
+    fn resolve_arithmetic_values(&self, touches: Vec<(Touch, Key)>) -> Vec<(Touch, Key)> {
+        let mut out = Vec::new();
+        for (touch, (kind, name)) in touches {
+            let Some(param) = name.strip_prefix('$').filter(|_| kind == Namespace::Var) else {
+                out.push((touch, (kind, name)));
+                continue;
+            };
+            let value = match self.progress.state.var(param) {
+                _ if param == ANY => None,
+                Var::Unset => Some(String::new()),
+                Var::Scalar(value) => Some(value),
+                Var::Array(values) => Some(values.join(" ")),
+                Var::Unknown => self
+                    .progress
+                    .state
+                    .shape(param)
+                    .map(|shape| shape.replace('\u{1}', "1")),
+            };
+            let names = match value {
+                Some(value)
+                    if value.contains('=') || value.contains("++") || value.contains("--") =>
+                {
+                    expression_assigned(&value)
+                }
+                Some(_) | None => Vec::new(),
+            };
+            out.extend(names.iter().map(|name| (Touch::Define, assigned(name))));
+        }
+        out
+    }
+
     fn record(&mut self, touches: Vec<(Touch, Key)>) {
         for (touch, key) in touches {
+            if key.0 == Namespace::Var && key.1.starts_with('$') {
+                continue;
+            }
             if key.0 == Namespace::Var && self.progress.state.is_local(&key.1) {
                 continue;
             }
@@ -302,7 +404,7 @@ impl Compiler {
         self.touch(Touch::Define, (Namespace::Function, name.to_string()));
         self.progress
             .ledger
-            .set_body(name, Some(read_body(body, true)));
+            .set_body(name, Some(function_body(body, &mut Vec::new())));
     }
 
     pub(super) fn record_assign(&mut self, name: &str, local: bool) {
@@ -311,48 +413,133 @@ impl Compiler {
         }
     }
 
-    pub(super) fn record_assignment(&mut self, assign: &Assign, local: bool) {
-        if !local && !self.progress.state.is_local(assign.name.text()) {
-            self.touch(Touch::Define, assigned(assign.name.text()));
+    pub(super) fn record_assignment(&mut self, assign: &Assign, local: bool) -> Vec<(Touch, Key)> {
+        let key = assigned_in(assign.name.text(), &self.progress.state);
+        if local || self.progress.state.is_local(assign.name.text()) {
+            return vec![(Touch::Define, key)];
         }
-    }
-
-    pub(super) fn record_unfollowed(&mut self, lists: &[List]) {
-        let body = read_body(lists, self.progress.state.in_function());
-        let (touches, functions) = self.progress.ledger.running(&body);
+        let touches = self.touch_with(Touch::Define, key, false);
         self.alias_touches(&touches, false);
-        self.record(touches);
-        for (name, body) in functions {
-            self.progress.ledger.set_body(&name, Some(body));
+        touches
+    }
+
+    pub(super) fn record_unfollowed(&mut self, lists: &[List]) -> Vec<(Touch, Key)> {
+        let body = read_body(lists, self.progress.state.in_function());
+        self.record_body(&body)
+    }
+
+    pub(super) fn record_end(&mut self) {
+        if self.progress.ledger.collecting.is_none() {
+            let key = (Namespace::Var, ANY.to_string());
+            self.progress.ledger.event(Touch::Ends, key);
         }
     }
 
-    pub(super) fn record_loop(&mut self, node: &For) {
+    pub(super) fn record_call(&mut self, name: &str) -> Vec<(Touch, Key)> {
+        let touches = vec![(Touch::Call, (Namespace::Function, name.to_string()))];
+        self.record(touches.clone());
+        touches
+    }
+
+    pub(super) fn record_node(&mut self, command: &Command) -> Vec<(Touch, Key)> {
+        let touches = self.resolve_arithmetic_values(node_touches(command));
+        self.alias_touches(&touches, false);
+        self.record(touches.clone());
+        touches
+    }
+
+    pub(super) fn record_unknown(&mut self) -> Vec<(Touch, Key)> {
+        let touches = unknown();
+        self.alias_touches(&touches, false);
+        self.record(touches.clone());
+        touches
+    }
+
+    pub(super) fn record_loop(&mut self, node: &For) -> Vec<(Touch, Key)> {
         for name in loop_assigned(node) {
             self.record_assign(&name, false);
         }
+        let touches = self.resolve_arithmetic_values(for_touches(node));
+        self.alias_touches(&touches, false);
+        self.record(touches.clone());
+        touches
     }
 
-    pub(super) fn record_expansions(&mut self, simple: &Simple) {
-        for (touch, key) in expansion_touches(simple) {
-            self.touch(touch, key);
+    pub(super) fn record_expansions(&mut self, simple: &Simple) -> Vec<(Touch, Key)> {
+        let mut out = Vec::new();
+        for (touch, key) in self.resolve_arithmetic_values(expansion_touches(simple)) {
+            out.extend(self.touch_with(touch, key, false));
         }
+        out
     }
 
-    pub(super) fn record_command(&mut self, name: &str, args: &[String], aliases_applied: bool) {
+    pub(super) fn record_command(
+        &mut self,
+        name: &str,
+        args: &[Word],
+        aliases_applied: bool,
+    ) -> Vec<(Touch, Key)> {
         if let Some(helper) = Helper::parse(name).filter(|helper| self.helper_matches(*helper)) {
             for var in helper.assigns() {
                 self.record_assign(var, false);
             }
-            return;
+            return Vec::new();
         }
         let values: Vec<String> = args
             .iter()
-            .map(|arg| expand::scalar(arg, &self.progress.state).unwrap_or_else(|| arg.clone()))
+            .map(|arg| {
+                expand::arg(arg, &self.progress.state).unwrap_or_else(|| arg.text().to_string())
+            })
             .collect();
-        for (touch, key) in command_touches(name, &values) {
-            self.touch_with(touch, key, aliases_applied);
+        let code = match Known::parse(name) {
+            Some(command) if command.declares() => return Vec::new(),
+            Some(Known::Trap) if self.exit_trap(args) => return Vec::new(),
+            Some(Known::Trap | Known::Emulate) => {
+                let in_function = self.progress.state.in_function();
+                code_run_in_shell(
+                    name,
+                    args,
+                    &self.progress.state,
+                    in_function,
+                    &mut Vec::new(),
+                )
+            }
+            _ => None,
+        };
+        match code {
+            Some(ShellCode::Read(body)) => self.record_body(&body),
+            Some(ShellCode::Unknown) => self.record_unknown(),
+            None => {
+                let mut out = Vec::new();
+                for (touch, key) in command_touches(name, &values) {
+                    out.extend(self.touch_with(touch, key, aliases_applied));
+                }
+                out
+            }
         }
+    }
+
+    fn record_body(&mut self, body: &Body) -> Vec<(Touch, Key)> {
+        let state = &self.progress.state;
+        let opaque = |name: &str, read: bool| state.opaque(name, read);
+        let (touches, functions) = self.progress.ledger.running(body, &opaque);
+        let touches = self.resolve_arithmetic_values(touches);
+        self.alias_touches(&touches, false);
+        let defined = self.defined(&functions);
+        self.record(touches.clone());
+        self.define_bodies(functions, &defined);
+        touches
+    }
+
+    pub(super) fn define_text(&mut self, name: &str, text: &str) {
+        let Ok(program) = script::parse(text) else {
+            return;
+        };
+        let body = function_body(&program.lists, &mut Vec::new());
+        self.progress
+            .state
+            .define_function(name, defined_by(&body.lists));
+        self.progress.ledger.set_body(name, Some(body));
     }
 }
 
@@ -387,14 +574,12 @@ fn style_reads(lists: &[List], state: &crate::eval::state::State) -> Vec<String>
         .into_iter()
         .flat_map(|(_, command)| match command {
             Command::Simple(simple) => {
-                let words = walk::words(simple);
-                match walk::invoked(&words).split_first() {
-                    Some((name, args)) if walk::named(name) == Some(Known::Zstyle) => {
+                let words = &simple.words;
+                match walk::invoked(words).split_first() {
+                    Some((name, args)) if walk::named(name.text()) == Some(Known::Zstyle) => {
                         let values: Vec<String> = args
                             .iter()
-                            .map(|arg| {
-                                expand::scalar(arg, state).unwrap_or_else(|| ANY.to_string())
-                            })
+                            .map(|arg| expand::arg(arg, state).unwrap_or_else(|| ANY.to_string()))
                             .collect();
                         zstyle_touches(&values)
                             .into_iter()
@@ -437,13 +622,6 @@ fn command_touches(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
         Some(Known::Unalias) => operands
             .map(|alias| define(Namespace::Alias, alias))
             .collect(),
-        Some(Known::Unfunction) => operands
-            .map(|name| define(Namespace::Function, name))
-            .collect(),
-        Some(Known::Unset) if flags.contains('f') => operands
-            .map(|name| define(Namespace::Function, name))
-            .collect(),
-        Some(Known::Unset) => operands.map(assign).collect(),
         Some(Known::Read) => read_targets(values)
             .iter()
             .map(|name| assign(name))
@@ -463,14 +641,22 @@ fn command_touches(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
             .iter()
             .map(|name| assign(name))
             .collect(),
-        Some(Known::Let) => values
-            .iter()
-            .flat_map(|value| arithmetic_assigned(value))
-            .map(|name| assign(&name))
-            .collect(),
-        Some(Known::Setopt | Known::Unsetopt) => operands
-            .map(|option| define(Namespace::Option, &option_name(option)))
-            .collect(),
+        Some(
+            command @ (Known::Unfunction
+            | Known::Unset
+            | Known::Setopt
+            | Known::Unsetopt
+            | Known::Set
+            | Known::Emulate
+            | Known::Autoload
+            | Known::Disable
+            | Known::Enable
+            | Known::Compinit
+            | Known::Source
+            | Known::Eval
+            | Known::Trap),
+        ) => table_touches(command, values, &flags),
+        Some(command) if command.declares() => declare_touches(values),
         Some(Known::Zstyle) => zstyle_touches(values),
         Some(Known::Zle) => {
             let widget = match values.first().map(String::as_str) {
@@ -499,8 +685,9 @@ fn command_touches(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
             .map(|hook| define(Namespace::Var, &format!("{hook}_functions")))
             .collect(),
         Some(Known::Bindkey) => bindkey::touches(values),
-        _ if static_name(name) == ANY => Vec::new(),
-        _ => vec![(Touch::Call, (Namespace::Function, name.to_string()))],
+        _ if static_name(name) == ANY => unknown(),
+        _ => builtin_touches(name, values, &flags)
+            .unwrap_or_else(|| vec![(Touch::Call, (Namespace::Function, name.to_string()))]),
     }
 }
 
@@ -559,11 +746,11 @@ fn style_applies(define: &str, read: &str) -> bool {
         require_literal_leading_dot: false,
     };
     style == wanted
-        && expand::pattern(pattern, &Opaque)
+        && expand::text_pattern(pattern, &Opaque)
             .is_none_or(|pattern| pattern.matches_with(context, options))
 }
 
-fn options<'a>(
+pub(super) fn options<'a>(
     values: &'a [String],
     takes: &str,
     numeric: &str,
@@ -599,7 +786,7 @@ fn options<'a>(
     (found, rest.collect())
 }
 
-fn option_arguments<'a>(
+pub(super) fn option_arguments<'a>(
     values: &'a [String],
     takes: &str,
     letter: char,
@@ -660,71 +847,35 @@ fn zparseopts_targets(values: &[String]) -> Vec<String> {
     names.into_iter().map(str::to_string).collect()
 }
 
-fn loop_assigned(node: &For) -> Vec<String> {
+pub(super) fn loop_assigned(node: &For) -> Vec<String> {
     let mut names: Vec<String> = node.vars.iter().map(|var| var.text().to_string()).collect();
     if let ForList::Arithmetic { init, cond, step } = &node.list {
         for expr in [init, cond, step] {
-            names.extend(arithmetic_assigned(expr.text()));
+            names.extend(expansion_assigned(expr));
         }
     }
     names
 }
 
-fn arithmetic_assigned(expr: &str) -> Vec<String> {
-    const ASSIGN: &[&str] = &[
-        "<<=", ">>=", "&&=", "||=", "^^=", "**=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
-        "++", "--",
-    ];
-    let bytes = expr.as_bytes();
-    let name_byte = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        let previous = index.checked_sub(1).map(|at| bytes[at]);
-        let start = index;
-        let expansion = bytes[index] == b'$';
-        if expansion {
-            index += 1;
-            if bytes.get(index) == Some(&b'{') {
-                index += expr[index..].find('}').map_or(1, |close| close + 1);
-            } else {
-                while bytes.get(index).is_some_and(name_byte) {
-                    index += 1;
-                }
-            }
-        } else if (bytes[index].is_ascii_alphabetic() || bytes[index] == b'_')
-            && !previous.is_some_and(|byte| name_byte(&byte) || matches!(byte, b'#' | b'.'))
-        {
-            while bytes.get(index).is_some_and(name_byte) {
-                index += 1;
-            }
-            if bytes.get(index) == Some(&b'[') {
-                index += expr[index..].find(']').map_or(0, |close| close + 1);
-            }
-        } else {
-            index += 1;
-            continue;
-        }
-        let after = expr[index..].trim_start();
-        let before = expr[..start].trim_end();
-        let assigns = ASSIGN.iter().any(|operator| after.starts_with(operator))
-            || (after.starts_with('=') && !after.starts_with("=="))
-            || before.ends_with("++")
-            || before.ends_with("--");
-        match (assigns, expansion) {
-            (true, true) => out.push(ANY.to_string()),
-            (true, false) => out.push(expr[start..index].to_string()),
-            _ => {}
-        }
-    }
-    out
+pub(super) fn expansion_assigned(word: &Word) -> Vec<String> {
+    word.expansions()
+        .assigned
+        .iter()
+        .map(|assigned| match assigned {
+            Assigned::Name(name) => name.clone(),
+            Assigned::Dynamic => ANY.to_string(),
+        })
+        .collect()
 }
 
 fn covers(kind: Namespace, own: &str, name: &str) -> bool {
-    own == name || own == ANY || (kind == Namespace::Bindkey && bindkey::covers(own, name))
+    own == name
+        || own == ANY
+        || name == ANY
+        || (kind == Namespace::Bindkey && bindkey::covers(own, name))
 }
 
-fn expansion_touches(simple: &Simple) -> Vec<(Touch, Key)> {
+pub(super) fn expansion_touches(simple: &Simple) -> Vec<(Touch, Key)> {
     let mut touches: Vec<(Touch, Key)> = substitution_reads(simple)
         .into_iter()
         .map(|key| (Touch::Call, key))
@@ -732,61 +883,129 @@ fn expansion_touches(simple: &Simple) -> Vec<(Touch, Key)> {
     if walk::mentions(simple, COMPS) {
         touches.push((Touch::Call, (Namespace::Var, COMPS.to_string())));
     }
-    for text in texts(simple) {
-        let scan = scan::scan(&text);
-        let arithmetic = scan
-            .arithmetic
-            .iter()
-            .flat_map(|range| arithmetic_assigned(&text[range.clone()]));
-        let names: Vec<String> = scan.assigned.iter().cloned().chain(arithmetic).collect();
-        touches.extend(names.iter().map(|name| (Touch::Define, assigned(name))));
+    for word in expanded(simple) {
+        touches.extend(text_touches(word));
     }
+    touches.extend(redirect_touches(&simple.redirects));
     touches
 }
 
-fn texts(simple: &Simple) -> Vec<String> {
-    let assigned = simple
-        .assigns
-        .iter()
-        .flat_map(|assign| match &assign.value {
-            Value::Scalar(value) => vec![value.text().to_string()],
-            Value::Array(values) => values
-                .iter()
-                .map(|value| value.text().to_string())
-                .collect(),
-        });
-    walk::words(simple).into_iter().chain(assigned).collect()
+fn expanded(simple: &Simple) -> impl Iterator<Item = &Word> {
+    let assigns = simple.assigns.iter().flat_map(|assign| {
+        let values = match &assign.value {
+            Value::Scalar(value) => std::slice::from_ref(value),
+            Value::Array(values) => values.as_slice(),
+        };
+        std::iter::once(&assign.name).chain(values)
+    });
+    let redirected = simple.redirects.iter().flat_map(|redirect| {
+        let body = redirect.heredoc.as_ref().map(|heredoc| &heredoc.body);
+        std::iter::once(&redirect.target).chain(body)
+    });
+    simple.words.iter().chain(assigns).chain(redirected)
+}
+
+enum ShellCode {
+    Read(Body),
+    Unknown,
+}
+
+impl From<Option<Body>> for ShellCode {
+    fn from(body: Option<Body>) -> Self {
+        body.map_or(Self::Unknown, Self::Read)
+    }
+}
+
+fn code_run_in_shell(
+    name: &str,
+    args: &[Word],
+    env: &dyn Env,
+    in_function: bool,
+    open: &mut Vec<PathBuf>,
+) -> Option<ShellCode> {
+    if walk::modifier(name) {
+        let (name, args) = args.split_first()?;
+        return code_run_in_shell(&expand::arg(name, env)?, args, env, in_function, open);
+    }
+    let values: Option<Vec<String>> = args.iter().map(|arg| expand::arg(arg, env)).collect();
+    let text = match Known::parse(name)? {
+        Known::Eval => values.map(|values| values.join(" ")),
+        Known::Source => {
+            let path = values
+                .and_then(|values| values.first().cloned())
+                .filter(|path| path.starts_with('/'));
+            let body = path.and_then(|path| file_body(Path::new(&path), in_function, open));
+            return Some(body.into());
+        }
+        Known::Trap => {
+            let (code, signals) = args.split_first()?;
+            let runs = |signal: &Word| match expand::arg(signal, env).as_deref() {
+                None | Some("DEBUG" | "ZERR" | "ERR") => Some(false),
+                Some("EXIT" | "0") if in_function => Some(true),
+                Some(_) => None,
+            };
+            let code = expand::arg(code, env);
+            return match signals.iter().filter_map(runs).collect::<Vec<_>>() {
+                fired if fired.is_empty() || code.as_deref() == Some("-") => {
+                    Some(ShellCode::Read(Body::default()))
+                }
+                fired if fired.iter().all(|exit| *exit) => Some(
+                    code.and_then(|code| text_body(&code, in_function, open))
+                        .into(),
+                ),
+                _ => Some(ShellCode::Unknown),
+            };
+        }
+        Known::Emulate if args.iter().any(|arg| arg.text() == "-c") => None,
+        _ => return None,
+    };
+    Some(
+        text.and_then(|text| text_body(&text, in_function, open))
+            .into(),
+    )
+}
+
+fn text_body(text: &str, in_function: bool, open: &mut Vec<PathBuf>) -> Option<Body> {
+    let program = script::parse(text).ok()?;
+    Some(read_body_in(&program.lists, in_function, open))
+}
+
+fn file_body(path: &Path, in_function: bool, open: &mut Vec<PathBuf>) -> Option<Body> {
+    if open.iter().any(|file| file == path) {
+        return None;
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) if !path.exists() => return Some(Body::default()),
+        Err(_) => return None,
+    };
+    open.push(path.to_path_buf());
+    let body = text_body(&text, in_function, open);
+    open.pop();
+    body
 }
 
 fn substitution_reads(simple: &Simple) -> Vec<Key> {
     let mut out = Vec::new();
-    for text in texts(simple) {
-        for substitution in scan::scan(&text).substitutions {
-            let inner = &text[substitution.inner];
-            let Some(program) = inner
-                .contains("bindkey")
-                .then(|| script::parse(inner).ok())
-                .flatten()
-            else {
+    let substitutions = expanded(simple).flat_map(|word| &word.expansions().substitutions);
+    for substitution in substitutions {
+        for (_, command) in walk::commands(&substitution.body.lists) {
+            let Command::Simple(command) = command else {
                 continue;
             };
-            for (_, command) in walk::commands(&program.lists) {
-                let Command::Simple(command) = command else {
-                    continue;
-                };
-                let values: Vec<String> = walk::words(command)
-                    .iter()
-                    .map(|word| expand::scalar(word, &Opaque).unwrap_or_else(|| word.clone()))
-                    .collect();
-                if let Some((name, args)) = values.split_first() {
-                    out.extend(
-                        command_touches(name, args)
-                            .into_iter()
-                            .filter_map(|(_, key)| (key.0 == Namespace::Bindkey).then_some(key)),
-                    );
-                }
-                out.extend(substitution_reads(command));
+            let values: Vec<String> = command
+                .words
+                .iter()
+                .map(|word| expand::arg(word, &Opaque).unwrap_or_else(|| word.text().to_string()))
+                .collect();
+            if let Some((name, args)) = values.split_first() {
+                out.extend(
+                    command_touches(name, args)
+                        .into_iter()
+                        .filter_map(|(_, key)| (key.0 == Namespace::Bindkey).then_some(key)),
+                );
             }
+            out.extend(substitution_reads(command));
         }
     }
     out
@@ -800,13 +1019,17 @@ pub(super) fn static_name(name: &str) -> String {
     }
 }
 
-fn assigned(name: &str) -> Key {
+pub(super) fn assigned(name: &str) -> Key {
+    assigned_in(name, &Opaque)
+}
+
+fn assigned_in(name: &str, env: &dyn Env) -> Key {
     let (base, subscript) = match name.split_once('[') {
         Some((base, rest)) => (base, Some(rest.strip_suffix(']').unwrap_or(rest))),
         None => (name, None),
     };
     let entry = |kind| {
-        let entry = subscript.and_then(|subscript| expand::scalar(subscript, &Opaque));
+        let entry = subscript.and_then(|subscript| expand::scalar(&script::word(subscript), env));
         (
             kind,
             entry.map_or_else(|| ANY.to_string(), |entry| static_name(&entry)),
@@ -814,6 +1037,10 @@ fn assigned(name: &str) -> Key {
     };
     match static_name(base).as_str() {
         "functions" => entry(Namespace::Function),
+        "options" => match entry(Namespace::Option) {
+            (kind, name) if name == ANY => (kind, name),
+            (kind, name) => (kind, option_name(&name)),
+        },
         "aliases" | "galiases" | "saliases" => entry(Namespace::Alias),
         COMPS => entry(Namespace::Completion),
         "PATH" => (Namespace::Var, "path".to_string()),
@@ -822,7 +1049,30 @@ fn assigned(name: &str) -> Key {
     }
 }
 
+pub(super) fn assigns(lists: &[List], name: &str) -> bool {
+    read_body(lists, false).names.defines_var(name)
+}
+
+fn defined_by(body: &Rc<[List]>) -> Function {
+    Function {
+        file: PathBuf::new(),
+        fingerprint: fingerprint(body),
+        body: body.clone(),
+    }
+}
+
+fn function_body(lists: &[List], open: &mut Vec<PathBuf>) -> Body {
+    Body {
+        lists: lists.into(),
+        ..read_body_in(lists, true, open)
+    }
+}
+
 fn read_body(lists: &[List], in_function: bool) -> Body {
+    read_body_in(lists, in_function, &mut Vec::new())
+}
+
+fn read_body_in(lists: &[List], in_function: bool, open: &mut Vec<PathBuf>) -> Body {
     let commands = walk::commands(lists);
     let simples: Vec<&Simple> = commands
         .iter()
@@ -842,6 +1092,7 @@ fn read_body(lists: &[List], in_function: bool) -> Body {
         .filter(|word| !word.starts_with(['-', '+']))
         .map(|word| word.split(['=', '[']).next().unwrap_or(word).to_string())
         .collect();
+    let mut locals = locals;
     let local_options = in_function && walk::sets_local_options(lists);
     let mut names = Names::default();
     let mut anonymous = Vec::new();
@@ -850,10 +1101,10 @@ fn read_body(lists: &[List], in_function: bool) -> Body {
     for (_, command) in &commands {
         match command {
             Command::Function(node) if node.is_anonymous() => {
-                anonymous.push(read_body(&node.body.lists, true));
+                anonymous.push(read_body_in(&node.body.lists, true, open));
             }
             Command::Function(node) => {
-                let body = read_body(&node.body.lists, true);
+                let body = function_body(&node.body.lists, open);
                 for name in &node.names {
                     names
                         .defined
@@ -861,21 +1112,14 @@ fn read_body(lists: &[List], in_function: bool) -> Body {
                     functions.insert(name.text().to_string(), body.clone());
                 }
             }
-            Command::For(node) => {
-                let assigns = loop_assigned(node);
-                touches.extend(assigns.iter().map(|name| (Touch::Define, assigned(name))));
-            }
-            Command::Arith(expr) => {
-                let assigns = arithmetic_assigned(expr.text());
-                touches.extend(assigns.iter().map(|name| (Touch::Define, assigned(name))));
-            }
-            _ => {}
+            command => touches.extend(node_touches(command)),
         }
     }
-    for (simple, words) in simples.iter().zip(&words) {
-        let values: Vec<String> = words
+    for simple in &simples {
+        let invoked = walk::invoked(&simple.words);
+        let values: Vec<String> = invoked
             .iter()
-            .map(|word| expand::scalar(word, &Opaque).unwrap_or_else(|| word.clone()))
+            .map(|word| expand::arg(word, &Opaque).unwrap_or_else(|| word.text().to_string()))
             .collect();
         let bare = simple.words.is_empty().then_some(&simple.assigns);
         touches.extend(
@@ -883,22 +1127,29 @@ fn read_body(lists: &[List], in_function: bool) -> Body {
                 .flatten()
                 .map(|assign| (Touch::Define, assigned(assign.name.text()))),
         );
-        if words
-            .first()
-            .and_then(|name| walk::named(name))
-            .is_some_and(Known::declares)
-        {
-            touches.extend(
-                values[1..]
-                    .iter()
-                    .filter(|value| !value.starts_with(['-', '+']))
-                    .filter_map(|value| value.split_once('='))
-                    .map(|(name, _)| (Touch::Define, assigned(name))),
-            );
-        }
         touches.extend(expansion_touches(simple));
-        if let Some((name, args)) = values.split_first() {
-            touches.extend(command_touches(name, args));
+        let code = match (values.first(), invoked.get(1..)) {
+            (Some(name), Some(args)) => code_run_in_shell(name, args, &Opaque, in_function, open),
+            _ => None,
+        };
+        match code {
+            Some(ShellCode::Read(child)) => {
+                touches.extend(
+                    child
+                        .names
+                        .touches()
+                        .map(|(touch, key)| (touch, key.clone())),
+                );
+                locals.extend(child.locals);
+                functions.extend(child.functions);
+                anonymous.extend(child.anonymous);
+            }
+            Some(ShellCode::Unknown) => touches.extend(unknown()),
+            None => {
+                if let Some((name, args)) = values.split_first() {
+                    touches.extend(command_touches(name, args));
+                }
+            }
         }
     }
     for (touch, key) in touches {
@@ -918,6 +1169,7 @@ fn read_body(lists: &[List], in_function: bool) -> Body {
         locals,
         anonymous,
         functions,
+        lists: Rc::default(),
     }
 }
 

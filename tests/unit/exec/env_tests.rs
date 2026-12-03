@@ -17,9 +17,14 @@ fn caller() -> Inherited {
         ("LANG", "en_US.UTF-8"),
         ("LC_CTYPE", "UTF-8"),
         ("TERM", "xterm-256color"),
+        ("TERMINFO", "/Applications/Term.app/terminfo"),
+        ("TERM_PROGRAM", "WezTerm"),
+        ("TERM_PROGRAM_VERSION", "20240203"),
+        ("LC_TERMINAL", "iTerm2"),
         ("PATH", "/caller/bin"),
         ("ZDOTDIR", "/home/u/zdot"),
         ("XDG_CONFIG_HOME", "/home/u/.config"),
+        ("XDG_RUNTIME_DIR", "/run/user/1"),
         ("SSH_AUTH_SOCK", "/tmp/agent"),
         ("SESSION_TOKEN", "secret"),
         ("TOOL_HOME", "/caller/tool"),
@@ -35,7 +40,7 @@ fn state(ambient: &[(&str, Option<&str>)]) -> State {
 }
 
 #[test]
-fn a_command_sees_login_locale_and_terminal_variables_and_the_state_path() {
+fn a_command_sees_login_locale_terminal_type_and_base_directories_and_the_state_path() {
     assert_eq!(
         caller().command(&state(&[])),
         vars(&[
@@ -44,9 +49,21 @@ fn a_command_sees_login_locale_and_terminal_variables_and_the_state_path() {
             ("LANG", "en_US.UTF-8"),
             ("LC_CTYPE", "UTF-8"),
             ("TERM", "xterm-256color"),
+            ("TERMINFO", "/Applications/Term.app/terminfo"),
+            ("XDG_CONFIG_HOME", "/home/u/.config"),
             ("PATH", "/state/bin"),
         ])
     );
+}
+
+#[test]
+fn the_terminal_program_reaches_a_command_only_through_ambient() {
+    let state = state(&[("TERM_PROGRAM", Some("vscode")), ("LC_TERMINAL", None)]);
+    let env = caller().command(&state);
+    assert_eq!(env.get(OsStr::new("TERM_PROGRAM")), Some(&"vscode".into()));
+    for absent in ["TERM_PROGRAM_VERSION", "LC_TERMINAL"] {
+        assert_eq!(env.get(OsStr::new(absent)), None, "{absent}");
+    }
 }
 
 #[test]

@@ -54,12 +54,14 @@ ambient = ["HOME"]
     assert!(config.targets[0].system);
     assert_eq!(config.system.ambient, vec!["HOME".to_string()]);
     assert_eq!(config.system.path_helper_root, "");
-    let default = if cfg!(target_os = "macos") {
-        "/etc"
-    } else {
-        "/etc/zsh"
-    };
-    assert_eq!(config.system.dir, PathBuf::from(default));
+    assert_eq!(config.system.dir, default_global_dir());
+}
+
+#[test]
+fn the_global_dir_is_etc_zsh_where_a_distribution_has_it() {
+    assert_eq!(global_dir(true, true), PathBuf::from("/etc"));
+    assert_eq!(global_dir(false, true), PathBuf::from("/etc/zsh"));
+    assert_eq!(global_dir(false, false), PathBuf::from("/etc"));
 }
 
 #[test]

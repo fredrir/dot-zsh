@@ -151,6 +151,26 @@ fn the_bundle_runs_like_the_sources() {
 }
 
 #[test]
+fn words_expand_with_the_options_set_before_them() {
+    let root = fixture();
+    let rc = root.path().join("zsh/rc.zsh");
+    let text = fs::read_to_string(&rc).unwrap()
+        + "setopt sh_word_split\nfiles=\"$CONF/split/a.zsh $CONF/split/b.zsh\"\n\
+           for file in $files; do\n  source \"$file\"\ndone\n";
+    fs::write(&rc, text).unwrap();
+    fs::create_dir_all(root.path().join("zsh/split")).unwrap();
+    fs::write(root.path().join("zsh/split/a.zsh"), "split_a=1\n").unwrap();
+    fs::write(root.path().join("zsh/split/b.zsh"), "split_b=1\n").unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let report = r#"print -r -- "a=${split_a-unset} b=${split_b-unset}""#;
+    let sources = shell(root.path(), false, report, &[]);
+    let bundle = shell(root.path(), true, report, &[]);
+    assert_eq!(sources.stdout, "a=1 b=1\n");
+    assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+}
+
+#[test]
 fn a_return_still_leaves_only_its_file() {
     let root = fixture();
     assert!(build(root.path(), &[]).success());
@@ -335,6 +355,10 @@ fn the_build_compiles_the_wordcode_the_bundle_uses() {
 fn wordcode_from_another_zsh_version_is_recompiled_by_the_shell() {
     let root = fixture();
     assert!(build(root.path(), &[]).success());
+    executable(
+        &root.path().join("bin/sync"),
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$HOME/sync.log\"\nexit 1\n",
+    );
     let wordcode = root.path().join(".cache/build/zshrc.zsh.zwc");
     let mut header = fs::read(&wordcode).unwrap();
     header[8..11].copy_from_slice(b"0.0");
@@ -351,6 +375,12 @@ fn wordcode_from_another_zsh_version_is_recompiled_by_the_shell() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert_eq!(wordcode_version(&wordcode), shell_version());
+    let synced = fs::read_to_string(root.path().join("sync.log")).unwrap();
+    let staged = root.path().join(".cache/build/zshrc.zsh.");
+    assert!(
+        synced.starts_with(&*staged.to_string_lossy()) && synced.ends_with(".zwc\n"),
+        "{synced}"
+    );
     let rebuilt = build(root.path(), &[]);
     assert!(rebuilt.stdout.contains("current"), "{}", rebuilt.stdout);
 }
@@ -1030,7 +1060,10 @@ fn a_return_inside_a_loop_still_leaves_only_its_file() {
     let built = build(root.path(), &[]);
     assert!(built.success() && built.stderr.is_empty(), "{built:?}");
     let bundle = bundle_text(root.path());
-    assert!(bundle.contains("[[ $word == a ]] && break 2\n"), "{bundle}");
+    assert!(
+        bundle.contains("[[ $word == a ]] && { _dot_zsh_return=$?; break 2; }\n"),
+        "{bundle}"
+    );
     let report = same(
         root.path(),
         r#"print -r -- "looped=${looped-unset} after=${after_loop-unset}""#,
@@ -1284,7 +1317,7 @@ fn an_env_file_that_sources_itself_is_compiled_once() {
     assert!(built.success(), "{built:?}");
     let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
     assert!(
-        bundle.contains("\nsource \"$CONF/depth-$depth.zsh\"\n"),
+        bundle.contains("\nseen=twice\n") && !bundle.contains("seen=once"),
         "{bundle}"
     );
 
@@ -1392,20 +1425,360 @@ fn build_commands_see_what_the_config_exports_and_not_the_callers_session() {
     assert!(bundle.contains(&seen), "{bundle}");
 }
 
+fn picks(cases: &[&str]) {
+    for case in cases {
+        let root = fixture();
+        for (name, text) in [
+            ("a/x.zsh", "picked=a\n"),
+            ("b/x.zsh", "picked=b\n"),
+            ("set.zsh", "d=$CONF/b\n"),
+            (
+                "parts/50-case.zsh",
+                &format!("d=$CONF/a\n{case}\nsource $d/x.zsh\n"),
+            ),
+        ] {
+            let path = root.path().join("zsh").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let built = build(root.path(), &[]);
+        assert!(built.success(), "{case}: {built:?}");
+        let report = same(root.path(), r#"print -r -- "picked=$picked""#);
+        assert_eq!(report, "picked=b\n", "{case}");
+    }
+}
+
+#[test]
+fn parameters_statements_assign_are_unknown_after_them() {
+    picks(&[
+        "eval d=$CONF/b",
+        "read -r d <<<\"$CONF/b\"",
+        "print -v d \"$CONF/b\"",
+        "printf -v d %s \"$CONF/b\"",
+        "set -- -b\ngetopts b opt\nd=$CONF/$opt",
+        ": ${d::=$CONF/b}",
+        "n=1\n: $(( n = 2 ))\n[[ $n == 2 ]] && d=$CONF/b",
+        "MATCH=a\n[[ b =~ b ]]\nd=$CONF/$MATCH",
+        "print \"$CONF/b\" | read -r d",
+        "zstyle :x d \"$CONF/b\"\nzstyle -s :x d d",
+        "f() { d=$CONF/b }\nf",
+        "f() { read -r d <<<\"$CONF/b\" }\nf",
+        "f() { typeset -g \"$1=$CONF/b\" }\nf d",
+        "functions[g]='d=$CONF/b'\ng",
+        ": /(e:'d=$CONF/b':)",
+        "typeset -U list\nlist=(a b a)\nfor x in $list; do d=$CONF/$x; done",
+    ]);
+}
+
+#[test]
+fn options_that_change_how_words_expand_stop_the_build_evaluating_them() {
+    for options in [
+        "setopt glob_dots sh_word_split",
+        "set -4 -y",
+        "options[globdots]=on",
+    ] {
+        let root = fixture();
+        for (name, text) in [
+            ("opt/.hidden.zsh", "seen+=hidden\n"),
+            ("opt/shown.zsh", "seen+=shown\n"),
+            (
+                "parts/50-options.zsh",
+                &format!(
+                    "{options}\nfor part in $CONF/opt/*.zsh; do\n  source $part\ndone\nwords=\"one two\"\nfor word in $words; do\n  seen+=$word\ndone\n"
+                ),
+            ),
+        ] {
+            let path = root.path().join("zsh").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let built = build(root.path(), &[]);
+        assert!(built.success(), "{options}: {built:?}");
+        same(root.path(), r#"print -r -- "seen=$seen""#);
+    }
+}
+
+#[test]
+fn code_the_build_cannot_read_leaves_what_it_may_change_unknown() {
+    picks(&[
+        "source ${SETFILE:-$CONF/set.zsh}",
+        "source $CONF/set.zsh && :",
+        "if source $CONF/set.zsh; then :; fi",
+        "cmd=\"d=$CONF/b\"\n[[ -n $NOPE ]] || eval \"$cmd$NOPE\"",
+        "functions[g]=\"d=$CONF/b$NOPE\"\ng",
+        "for i in ${=LIST:-1 2}; do\n  source $d/x.zsh\n  d=$CONF/b\ndone",
+        "case x in\n  x) source $CONF/set.zsh ;;\nesac",
+        "while [[ -z $done ]]; do\n  source $CONF/set.zsh\n  done=1\ndone",
+        "{ source $CONF/set.zsh } always { : }",
+    ]);
+}
+
+// each case leaves `d` known, so the file after it is built in
+fn known_after(cases: &[&str]) {
+    for case in cases {
+        let root = fixture();
+        for (name, text) in [
+            ("a/x.zsh", "picked=a\n"),
+            ("b/x.zsh", "picked=b\n"),
+            (
+                "parts/50-case.zsh",
+                &format!("d=$CONF/a\n{case}\nsource $d/x.zsh\n"),
+            ),
+        ] {
+            let path = root.path().join("zsh").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let built = build(root.path(), &[]);
+        assert!(
+            built.success() && built.stderr.is_empty(),
+            "{case}: {built:?}"
+        );
+        let report = same(
+            root.path(),
+            r#"print -r -- "picked=$picked eg=$options[extendedglob]""#,
+        );
+        assert_eq!(report, "picked=b eg=off\n", "{case}");
+        assert!(bundle_text(root.path()).contains("\npicked=b\n"), "{case}");
+    }
+}
+
+#[test]
+fn a_sourced_file_that_returns_leaves_the_status_zsh_gives() {
+    let root = fixture();
+    for (name, text) in [
+        ("ra.zsh", "x=1\nreturn 3\ny=2\n"),
+        ("rb.zsh", "false || return\ny=2\n"),
+        (
+            "rc.zsh.part",
+            "v=4\nif [[ -n $v ]]; then\n  return $v\nfi\n",
+        ),
+        (
+            "parts/50-returns.zsh",
+            "source $CONF/ra.zsh\nra=$?\nsource $CONF/rb.zsh\nrb=$?\nsource $CONF/rc.zsh.part\nrc=$?\n",
+        ),
+    ] {
+        fs::write(root.path().join("zsh").join(name), text).unwrap();
+    }
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    assert!(bundle_text(root.path()).contains("_dot_zsh_return=$(( $v ))"));
+    let report = same(root.path(), r#"print -r -- "$ra $rb $rc ${y-unset}""#);
+    assert_eq!(report, "3 1 4 unset\n");
+}
+
+#[test]
+fn a_parameter_holding_the_option_table_restores_options_and_nothing_else() {
+    known_after(&[
+        "saved=\"options=(${(j: :)${(kv)options[@]}})\"\nsetopt extended_glob\neval $saved\nd=$CONF/b",
+        "{\n  saved=(${(k)options[(R)off]})\n  setopt extended_glob\n} always {\n  unsetopt $saved\n}\nd=$CONF/b",
+    ]);
+}
+
+#[test]
+fn tests_of_modules_functions_and_chains_are_decided_where_the_build_knows_them() {
+    known_after(&[
+        "if 'zmodload' 'zsh/parameter' 2>'/dev/null' && (( ${+options} )); then\n  d=$CONF/b\nelse\n  eval \"$NOPE\"\nfi",
+        "f() { :; }\nif (( $+functions[f] && ! $+functions[g] )); then\n  d=$CONF/b\nfi",
+        "false || false || d=$CONF/b",
+        "for dir in /nonexistent $CONF/b $CONF/a; do\n  if [[ -d $dir ]]; then\n    d=$dir\n    break\n  fi\ndone",
+        "hooks=(x $CONF/b y)\nhooks=(\"${(@)hooks:#[xy]}\")\nd=$hooks",
+    ]);
+}
+
+#[test]
+fn a_value_arithmetic_reads_as_an_expression_assigns_what_it_names() {
+    for case in [
+        "e='n=1'\n(( $e ))",
+        "e='n=1'\n[[ ${e} -eq 1 ]]",
+        "e='n=1'\n: $(( $e ))",
+        "e=\"n=${NOPE:-1}\"\n(( $e ))",
+    ] {
+        let root = fixture();
+        for (name, text) in [
+            ("n0/x.zsh", "picked=a\n"),
+            ("n1/x.zsh", "picked=b\n"),
+            (
+                "parts/50-value.zsh",
+                &format!("n=0\n{case}\nsource $CONF/n$n/x.zsh\n"),
+            ),
+        ] {
+            let path = root.path().join("zsh").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let built = build(root.path(), &[]);
+        assert!(built.success(), "{case}: {built:?}");
+        let report = same(root.path(), r#"print -r -- "picked=$picked""#);
+        assert_eq!(report, "picked=b\n", "{case}");
+    }
+}
+
+#[test]
+fn quotes_rc_quotes_reads_otherwise_are_left_to_zsh() {
+    for set in ["setopt rc_quotes", "[[ -n $NOPE ]] && setopt rcquotes", ":"] {
+        let root = fixture();
+        fs::write(root.path().join("zsh/quoted.zsh"), "quoted='a''b'\n").unwrap();
+        fs::write(
+            root.path().join("zsh/parts/50-quotes.zsh"),
+            format!("{set}\nsource $CONF/quoted.zsh\nunsetopt rc_quotes\n"),
+        )
+        .unwrap();
+        let built = build(root.path(), &[]);
+        assert!(built.success(), "{built:?}");
+        let report = same(root.path(), r#"print -r -- "$quoted""#);
+        let expected = match set {
+            "setopt rc_quotes" => "a'b\n",
+            _ => "ab\n",
+        };
+        assert_eq!(report, expected, "{set}");
+    }
+}
+
+#[test]
+fn quoted_precommand_modifiers_still_modify_the_command() {
+    for modifier in ["'noglob'", "\\noglob", "\"noglob\""] {
+        let root = fixture();
+        for (name, text) in [
+            ("a/x.zsh", "picked=a\n"),
+            ("none/x.zsh", "picked=none\n"),
+            (
+                "parts/50-noglob.zsh",
+                &format!(
+                    "picked=none\n{modifier} source $CONF/[a]/x.zsh 2>/dev/null\nsource $CONF/$picked/x.zsh\n"
+                ),
+            ),
+        ] {
+            let path = root.path().join("zsh").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let built = build(root.path(), &[]);
+        assert!(built.success(), "{built:?}");
+        let report = same(root.path(), r#"print -r -- "picked=$picked""#);
+        assert_eq!(report, "picked=none\n", "{modifier}");
+    }
+}
+
+#[test]
+fn code_zsh_runs_in_a_subshell_leaves_the_shell_as_it_was() {
+    known_after(&[
+        "d=$CONF/b\n{ d=x } &\nwait\nd=x | cat\ncoproc { d=x }\n( d=x )\n: $(d=x)\n[[ -n $HOME ]] && d=x | cat",
+        "print -r -- x | d=$CONF/b",
+    ]);
+}
+
+#[test]
+fn code_after_which_the_build_knows_nothing_is_named_with_its_reason() {
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/50-unknown.zsh"),
+        "local_base=$NOPE/x\nif [[ -n $MAYBE ]]; then\n  base=$local_base\nelse\n  base=${OTHER:-x}\nfi\nfor part in $base; do\n  last=$part\ndone\neval \"$last\"\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let place = root.path().join("zsh/parts/50-unknown.zsh");
+    assert_eq!(
+        built.stderr,
+        format!(
+            "dot-zsh: {}:10: eval: NOPE, OTHER unknown; nothing known after it\n",
+            place.display()
+        )
+    );
+}
+
+#[test]
+fn parameters_assigned_while_all_export_is_on_reach_build_commands() {
+    for (on, off) in [
+        ("setopt all_export", "unsetopt all_export"),
+        ("set -a", "set +a"),
+        ("[[ -n $MAYBE ]] && setopt all_export", ":"),
+    ] {
+        let root = fixture();
+        let config = root.path().join("config.toml");
+        let text = fs::read_to_string(&config)
+            .unwrap()
+            .replace("\"absent --value\"", "\"absent --value\", \"seen\"");
+        fs::write(&config, text).unwrap();
+        executable(&root.path().join("bin/seen"), SEEN);
+        fs::write(
+            root.path().join("zsh/parts/50-seen.zsh"),
+            format!("{on}\nPLAIN=1\n{off}\neval \"$(seen)\"\n"),
+        )
+        .unwrap();
+        let built = build(root.path(), &[]);
+        let unknown = built
+            .stderr
+            .ends_with("eval: output unknown; nothing known after it\n");
+        assert!(
+            built.success() && (built.stderr.is_empty() || (off == ":" && unknown)),
+            "{built:?}"
+        );
+        let bundle = bundle_text(root.path());
+        let expected = match off {
+            ":" => "\neval \"$(seen)\"\n",
+            _ => "seen=\"unset unset 1 unset unset unset\"",
+        };
+        assert!(bundle.contains(expected), "{on}: {bundle}");
+        same(root.path(), r#"print -r -- "$seen""#);
+    }
+}
+
+#[test]
+fn build_commands_find_the_terminal_entry_where_the_terminal_says() {
+    let root = fixture();
+    let config = root.path().join("config.toml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("\"absent --value\"", "\"absent --value\", \"tput colors\"");
+    fs::write(&config, text).unwrap();
+    let terminfo = root.path().join("terminfo");
+    let entry = root.path().join("dzv.terminfo");
+    fs::write(
+        &entry,
+        "dzv-term|terminal only its own terminfo has,\n\tcolors#77,\n",
+    )
+    .unwrap();
+    let compiled = Bin::new("tic")
+        .arg("-o")
+        .arg(&terminfo)
+        .arg(&entry)
+        .env("PATH", "/usr/bin:/bin")
+        .run();
+    assert!(compiled.success(), "{compiled:?}");
+    fs::write(
+        root.path().join("zsh/parts/50-colors.zsh"),
+        "colors=\"$(tput colors)\"\n",
+    )
+    .unwrap();
+    let built = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
+        .arg("--config")
+        .arg(&config)
+        .home(root.path())
+        .env("PATH", path(root.path()))
+        .env("TERM", "dzv-term")
+        .env("TERMINFO", &terminfo)
+        .run();
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(bundle.contains("=$'77'\n"), "{bundle}");
+}
+
 #[test]
 fn a_cached_command_that_could_not_finish_is_left_to_run() {
     let root = fixture();
     let config = root.path().join("config.toml");
-    let text = fs::read_to_string(&config).unwrap() + "timeout_ms = 300\n";
+    let text = fs::read_to_string(&config).unwrap() + "timeout_ms = 1500\n";
     fs::write(&config, text).unwrap();
     executable(
         &root.path().join("bin/slow"),
-        "#!/bin/sh\nsleep 5\nprintf 'slow_ready=1\\n'\n",
+        "#!/bin/sh\nsleep 30\nprintf 'slow_ready=1\\n'\n",
     );
     executable(&root.path().join("bin/broken"), "#!/bin/sh\nexit 3\n");
     fs::write(
         root.path().join("zsh/parts/50-cached.zsh"),
-        "cached_eval slow-init slow\ncached_eval broken-init broken\n",
+        "cached_eval broken-init broken\ncached_eval slow-init slow\n",
     )
     .unwrap();
     for _ in 0..2 {

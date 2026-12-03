@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use super::defer::Deferral;
-use crate::eval::expand::{self, Env, Var};
+use crate::eval::expand::{Env, Var};
+use crate::eval::options::Opt;
 use crate::eval::state::State;
 use crate::exec::git;
+use crate::syntax::Word;
 
 pub(super) struct Inputs {
     ownership: Ownership,
@@ -27,6 +29,10 @@ impl Env for Fallback<'_> {
             (Var::Unknown, Some(value)) => value.clone().map_or(Var::Unset, Var::Scalar),
             (known, _) => known,
         }
+    }
+
+    fn option(&self, option: Opt) -> Option<bool> {
+        self.state.option(option)
     }
 }
 
@@ -51,9 +57,14 @@ impl Inputs {
         }
     }
 
-    pub(super) fn resolve(&self, word: &str, state: &State) -> Option<String> {
+    pub(super) fn resolve(
+        &self,
+        word: &Word,
+        state: &State,
+        evaluate: fn(&Word, &dyn Env) -> Option<String>,
+    ) -> Option<String> {
         let values = &self.fallback;
-        expand::scalar(word, &Fallback { state, values })
+        evaluate(word, &Fallback { state, values })
     }
 
     pub(super) fn owns(&mut self, path: &Path) -> bool {
@@ -78,6 +89,10 @@ impl Inputs {
 
     pub(super) fn ships(&self, path: &Path) -> bool {
         self.helpers.as_deref() == Some(path)
+    }
+
+    pub(super) fn helpers(&self) -> Option<&Path> {
+        self.helpers.as_deref()
     }
 }
 

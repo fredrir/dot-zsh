@@ -1,8 +1,10 @@
-use crate::syntax::{Redirect, RedirectKind, Simple};
+use crate::syntax::{Redirect, RedirectKind, Simple, Word};
 
 use crate::compile::ledger::{ANY, Namespace};
 use crate::compile::{Compiler, Cx, Mode};
-use crate::diag::{Declined, Diagnostic};
+use crate::diag::{Declined, Diagnostic, Unknowable};
+use crate::eval::expand::{self, Opaque};
+use crate::eval::options::Held;
 use crate::eval::state::State;
 use crate::integrations::{path_helper, substitutes};
 use crate::syntax::known::Known;
@@ -13,25 +15,28 @@ use crate::syntax::walk;
 pub(in crate::compile) fn discards_stderr(redirect: &Redirect) -> bool {
     redirect.fd == 2
         && matches!(redirect.kind, RedirectKind::Write | RedirectKind::Clobber)
-        && redirect.target.text() == "/dev/null"
+        && expand::arg(&redirect.target, &Opaque).as_deref() == Some("/dev/null")
 }
 
 pub(in crate::compile) fn source(
     compiler: &mut Compiler,
-    args: &[String],
+    args: &[Word],
     rewrite: bool,
     cx: &Cx,
 ) -> (Option<String>, bool) {
-    let [arg] = args else {
+    let Some((arg, rest)) = args.split_first() else {
         return (None, false);
     };
+    let rewrite = rewrite && rest.is_empty();
     if let Some(inner) = arg
+        .text()
         .strip_prefix("<(")
         .and_then(|rest| rest.strip_suffix(')'))
     {
         return (generated(compiler, inner, rewrite, cx), false);
     }
     let Some(path) = compiler.source_path(arg) else {
+        compiler.source_any(arg, cx);
         return (None, false);
     };
     if !compiler.sourceable(&path) {
@@ -41,41 +46,69 @@ pub(in crate::compile) fn source(
     let text = compiler.deferred(wanted, &path, cx, |compiler, cx| {
         compiler.inline_file(&path, Mode::Plain, rewrite, cx)
     });
-    (text, false)
+    (text, compiler.ended_shell && !wanted)
 }
 
 fn generated(compiler: &mut Compiler, inner: &str, rewrite: bool, cx: &Cx) -> Option<String> {
-    let argv = substituted(compiler, inner)?;
-    let script = output(compiler, &argv)?;
+    let script = substituted(compiler, inner).and_then(|argv| output(compiler, &argv));
+    let Some(script) = script else {
+        compiler.lose("source", Unknowable::Output);
+        compiler.unknown_code();
+        return None;
+    };
     compiler.inline_generated(&script, Mode::Plain, rewrite, cx, false)
 }
 
 pub(in crate::compile) fn eval(
     compiler: &mut Compiler,
     simple: &Simple,
-    args: &[String],
+    args: &[Word],
     rewrite: bool,
     cx: &Cx,
 ) -> (Option<String>, bool) {
-    let [arg] = args else {
-        return (None, false);
+    let substitution = match args {
+        [arg] => substitution(arg.text()),
+        _ => None,
     };
-    let Some((inner, quoted)) = substitution(arg) else {
-        return (None, false);
+    let Some((inner, quoted)) = substitution else {
+        return (read_eval(compiler, args, cx), false);
     };
     let Some(argv) = substituted(compiler, inner) else {
+        compiler.lose("eval", Unknowable::Output);
+        compiler.unknown_code();
         return (None, false);
     };
     if path_helper::emulates(&argv) {
         return (emulated(compiler, simple, rewrite), false);
     }
-    if !quoted {
+    let Some(script) = output(compiler, &argv).filter(|_| quoted) else {
+        compiler.lose("eval", Unknowable::Output);
+        compiler.unknown_code();
         return (None, false);
-    }
-    let text = output(compiler, &argv)
-        .filter(|script| walk::file_returns(&script.program.lists) == Some(0))
-        .and_then(|script| compiler.inline_generated(&script, Mode::Plain, rewrite, cx, true));
+    };
+    let rewrite = rewrite && walk::file_returns(&script.program.lists) == Some(0);
+    let text = compiler.inline_generated(&script, Mode::Plain, rewrite, cx, true);
     (text, false)
+}
+
+fn read_eval(compiler: &mut Compiler, args: &[Word], cx: &Cx) -> Option<String> {
+    let values = compiler.static_args(args);
+    let parsed = values
+        .as_ref()
+        .map(|values| Script::parse(values.join(" ")));
+    match parsed {
+        Some(Ok(script)) => compiler.inline_generated(&script, Mode::Plain, false, cx, true),
+        Some(Err(_)) => {
+            compiler.lose("eval", Unknowable::Unparsed);
+            compiler.unknown_code();
+            None
+        }
+        None if compiler.restored(args, |held| matches!(held, Held::RestoringCode(_))) => None,
+        None => {
+            compiler.unknown_code();
+            None
+        }
+    }
 }
 
 fn substituted(compiler: &Compiler, inner: &str) -> Option<Vec<String>> {
@@ -87,11 +120,13 @@ fn substituted(compiler: &Compiler, inner: &str) -> Option<Vec<String>> {
     if !simple.assigns.is_empty() || !simple.redirects.iter().all(discards_stderr) {
         return None;
     }
-    compiler.static_args(&walk::words(simple))
+    compiler.static_args(&simple.words)
 }
 
 fn output(compiler: &mut Compiler, argv: &[String]) -> Option<Script> {
-    if !compiler.folder.applies(argv, &compiler.progress.state) {
+    if !compiler.folder.applies(argv, &compiler.progress.state)
+        || !compiler.progress.state.exports_known()
+    {
         return None;
     }
     let failure = match compiler.folder.run(argv, &compiler.progress.state) {
@@ -179,6 +214,9 @@ fn native_substitute(
     original: &str,
 ) -> Option<(String, &'static str)> {
     let substitute = substitutes::substitute(argv)?;
+    if !compiler.progress.state.exports_known() {
+        return None;
+    }
     let build_path;
     let state = match compiler.progress.state.command(&argv[0]) {
         Some(Some(_)) => &compiler.progress.state,
@@ -252,7 +290,9 @@ impl Compiler {
     }
 
     fn emulation_is_zsh(&self) -> bool {
-        !self.sticky.emulation_changed && !self.shadowed("emulate")
+        !self.sticky.emulation_changed
+            && self.progress.state.options.known()
+            && !self.shadowed("emulate")
     }
 }
 

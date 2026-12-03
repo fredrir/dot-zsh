@@ -33,7 +33,7 @@ pub(crate) fn bundle(
     let expected = quote::word(&header);
     let prelude = format!(
         "{header}\n\
-         [[ ${{ZSH_EVAL_CONTEXT##*:}} == filecode ]] || {{ {{ zcompile -U {staging} {bundle} && IFS= read -r __dz_head < {bundle} && [[ $__dz_head == {expected} ]] && command mv -f {staging} {wordcode} || command rm -f {staging} }} &! }}\n\
+         [[ ${{ZSH_EVAL_CONTEXT##*:}} == filecode ]] || {{ {{ zcompile -U {staging} {bundle} && {{ command sync {staging} 2>/dev/null; IFS= read -r __dz_head < {bundle} }} && [[ $__dz_head == {expected} ]] && command mv -f {staging} {wordcode} || command rm -f {staging} }} &! }}\n\
          {declarations}",
     );
     crate::syntax::script::parse(&prelude).map_err(Error::Prelude)?;

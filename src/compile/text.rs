@@ -3,13 +3,13 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
 
-use crate::syntax::{Command, List, Program, Simple, Try};
+use crate::syntax::{Command, Flow, List, Program, Simple, Try};
 
 use super::ledger::{ANY, Namespace};
 use super::{Compiler, Cx, Mode, RESUME, block, rules};
 use crate::diag::Diagnostic;
 use crate::eval::alias;
-use crate::eval::expand::{self, Mode as Expand};
+use crate::eval::expand;
 use crate::syntax::edits::Edits;
 use crate::syntax::scan::{self, ZeroForm, ZeroRef};
 use crate::syntax::script::{self, Script};
@@ -58,10 +58,7 @@ impl Compiler {
         inline: bool,
     ) -> bool {
         let text = &script.text[layer.range.clone()];
-        let scan = scan::scan(text);
-        if scan.unterminated {
-            return true;
-        }
+        let scan = scan::within(layer.lists, layer.range.start);
         let mut candidates = self.candidate_edits(text, &scan, layer, cx, inline);
         if candidates.edits.is_empty() {
             return true;
@@ -147,7 +144,7 @@ impl Compiler {
             let file_level = found.iter().filter(|site| site.depth.is_some()).count();
             let loops = cx.scope.script_loops;
             if file_level > 0
-                && let Some(rewrites) = return_edits(text, scan, &found, loops)
+                && let Some(rewrites) = return_edits(layer.range.start, &found, loops)
             {
                 candidates.returns = file_level;
                 candidates.edits.extend(
@@ -278,12 +275,14 @@ impl Compiler {
         if !simple.assigns.is_empty() || !simple.redirects.iter().all(rules::discards_stderr) {
             return None;
         }
-        let argv: Vec<String> = walk::words(simple)
+        let argv: Vec<String> = simple
+            .words
             .iter()
-            .map(|word| expand::words(word, &self.progress.state, Expand::Args))
+            .map(|word| expand::words(word, &self.progress.state))
             .collect::<Option<Vec<_>>>()?
             .concat();
-        if !self.folder.applies(&argv, &self.progress.state) {
+        if !self.folder.applies(&argv, &self.progress.state) || !self.progress.state.exports_known()
+        {
             return None;
         }
         match self.folder.run(&argv, &self.progress.state) {
@@ -388,8 +387,20 @@ impl Candidates {
     }
 
     fn expected<'a>(&self, lists: &'a [List]) -> Option<Cow<'a, [List]>> {
+        let lists: Cow<'a, [List]> = match self.returns {
+            0 => Cow::Borrowed(lists),
+            _ => {
+                let left = script::parse("{ _dot_zsh_return=0; break; }").ok()?;
+                let group = walk::sole(left.lists.first()?)?.clone();
+                let returned = |simple: &Simple| {
+                    let control = simple.control.as_ref()?;
+                    (control.flow == Flow::Return).then(|| group.clone())
+                };
+                Cow::Owned(syntax::replace_outside_functions(lists, &returned))
+            }
+        };
         if self.inlined.is_empty() {
-            return Some(Cow::Borrowed(lists));
+            return Some(lists);
         }
         let resume = script::parse(RESUME).ok()?;
         let evaluated = |simple: &Simple| {
@@ -408,7 +419,7 @@ impl Candidates {
                     })
                 })
         };
-        Some(Cow::Owned(syntax::replace_in_functions(lists, &evaluated)))
+        Some(Cow::Owned(syntax::replace_in_functions(&lists, &evaluated)))
     }
 }
 
@@ -443,44 +454,31 @@ fn prompt_replacement(origin: &Path, zero: &ZeroRef) -> Option<String> {
 }
 
 fn return_edits(
-    text: &str,
-    scan: &scan::Scan,
+    base: usize,
     returns: &[walk::Return],
     loops: usize,
 ) -> Option<Vec<(Range<usize>, String)>> {
-    let keywords: Vec<&scan::Word> = scan
-        .words
+    returns
         .iter()
-        .filter(|word| &text[word.range.clone()] == "return")
-        .collect();
-    if keywords.len() != returns.len() {
-        return None;
-    }
-    let mut out = Vec::new();
-    for (keyword, found) in keywords.iter().zip(returns) {
-        let Some(depth) = found.depth.map(|depth| depth + loops) else {
-            continue;
-        };
-        let mut range = keyword.range.clone();
-        if let Some(argument) = &found.argument {
-            let next = scan
-                .words
-                .iter()
-                .find(|word| word.range.start > keyword.range.end)?;
-            let between = &text[keyword.range.end..next.range.start];
-            if text[next.range.clone()] != **argument
-                || !between.chars().all(|c| c == ' ' || c == '\t')
-            {
-                return None;
-            }
-            range.end = next.range.end;
-        }
-        let replacement = if depth == 0 {
-            "break".to_string()
-        } else {
-            format!("break {}", depth + 1)
-        };
-        out.push((range, replacement));
-    }
-    Some(out)
+        .filter_map(|found| Some((found, found.depth? + loops)))
+        .map(|(found, depth)| {
+            let plain = found.argument.as_deref().is_none_or(|argument| {
+                argument.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(byte, b'_' | b'-' | b'$' | b'{' | b'}' | b'?' | b'#')
+                })
+            });
+            let status = found
+                .argument
+                .as_deref()
+                .map_or_else(|| "$?".to_string(), |argument| format!("$(( {argument} ))"));
+            let leave = match depth {
+                0 => "break".to_string(),
+                depth => format!("break {}", depth + 1),
+            };
+            let replacement = format!("{{ _dot_zsh_return={status}; {leave}; }}");
+            let range = found.range.start - base..found.range.end - base;
+            plain.then_some((range, replacement))
+        })
+        .collect()
 }

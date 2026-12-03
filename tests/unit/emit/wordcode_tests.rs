@@ -48,11 +48,18 @@ fn compiled_wordcode_ends_up_newer_than_its_source() {
     let zsh = dir.path().join("zsh");
     executable(
         &zsh,
-        "#!/bin/sh\nprintf wordcode > \"$4\"\nchmod 444 \"$4\"\ntouch -t 200001010000 \"$4\"\n",
+        "#!/bin/sh\nprintf wordcode > \"$4\"\nchmod 444 \"$4\"\ntouch -t 200001010000 \"$4\"\n\
+         basename \"$4\" > \"$4.name\"\nmv \"$4.name\" \"${4%/*}/staged\"\n",
     );
     compile(&zsh, &source, &Vars::new()).unwrap();
     let wordcode = path(&source);
     assert_eq!(fs::read_to_string(&wordcode).unwrap(), "wordcode");
+    let staged = fs::read_to_string(dir.path().join("staged")).unwrap();
+    assert!(
+        staged.starts_with(".a.zsh.zwc.") && staged.ends_with(".zwc\n"),
+        "{staged}"
+    );
+    fs::remove_file(dir.path().join("staged")).unwrap();
     assert!(modified(&wordcode).unwrap() > modified(&source).unwrap());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
 

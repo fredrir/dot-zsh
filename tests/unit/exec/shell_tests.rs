@@ -59,6 +59,7 @@ fn a_shell_blocked_on_its_terminal_is_killed_at_the_timeout() {
         zsh: &zsh,
         startup_dir: home.path(),
         system_dir: home.path(),
+        compdump: None,
         env: env(home.path()),
     };
     let error = run(
@@ -92,6 +93,7 @@ fn background_jobs_end_with_their_shell() {
         zsh: &zsh,
         startup_dir: home.path(),
         system_dir: home.path(),
+        compdump: None,
         env: env(home.path()),
     };
     let hook = "while [[ ! -s $HOME/job.pid || ! -s $HOME/bg.pid ]]; do sleep 0.05; done\n\
@@ -107,6 +109,36 @@ fn background_jobs_end_with_their_shell() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_daemon_that_leaves_the_session_ends_with_its_shell() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join(".zshrc"),
+        "perl -MPOSIX -e 'fork and exit; setsid; fork and exit; \
+         open my $f, \">\", \"$ENV{HOME}/daemon.pid\"; print $f \"$$\\n\"; close $f; \
+         exec \"sleep\", \"300\"'\n",
+    )
+    .unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let zsh = zsh();
+    let launch = Launch {
+        zsh: &zsh,
+        startup_dir: home.path(),
+        system_dir: home.path(),
+        compdump: None,
+        env: env(home.path()),
+    };
+    let hook = "while [[ ! -s $HOME/daemon.pid ]]; do sleep 0.05; done\n\
+                print -r -- dump >| @DUMP@\n\
+                builtin kill -KILL $$\n";
+    run(&launch, scratch.path(), &Startup::Sources, hook, TIMEOUT).unwrap();
+
+    let pid = std::fs::read_to_string(home.path().join("daemon.pid")).unwrap();
+    let pid = pid.trim();
+    assert!(gone(pid), "daemon {pid} outlived its shell");
+}
+
 #[test]
 fn errors_preparing_the_startup_files_name_the_shell() {
     let scratch = tempfile::tempdir().unwrap();
@@ -115,6 +147,7 @@ fn errors_preparing_the_startup_files_name_the_shell() {
         zsh: &zsh,
         startup_dir: scratch.path(),
         system_dir: scratch.path(),
+        compdump: None,
         env: Vars::new(),
     };
     let error = run(&launch, scratch.path(), &Startup::Sources, "", TIMEOUT).unwrap_err();
@@ -154,6 +187,7 @@ fn each_startup_file_sees_the_zdotdir_of_a_login_shell() {
         zsh: &zsh,
         startup_dir: &zdotdir,
         system_dir: &system,
+        compdump: None,
         env: env(home.path()),
     };
     let log = home.path().join("log");
@@ -190,4 +224,40 @@ fn each_startup_file_sees_the_zdotdir_of_a_login_shell() {
         std::fs::read_to_string(&log).unwrap(),
         format!("zshenv {z}\nzprofile {z}\nzshrc {z}\nzlogin {z}\nprompt {z} off\n")
     );
+}
+
+#[test]
+fn compinit_dumps_into_scratch_and_keeps_the_dump_path_it_was_given() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join(".cache")).unwrap();
+    std::fs::write(
+        home.path().join(".zshrc"),
+        "autoload -Uz compinit\ncompinit\nplain=$_comp_dumpfile\n\
+         compinit -d $HOME/.cache/dump\ncompinit -C -d $HOME/.cache/dump\n",
+    )
+    .unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let zsh = zsh();
+    let launch = Launch {
+        zsh: &zsh,
+        startup_dir: home.path(),
+        system_dir: home.path(),
+        compdump: None,
+        env: env(home.path()),
+    };
+    let hook = "print -r -- \"$plain $_comp_dumpfile\" >| @DUMP@\nbuiltin kill -KILL $$\n";
+    let dump = run(&launch, scratch.path(), &Startup::Sources, hook, TIMEOUT).unwrap();
+
+    let home_dir = home.path().display();
+    assert_eq!(
+        String::from_utf8(dump).unwrap(),
+        format!("{home_dir}/.zcompdump {home_dir}/.cache/dump\n")
+    );
+    let mut written: Vec<String> = std::fs::read_dir(home.path())
+        .unwrap()
+        .chain(std::fs::read_dir(home.path().join(".cache")).unwrap())
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    written.sort();
+    assert_eq!(written, [".cache", ".zshrc"]);
 }

@@ -8,6 +8,14 @@ fn substitutions(text: &str) -> Vec<(&str, bool, bool)> {
         .collect()
 }
 
+fn zero_forms(text: &str) -> Vec<(&str, ZeroForm)> {
+    scan(text)
+        .zero_refs
+        .iter()
+        .map(|zero| (&text[zero.range.clone()], zero.form))
+        .collect()
+}
+
 #[test]
 fn substitutions_record_their_quoting() {
     assert_eq!(
@@ -51,41 +59,58 @@ fn quoted_heredocs_are_literal_and_plain_ones_expand() {
 #[test]
 fn a_herestring_is_not_a_heredoc() {
     let found = scan("x=$(sed 's/ *$//' <<< \"$cmd\")\necho $(after)\n");
-    assert!(!found.unterminated);
     assert_eq!(found.substitutions.len(), 2);
 }
 
 #[test]
-fn zero_references_keep_their_modifiers() {
-    let found = scan(r#"a=$0 b=$0:h c="${0:A:h}" d=${${(%):-%x}:a} e=${(%):-%N}"#);
-    let forms: Vec<ZeroForm> = found
-        .zero_refs
-        .iter()
-        .map(|zero| zero.form.clone())
-        .collect();
+fn a_case_pattern_does_not_close_its_substitution() {
+    let text = "x=$(case $y in\n  a) print a ;;\nesac)\n";
     assert_eq!(
-        forms,
-        vec![
-            ZeroForm::Name {
-                modifiers: String::new()
-            },
-            ZeroForm::Name {
-                modifiers: "h".into()
-            },
-            ZeroForm::Name {
-                modifiers: "Ah".into()
-            },
-            ZeroForm::Prompt { file: true },
-            ZeroForm::Prompt { file: false },
-        ]
+        substitutions(text),
+        vec![("case $y in\n  a) print a ;;\nesac", false, false)]
     );
-    assert!(found.zero_refs[3].in_param);
 }
 
 #[test]
-fn zero_patterns_are_unsupported() {
-    let found = scan(r#"0="${${ZERO:-${0:#$ZSH_ARGZERO}}:-${(%):-%N}}""#);
-    assert_eq!(found.unsupported_zero.len(), 1);
+fn substitutions_in_arithmetic_backticks_and_process_substitutions_are_found() {
+    let text = "n=$(( $(< file) + 1 ))\nprint `a $(b)` <(c $(d))\n";
+    let mut inner: Vec<&str> = substitutions(text)
+        .iter()
+        .map(|(inner, ..)| *inner)
+        .collect();
+    inner.sort_unstable();
+    assert_eq!(inner, ["< file", "a $(b)", "b", "d"]);
+}
+
+#[test]
+fn zero_references_are_found_in_every_form() {
+    let text = r#"a=$0 b=$0:h c="${0:A:h}" d=${${(%):-%x}:a} e=${(%):-%N} f=${(M)0:#/*} g=${#0}"#;
+    assert_eq!(
+        zero_forms(text),
+        vec![
+            ("$0", ZeroForm::Name),
+            ("$0", ZeroForm::Name),
+            ("${0:A:h}", ZeroForm::Name),
+            ("${(%):-%x}", ZeroForm::Prompt { file: true }),
+            ("${(%):-%N}", ZeroForm::Prompt { file: false }),
+            ("${(M)0:#/*}", ZeroForm::Name),
+            ("${#0}", ZeroForm::Name),
+        ]
+    );
+    assert!(scan(text).zero_refs[3].in_param);
+}
+
+#[test]
+fn zero_references_inside_patterns_and_subshells_are_found() {
+    let text = r#"0="${${ZERO:-${0:#$ZSH_ARGZERO}}:-${(%):-%N}}"; print <(print $0)"#;
+    assert_eq!(
+        zero_forms(text),
+        vec![
+            ("${0:#$ZSH_ARGZERO}", ZeroForm::Name),
+            ("${(%):-%N}", ZeroForm::Prompt { file: false }),
+            ("$0", ZeroForm::Name),
+        ]
+    );
 }
 
 #[test]
@@ -94,32 +119,16 @@ fn positional_parameters_past_zero_are_not_zero() {
 }
 
 #[test]
-fn plain_words_are_located() {
-    let text = "[[ -o interactive ]] || return 0";
-    let words: Vec<&str> = scan(text)
-        .words
-        .iter()
-        .map(|word| &text[word.range.clone()])
-        .collect();
-    assert!(words.ends_with(&["return", "0"]));
+fn text_that_does_not_parse_reports_nothing() {
+    assert!(scan("echo \"$(open)").substitutions.is_empty());
+    assert!(scan("echo $0 $(open").zero_refs.is_empty());
 }
 
 #[test]
-fn an_open_quote_is_reported() {
-    assert!(scan("echo \"open").unterminated);
-    assert!(scan("echo $(open").unterminated);
-}
-
-#[test]
-fn parameters_assigned_outside_substitutions_are_found() {
-    let text = ": ${a:=1} ${b::=2} ${c=3} ${(f)d:=4} ${map[k]:=5} ${e:-6} ${#f} ${=g} '${h:=7}' $(: ${i:=8}) \"${j:=9}\"";
-    assert_eq!(scan(text).assigned, ["a", "b", "c", "d", "map[k]", "j"]);
-}
-
-#[test]
-fn arithmetic_outside_substitutions_is_located() {
-    let text = "print $(( n++ )) $(print $(( m = 1 )))";
-    let found = scan(text).arithmetic;
-    let inner: Vec<&str> = found.iter().map(|range| &text[range.clone()]).collect();
-    assert_eq!(inner, [" n++ "]);
+fn statements_are_read_relative_to_where_they_start() {
+    let text = "a=1\nprint $(b) $0\n";
+    let program = crate::syntax::script::parse(text).unwrap();
+    let found = within(&program.lists[1..], 4);
+    assert_eq!(found.substitutions[0].range, 6..10);
+    assert_eq!(found.zero_refs[0].range, 11..13);
 }

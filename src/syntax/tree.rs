@@ -1,20 +1,273 @@
 //! dot-zsh's own syntax tree, built from the parser's tree by `shucked::parse`.
 
+use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Word {
     text: String,
+    shape: Shape,
+    expansions: Option<Box<Expansions>>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum Shape {
+    Unparsed,
+    Literal,
+    Quoted,
+    Parts(Arc<Parts>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Plain<'a> {
+    Literal(&'a str),
+    Quoted(&'a str),
 }
 
 impl Word {
     pub(super) fn new(text: impl Into<String>) -> Self {
-        Self { text: text.into() }
+        Self::expanded(text, Expansions::default())
+    }
+
+    pub(super) fn expanded(text: impl Into<String>, expansions: Expansions) -> Self {
+        Self {
+            text: text.into(),
+            shape: Shape::Unparsed,
+            expansions: (!expansions.is_empty()).then(|| Box::new(expansions)),
+        }
+    }
+
+    fn parsed(text: impl Into<String>, parts: Parts) -> Self {
+        Self::new(text).shaped(Shape::Parts(Arc::new(parts)))
+    }
+
+    pub(super) fn shaped(self, shape: Shape) -> Self {
+        Self { shape, ..self }
     }
 
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
+
+    pub(crate) fn expansions(&self) -> &Expansions {
+        static NONE: Expansions = Expansions {
+            substitutions: Vec::new(),
+            processes: Vec::new(),
+            zero_refs: Vec::new(),
+            assigned: Vec::new(),
+        };
+        self.expansions.as_deref().unwrap_or(&NONE)
+    }
+
+    pub(super) fn into_expansions(self) -> Expansions {
+        self.expansions
+            .map(|expansions| *expansions)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn plain(&self) -> Option<Plain<'_>> {
+        match self.shape {
+            Shape::Literal => Some(Plain::Literal(&self.text)),
+            Shape::Quoted => Some(Plain::Quoted(self.text.get(1..self.text.len() - 1)?)),
+            Shape::Unparsed | Shape::Parts(_) => None,
+        }
+    }
+
+    pub(crate) fn parts(&self) -> Option<Cow<'_, Parts>> {
+        let part = match self.plain() {
+            Some(Plain::Literal(text)) => Part::Text {
+                text: text.to_string(),
+                at: 0,
+            },
+            Some(Plain::Quoted(text)) => Part::Quoted(text.to_string()),
+            None => {
+                return match &self.shape {
+                    Shape::Parts(parts) => Some(Cow::Borrowed(parts)),
+                    _ => None,
+                };
+            }
+        };
+        Some(Cow::Owned(Parts {
+            list: vec![part],
+            braces: Vec::new(),
+        }))
+    }
+
+    pub(crate) fn split_at_equals(&self) -> Option<(Word, Word)> {
+        let parts = self.parts()?;
+        let (index, text, at, offset) =
+            parts
+                .list
+                .iter()
+                .enumerate()
+                .find_map(|(index, part)| match part {
+                    Part::Text { text, at } => Some((index, text, *at, unescaped(text, '=')?)),
+                    _ => None,
+                })?;
+        let split = at + offset;
+        let piece = |text: &str, at| {
+            (!text.is_empty()).then(|| Part::Text {
+                text: text.to_string(),
+                at,
+            })
+        };
+        let name = parts.list[..index]
+            .iter()
+            .cloned()
+            .chain(piece(&text[..offset], at));
+        let value = piece(&text[offset + 1..], split + 1)
+            .into_iter()
+            .chain(parts.list[index + 1..].iter().cloned());
+        let braces = |range: Range<usize>| {
+            parts
+                .braces
+                .iter()
+                .filter(|brace| range.contains(&brace.start))
+                .copied()
+                .collect()
+        };
+        Some((
+            Word::parsed(
+                self.text.get(..split)?,
+                Parts {
+                    list: name.collect(),
+                    braces: braces(0..split),
+                },
+            ),
+            Word::parsed(
+                self.text.get(split + 1..)?,
+                Parts {
+                    list: value.collect(),
+                    braces: braces(split + 1..usize::MAX),
+                },
+            ),
+        ))
+    }
+}
+
+impl AsRef<str> for Word {
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
+}
+
+fn unescaped(text: &str, wanted: char) -> Option<usize> {
+    let mut chars = text.char_indices();
+    while let Some((index, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            _ if c == wanted => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Expansions {
+    pub substitutions: Vec<Substitution>,
+    pub processes: Vec<Program>,
+    pub zero_refs: Vec<ZeroRef>,
+    pub assigned: Vec<Assigned>,
+}
+
+impl Expansions {
+    fn is_empty(&self) -> bool {
+        self.substitutions.is_empty()
+            && self.processes.is_empty()
+            && self.zero_refs.is_empty()
+            && self.assigned.is_empty()
+    }
+
+    pub(super) fn extend(&mut self, other: Expansions) {
+        self.substitutions.extend(other.substitutions);
+        self.processes.extend(other.processes);
+        self.zero_refs.extend(other.zero_refs);
+        self.assigned.extend(other.assigned);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Substitution {
+    pub range: Range<usize>,
+    pub inner: Range<usize>,
+    pub quoted: bool,
+    pub in_param: bool,
+    pub body: Program,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZeroForm {
+    Name,
+    Prompt { file: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ZeroRef {
+    pub range: Range<usize>,
+    pub form: ZeroForm,
+    pub in_param: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Assigned {
+    Name(String),
+    Dynamic,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Parts {
+    pub list: Vec<Part>,
+    pub braces: Vec<Brace>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Part {
+    Text { text: String, at: usize },
+    Quoted(String),
+    Double(Vec<Part>),
+    Param(Box<Param>),
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Param {
+    pub name: String,
+    pub braced: bool,
+    pub subscript: Option<Subscript>,
+    pub operation: Operation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Subscript {
+    All,
+    Joined,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Operation {
+    None,
+    Default { colon: bool, word: Vec<Part> },
+    Alternate { colon: bool, word: Vec<Part> },
+    Modifiers(String),
+    Filter(Vec<Part>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Brace {
+    pub start: usize,
+    pub end: usize,
+    pub kind: BraceKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BraceKind {
+    List,
+    Sequence,
+    Literal,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +329,22 @@ pub(crate) struct Simple {
     pub assigns: Vec<Assign>,
     pub words: Vec<Word>,
     pub redirects: Vec<Redirect>,
+    pub control: Option<Control>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Control {
+    pub flow: Flow,
+    pub span: Range<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flow {
+    Return,
+    Exit,
+    Break,
+    Continue,
+    Exec,
 }
 
 #[derive(Debug, Clone)]
@@ -552,19 +821,27 @@ pub(super) fn same_simple(left: &Simple, right: &Simple) -> bool {
 }
 
 pub(super) fn words_outside_functions<'a>(lists: &'a [List], visit: &mut dyn FnMut(&'a Word)) {
+    lists_words(lists, false, visit);
+}
+
+pub(super) fn all_words<'a>(lists: &'a [List], visit: &mut dyn FnMut(&'a Word)) {
+    lists_words(lists, true, visit);
+}
+
+fn lists_words<'a>(lists: &'a [List], functions: bool, visit: &mut dyn FnMut(&'a Word)) {
     for list in lists {
-        sublist_words(&list.sublist, visit);
+        sublist_words(&list.sublist, functions, visit);
     }
 }
 
-fn sublist_words<'a>(sublist: &'a Sublist, visit: &mut dyn FnMut(&'a Word)) {
+fn sublist_words<'a>(sublist: &'a Sublist, functions: bool, visit: &mut dyn FnMut(&'a Word)) {
     let mut pipe = Some(&sublist.pipe);
     while let Some(stage) = pipe {
-        command_words(&stage.command, visit);
+        command_words(&stage.command, functions, visit);
         pipe = stage.next.as_deref();
     }
     if let Some((_, next)) = &sublist.next {
-        sublist_words(next, visit);
+        sublist_words(next, functions, visit);
     }
 }
 
@@ -616,12 +893,13 @@ fn cond_words<'a>(cond: &'a Cond, visit: &mut dyn FnMut(&'a Word)) {
     }
 }
 
-fn command_words<'a>(command: &'a Command, visit: &mut dyn FnMut(&'a Word)) {
+fn command_words<'a>(command: &'a Command, functions: bool, visit: &mut dyn FnMut(&'a Word)) {
+    let lists = |program: &'a Program, visit: &mut dyn FnMut(&'a Word)| {
+        lists_words(&program.lists, functions, visit);
+    };
     match command {
         Command::Simple(simple) => simple_words(simple, visit),
-        Command::Subshell(body) | Command::Group(body) => {
-            words_outside_functions(&body.lists, visit);
-        }
+        Command::Subshell(body) | Command::Group(body) => lists(body, visit),
         Command::For(node) => {
             node.vars.iter().for_each(&mut *visit);
             match &node.list {
@@ -633,48 +911,54 @@ fn command_words<'a>(command: &'a Command, visit: &mut dyn FnMut(&'a Word)) {
                 }
                 ForList::Positional => {}
             }
-            words_outside_functions(&node.body.lists, visit);
+            lists(&node.body, visit);
         }
         Command::Case(node) => {
             visit(&node.word);
             for arm in &node.arms {
                 arm.patterns.iter().for_each(&mut *visit);
-                words_outside_functions(&arm.body.lists, visit);
+                lists(&arm.body, visit);
             }
         }
         Command::If(node) => {
-            words_outside_functions(&node.cond.lists, visit);
-            words_outside_functions(&node.then.lists, visit);
+            lists(&node.cond, visit);
+            lists(&node.then, visit);
             for (cond, body) in &node.elif {
-                words_outside_functions(&cond.lists, visit);
-                words_outside_functions(&body.lists, visit);
+                lists(cond, visit);
+                lists(body, visit);
             }
             if let Some(body) = &node.else_ {
-                words_outside_functions(&body.lists, visit);
+                lists(body, visit);
             }
         }
         Command::While(node) => {
-            words_outside_functions(&node.cond.lists, visit);
-            words_outside_functions(&node.body.lists, visit);
+            lists(&node.cond, visit);
+            lists(&node.body, visit);
         }
         Command::Repeat(node) => {
             visit(&node.count);
-            words_outside_functions(&node.body.lists, visit);
+            lists(&node.body, visit);
         }
-        Command::Function(node) => node.names.iter().for_each(&mut *visit),
+        Command::Function(node) => {
+            node.names.iter().for_each(&mut *visit);
+            node.arguments.iter().flatten().for_each(&mut *visit);
+            if functions || node.is_anonymous() {
+                lists(&node.body, visit);
+            }
+        }
         Command::Time(sublist) => {
             if let Some(sublist) = sublist {
-                sublist_words(sublist, visit);
+                sublist_words(sublist, functions, visit);
             }
         }
         Command::Cond(cond) => cond_words(cond, visit),
         Command::Arith(expr) => visit(expr),
         Command::Try(node) => {
-            words_outside_functions(&node.body.lists, visit);
-            words_outside_functions(&node.always.lists, visit);
+            lists(&node.body, visit);
+            lists(&node.always, visit);
         }
         Command::Redirected(inner, redirects) => {
-            command_words(inner, visit);
+            command_words(inner, functions, visit);
             redirect_words(redirects, visit);
         }
     }
@@ -684,28 +968,41 @@ pub(crate) fn replace_in_functions(
     lists: &[List],
     replace: &dyn Fn(&Simple) -> Option<Command>,
 ) -> Vec<List> {
+    replace_where(lists, true, replace)
+}
+
+pub(crate) fn replace_outside_functions(
+    lists: &[List],
+    replace: &dyn Fn(&Simple) -> Option<Command>,
+) -> Vec<List> {
+    replace_where(lists, false, replace)
+}
+
+fn replace_where(
+    lists: &[List],
+    inside: bool,
+    replace: &dyn Fn(&Simple) -> Option<Command>,
+) -> Vec<List> {
     let mut lists = lists.to_vec();
+    let replace = Replace { inside, replace };
     for list in &mut lists {
-        replace_sublist(&mut list.sublist, false, replace);
+        replace_sublist(&mut list.sublist, false, &replace);
     }
     lists
 }
 
-fn replace_lists(
-    lists: &mut [List],
-    in_function: bool,
-    replace: &dyn Fn(&Simple) -> Option<Command>,
-) {
+struct Replace<'a> {
+    inside: bool,
+    replace: &'a dyn Fn(&Simple) -> Option<Command>,
+}
+
+fn replace_lists(lists: &mut [List], in_function: bool, replace: &Replace) {
     for list in lists {
         replace_sublist(&mut list.sublist, in_function, replace);
     }
 }
 
-fn replace_sublist(
-    sublist: &mut Sublist,
-    in_function: bool,
-    replace: &dyn Fn(&Simple) -> Option<Command>,
-) {
+fn replace_sublist(sublist: &mut Sublist, in_function: bool, replace: &Replace) {
     let mut pipe = Some(&mut sublist.pipe);
     while let Some(stage) = pipe {
         replace_command(&mut stage.command, in_function, replace);
@@ -716,17 +1013,14 @@ fn replace_sublist(
     }
 }
 
-fn replace_command(
-    command: &mut Command,
-    in_function: bool,
-    replace: &dyn Fn(&Simple) -> Option<Command>,
-) {
+fn replace_command(command: &mut Command, in_function: bool, replace: &Replace) {
     let lists = |program: &mut Program, in_function| {
         replace_lists(&mut program.lists, in_function, replace);
     };
     match command {
         Command::Simple(simple) => {
-            if let Some(replacement) = in_function.then(|| replace(simple)).flatten() {
+            let here = in_function == replace.inside;
+            if let Some(replacement) = here.then(|| (replace.replace)(simple)).flatten() {
                 *command = replacement;
             }
         }

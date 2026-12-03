@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use super::*;
 use crate::syntax::script::parse;
 
-fn hazard_of(text: &str) -> Option<&'static str> {
-    hazard(&parse(text).unwrap().lists)
+fn hazard_of(text: &str) -> Option<String> {
+    hazard(&parse(text).unwrap().lists).map(|reason| reason.to_string())
 }
 
 fn compinit_in(text: &str) -> bool {
@@ -13,14 +13,35 @@ fn compinit_in(text: &str) -> bool {
 
 #[test]
 fn top_level_code_that_changes_meaning_in_a_function_is_a_hazard() {
-    assert_eq!(hazard_of("typeset x=1"), Some("declaration without -g"));
-    assert_eq!(hazard_of("integer count"), Some("declaration without -g"));
-    assert_eq!(hazard_of("local x"), Some("local outside a function"));
-    assert_eq!(hazard_of("trap 'rm -f x' EXIT"), Some("trap"));
-    assert_eq!(hazard_of("emulate -L zsh"), Some("local options"));
-    assert_eq!(hazard_of("setopt LOCAL_OPTIONS"), Some("local options"));
-    assert_eq!(hazard_of("[[ -n $x ]] || return"), Some("return"));
-    assert_eq!(hazard_of("break"), Some("loop control outside a loop"));
+    assert_eq!(
+        hazard_of("typeset x=1").as_deref(),
+        Some("declaration without -g")
+    );
+    assert_eq!(
+        hazard_of("integer count").as_deref(),
+        Some("declaration without -g")
+    );
+    assert_eq!(
+        hazard_of("local x").as_deref(),
+        Some("local outside a function")
+    );
+    assert_eq!(hazard_of("trap 'rm -f x' EXIT").as_deref(), Some("trap"));
+    assert_eq!(
+        hazard_of("emulate -L zsh").as_deref(),
+        Some("local options")
+    );
+    assert_eq!(
+        hazard_of("setopt LOCAL_OPTIONS").as_deref(),
+        Some("local options")
+    );
+    assert_eq!(
+        hazard_of("[[ -n $x ]] || return").as_deref(),
+        Some("return")
+    );
+    assert_eq!(
+        hazard_of("break").as_deref(),
+        Some("loop control outside a loop")
+    );
 }
 
 #[test]

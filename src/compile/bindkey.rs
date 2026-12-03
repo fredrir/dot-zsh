@@ -88,7 +88,8 @@ pub(super) fn touches(values: &[String]) -> Vec<(Touch, Key)> {
 pub(super) fn covers(own: &str, name: &str) -> bool {
     match (own.split_once(' '), name.split_once(' ')) {
         (Some((own_map, own_key)), Some((map, key))) => {
-            (own_map == ANY || own_map == map) && (own_key == ANY || own_key == key)
+            (own_map == ANY || map == ANY || own_map == map)
+                && (own_key == ANY || key == ANY || own_key == key)
         }
         _ => false,
     }

@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use crate::build::{self, Environment, Layout};
 use crate::diag::{Error, Result, ZshError};
-use crate::emit::wordcode;
+use crate::emit::{compdump, wordcode};
 use crate::eval::state::State;
 use crate::exec::cache::Cache;
 use crate::exec::probe;
@@ -61,6 +61,7 @@ pub fn verify(config: Option<&Path>, direct: bool) -> Result<Verified> {
         .map(|built| built.path)
         .collect();
     let before = stamps(&bundles);
+    let user_dump = compdump::current(&zdotdir);
     let scratch = tempfile::Builder::new()
         .prefix("dot-zsh-verify.")
         .tempdir()
@@ -70,8 +71,14 @@ pub fn verify(config: Option<&Path>, direct: bool) -> Result<Verified> {
         startup_dir: &zdotdir,
         system_dir: &system_dir,
         env: shell::environment(environment.vars(), &ambient, &passed),
+        compdump: user_dump.as_deref(),
     };
     let sourced = bundles.first().filter(|_| direct).map(PathBuf::as_path);
+    let bundled = Startup::Bundle(&completions, sourced);
+    let expected = Expected {
+        completions: completions.clone(),
+        ignored,
+    };
     let dump = |startup: &Startup| {
         shell::run(&launch, scratch.path(), startup, HOOK, shell::TIMEOUT).and_then(|dump| {
             Dump::parse(&dump).map_err(|source| Error::Dump {
@@ -80,25 +87,35 @@ pub fn verify(config: Option<&Path>, direct: bool) -> Result<Verified> {
             })
         })
     };
-    let bundle = dump(&Startup::Bundle(&completions, sourced))?;
-    let sources = dump(&Startup::Sources)?;
-    if stamps(&bundles) != before {
-        return Err(Error::ChangedWhileVerifying);
-    }
-    if !loaded(&bundle) {
-        return Err(Error::BundleNotLoaded);
-    }
-    if loaded(&sources) {
-        return Err(Error::BundleLoadedWhenSkipped);
-    }
-    let expected = Expected {
-        completions,
-        ignored,
+    let compare = |bundle_first: bool| -> Result<Vec<Difference>> {
+        let (bundle, sources) = match bundle_first {
+            true => (dump(&bundled)?, dump(&Startup::Sources)?),
+            false => {
+                let sources = dump(&Startup::Sources)?;
+                (dump(&bundled)?, sources)
+            }
+        };
+        if stamps(&bundles) != before {
+            return Err(Error::ChangedWhileVerifying);
+        }
+        if !loaded(&bundle) {
+            return Err(Error::BundleNotLoaded);
+        }
+        if loaded(&sources) {
+            return Err(Error::BundleLoadedWhenSkipped);
+        }
+        Ok(compare::differences(&bundle, &sources, &expected))
     };
-    Ok(Verified {
-        stale,
-        differences: compare::differences(&bundle, &sources, &expected),
-    })
+    let mut differences = compare(true)?;
+    if !differences.is_empty() {
+        let again = compare(false)?;
+        differences.retain(|found| {
+            again
+                .iter()
+                .any(|other| other.table == found.table && other.name == found.name)
+        });
+    }
+    Ok(Verified { stale, differences })
 }
 
 fn loaded(dump: &Dump) -> bool {

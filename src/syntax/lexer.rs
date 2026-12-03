@@ -200,7 +200,6 @@ impl Lexer<'_> {
         matches!(self.peek(digits), Some(b'<' | b'>')) && self.peek(digits + 1) != Some(b'(')
     }
 
-    // a case pattern's group ends the pattern when no `)`, `|` or more of the word follows it
     fn pattern_goes_on(&self) -> bool {
         let rest = &self.bytes[self.pos..];
         let blanks = rest
@@ -372,6 +371,7 @@ impl Lexer<'_> {
                 self.command = false;
                 return Some(());
             }
+            Mode::Pattern { parens: 1.. } => return Some(()),
             Mode::Pattern { .. } | Mode::LoopWords { .. } => {
                 self.push(start..end, false, plain);
                 return Some(());

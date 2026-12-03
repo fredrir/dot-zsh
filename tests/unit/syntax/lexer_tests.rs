@@ -64,8 +64,6 @@ fn command_position_follows_zsh() {
             ("b", false),
             ("c", true),
             ("$y", false),
-            ("p", false),
-            ("q", false),
             ("d", true),
             ("r", false),
             ("e", true)
@@ -173,4 +171,16 @@ fn triple_parens_zsh_reads_as_a_subshell_open_one() {
         .map(|(word, _)| word)
         .collect();
     assert_eq!(commands, ["c", ":", "d", "e"]);
+}
+
+#[test]
+fn only_bare_case_patterns_are_words_aliases_reach() {
+    let text =
+        "case $x in\n  (G|q) a ;;\n  G|q) b ;;\n  q|(G)) c ;;\n  ( G ) d ;;\n  q | G) e ;;\nesac\n";
+    let patterns: Vec<&str> = command_words(text)
+        .into_iter()
+        .filter(|(_, command)| !command)
+        .map(|(word, _)| word)
+        .collect();
+    assert_eq!(patterns, ["$x", "G", "q", "q", "q", "G"]);
 }

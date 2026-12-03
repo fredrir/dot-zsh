@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
-use crate::syntax::{Command, List};
+use crate::syntax::{Command, List, Pipe};
 
 use super::branches::dropped_returns;
 use super::{Compiler, Cx};
@@ -9,7 +9,6 @@ use crate::eval::alias;
 use crate::integrations::compinit;
 use crate::syntax::edits::Edits;
 use crate::syntax::script::{Script, Segment};
-use crate::syntax::walk;
 
 const OMIT: &str = "# dot-zsh: omit";
 
@@ -20,23 +19,21 @@ impl Compiler {
         edits: &mut Edits,
         cx: &Cx,
         events: bool,
-    ) {
+    ) -> bool {
         let lists = &script.program.lists;
         match (self.compinit_window(script, cx), cx.origin) {
             (Some(window), Some(origin)) => {
                 let before = &lists[..window.lists.start];
-                self.file_lists(script, before, events, edits, cx);
+                let ended = self.file_lists(script, before, events, edits, cx);
                 let inside = &lists[window.lists.clone()];
                 let (_, names) = self.collect_unit(cx, |this, cx| {
                     this.file_lists(script, inside, events, edits, cx)
                 });
                 self.wrap_window(script, &window, edits, origin, names);
                 let rest = &lists[window.lists.end..];
-                self.file_lists(script, rest, events, edits, cx);
+                self.file_lists(script, rest, events, edits, cx) || ended
             }
-            _ => {
-                self.file_lists(script, lists, events, edits, cx);
-            }
+            _ => self.file_lists(script, lists, events, edits, cx),
         }
     }
 
@@ -181,6 +178,25 @@ impl Compiler {
         cx: &Cx,
     ) -> (Option<String>, bool) {
         let cx = &cx.at_line(list.line);
+        let place = std::mem::replace(&mut self.place, cx.location());
+        let dead = self.dead;
+        self.dead |= cx.scope.dead;
+        let watch = self.watch(list);
+        let result = self.watched(script, list, lines, edits, cx);
+        self.noticed(watch);
+        self.place = place;
+        self.dead = dead;
+        result
+    }
+
+    fn watched(
+        &mut self,
+        script: &Script,
+        list: &List,
+        lines: Option<&RangeInclusive<usize>>,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) -> (Option<String>, bool) {
         if list.background {
             let text = lines.and_then(|lines| self.regenerated(script, list, lines, cx));
             return (text, false);
@@ -188,9 +204,12 @@ impl Compiler {
         if list.sublist.next.is_some() || list.sublist.negated {
             return self.chain(script, list, lines, edits, cx);
         }
-        if list.sublist.pipe.next.is_some() {
-            self.forget(std::slice::from_ref(list));
+        if list.sublist.coproc {
             return (None, false);
+        }
+        if list.sublist.pipe.next.is_some() {
+            let stage = last_stage(&list.sublist.pipe);
+            return self.command(script, &stage.command, None, edits, cx);
         }
         self.command(script, &list.sublist.pipe.command, lines, edits, cx)
     }
@@ -215,22 +234,38 @@ impl Compiler {
                 self.function(script, node, lines, edits, cx);
                 (None, false)
             }
+            Command::Subshell(_) => (None, false),
+            Command::Case(node) => {
+                self.forget_node(cmd);
+                self.case(script, node, edits, cx);
+                (None, false)
+            }
+            Command::While(node) => {
+                self.while_loop(script, &node.cond.lists, &node.body.lists, edits, cx);
+                (None, false)
+            }
+            Command::Repeat(node) => {
+                self.forget_node(cmd);
+                self.while_loop(script, &[], &node.body.lists, edits, cx);
+                (None, false)
+            }
+            Command::Try(node) => {
+                let ends = self.lists(script, &node.body.lists, false, edits, cx);
+                (
+                    None,
+                    self.lists(script, &node.always.lists, false, edits, cx) || ends,
+                )
+            }
+            Command::Redirected(inner, _) => {
+                self.forget_node(cmd);
+                self.command(script, inner, None, edits, cx)
+            }
             other => {
                 let list = List::of(other.clone());
                 self.forget(std::slice::from_ref(&list));
                 (None, false)
             }
         }
-    }
-
-    pub(super) fn forget(&mut self, lists: &[List]) {
-        self.record_unfollowed(lists);
-        self.alias_unfollowed(lists);
-        for name in walk::assigned(lists) {
-            self.progress.state.forget(&name);
-        }
-        self.sticky.emulation_changed |=
-            walk::changes_emulation_in(lists, self.progress.state.in_function());
     }
 }
 
@@ -245,4 +280,13 @@ pub(super) fn placeholder(text: String) -> String {
 pub(super) fn omitted(script: &Script, segment: &Segment) -> bool {
     let start = *segment.lines.start();
     start > 1 && script.lines(&(start - 1..=start - 1)).trim() == OMIT
+}
+
+// zsh runs every stage of a pipeline but the last in a subshell
+pub(super) fn last_stage(pipe: &Pipe) -> &Pipe {
+    let mut stage = pipe;
+    while let Some(next) = stage.next.as_deref() {
+        stage = next;
+    }
+    stage
 }

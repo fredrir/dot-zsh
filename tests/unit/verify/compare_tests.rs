@@ -135,6 +135,66 @@ fn the_queue_machinery_only_the_bundle_loaded_is_no_difference() {
 }
 
 #[test]
+fn a_line_hook_the_queue_reroutes_is_no_difference_while_it_runs_the_same_widgets() {
+    let direct = [
+        ("widgets", "zle-line-init", "user:zle-line-init"),
+        ("widgets", "_reset", "user:_reset"),
+    ];
+    let rerouted = [
+        ("widgets", "zle-line-init", "user:azhw:zle-line-init"),
+        ("widgets", "user:zle-line-init", "user:zle-line-init"),
+        ("widgets", "_reset", "user:_reset"),
+        ("zstyles", "zle-line-init widgets", "0:user:zle-line-init"),
+    ];
+    assert!(compare(&rerouted, &direct).is_empty());
+    assert!(compare(&direct, &rerouted).is_empty());
+
+    let both = [
+        ("widgets", "zle-line-init", "user:azhw:zle-line-init"),
+        ("widgets", "user:zle-line-init", "user:zle-line-init"),
+        ("widgets", "_reset", "user:_reset"),
+        (
+            "zstyles",
+            "zle-line-init widgets",
+            "0:user:zle-line-init\n1:_reset",
+        ),
+    ];
+    let first = [
+        ("widgets", "zle-line-init", "user:azhw:zle-line-init"),
+        ("widgets", "_reset", "user:_reset"),
+        ("zstyles", "zle-line-init widgets", "1:_reset"),
+    ];
+    assert_eq!(
+        compare(&both, &direct),
+        [
+            "widgets user:zle-line-init",
+            "widgets zle-line-init",
+            "zstyles zle-line-init widgets"
+        ]
+    );
+    assert_eq!(
+        compare(&both, &first),
+        [
+            "widgets user:zle-line-init",
+            "zstyles zle-line-init widgets"
+        ]
+    );
+
+    let other = [
+        ("widgets", "zle-line-init", "user:_mine"),
+        ("widgets", "_reset", "user:_reset"),
+    ];
+    assert_eq!(
+        compare(&rerouted, &other),
+        [
+            "widgets user:zle-line-init",
+            "widgets zle-line-init",
+            "zstyles zle-line-init widgets"
+        ]
+    );
+}
+
+#[test]
 fn menu_select_wrapped_by_the_deferred_compinit_is_no_difference() {
     let wrapped = "completion:.menu-select:_main_complete";
     assert!(

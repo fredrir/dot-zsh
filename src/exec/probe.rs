@@ -59,6 +59,25 @@ pub(crate) fn same_expansion(zsh: &Path, expansion: &Expansion, folder: &mut Fol
     )
 }
 
+pub(crate) fn loads_module(zsh: &Path, module: &str, folder: &mut Folder) -> bool {
+    let program = zsh.to_string_lossy().into_owned();
+    let identity = [program.clone(), "module".to_string(), module.to_string()];
+    let argv = [
+        program,
+        "-fc".to_string(),
+        "zmodload -- \"$1\" && print loaded".to_string(),
+        "zsh".to_string(),
+        module.to_string(),
+    ];
+    let env = folder.inherited.zsh();
+    matches!(
+        folder.cache.get_or_run(Key::new(&identity, zsh, &env), || {
+            cache::run(&argv, zsh, &env, TIMEOUT)
+        }),
+        Ok(Ok(output)) if output.trim() == "loaded"
+    )
+}
+
 pub(crate) fn shell(login: Option<&Path>, search: &State) -> Option<PathBuf> {
     login
         .filter(|shell| {

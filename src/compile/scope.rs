@@ -125,8 +125,8 @@ impl<'a> Cx<'a> {
         Cx { scope, ..*self }
     }
 
-    pub(super) fn is_open(&self, path: &Path) -> bool {
-        self.files().any(|file| file.path == path)
+    pub(super) fn opened(&self, path: &Path) -> usize {
+        self.files().filter(|file| file.path == path).count()
     }
 
     pub(super) fn open_files(&self) -> usize {

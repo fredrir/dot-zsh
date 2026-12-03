@@ -102,7 +102,7 @@ fn what_differs_between_paths_or_is_no_plain_command_is_left() {
     let mut other = table.clone();
     other.define(Kind::Regular, "a", Some("print B".into()));
     table.merge(&other);
-    let reason = |text, table: &Table| expanded(text, table, &seen).unwrap_err().reason;
+    let reason = |text, table: &Table| expanded(text, table, &seen).unwrap_err().reason.to_string();
     assert_eq!(reason("a", &table), "not known on every path");
     assert_eq!(
         reason("pipe", &table),

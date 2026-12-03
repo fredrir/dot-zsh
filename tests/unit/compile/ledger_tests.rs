@@ -84,7 +84,7 @@ fn names_known_only_at_runtime_stand_for_any_name() {
         touches("unfunction", &["$fn"]),
         vec![define(Namespace::Function, "*")]
     );
-    assert!(touches("$cmd", &["x"]).is_empty());
+    assert_eq!(touches("$cmd", &["x"]), unknown());
 }
 
 #[test]
@@ -140,6 +140,7 @@ fn later_definitions_and_calls_conflict_with_what_deferred_code_defines() {
     assert_eq!(
         names
             .conflict(Touch::Define, &key(Namespace::Alias, "la"))
+            .map(|reason| reason.to_string())
             .as_deref(),
         Some("alias names set at runtime, alias la changed later")
     );
@@ -208,7 +209,7 @@ fn only_local_options_keep_option_changes_in_the_body() {
     assert_eq!(options("emulate -L zsh -o no_multibyte\nsetopt autocd"), 0);
     assert_eq!(options("builtin 'setopt' local_options autocd"), 0);
     assert_eq!(options("setopt localtraps autocd"), 2);
-    assert_eq!(options("emulate -- -L zsh\nsetopt autocd"), 1);
+    assert_eq!(options("emulate -- -L zsh\nsetopt autocd"), 2);
     assert_eq!(
         options("[[ -n $x ]] && setopt localoptions\nsetopt autocd"),
         2
@@ -258,7 +259,7 @@ fn what_a_callee_sets_in_its_callers_locals_stays_local() {
     }
     let run = |text: &str| {
         ledger
-            .running(&read_body(&parse(text).unwrap().lists, true))
+            .running(&read_body(&parse(text).unwrap().lists, true), &|_, _| false)
             .0
     };
     let reply = define(Namespace::Var, "REPLY");
@@ -369,17 +370,47 @@ fn builtins_that_assign_define_their_targets() {
         ),
         ["var flags", "var opts", "var help", "var verbose", "var *"]
     );
-    assert_eq!(vars("let", &["x = 1", "y++", "z == 2"]), ["var x", "var y"]);
 }
 
 #[test]
 fn arithmetic_assignments_name_their_parameters() {
-    assert_eq!(
-        arithmetic_assigned(
-            "x = 1, y += 2, z == 3, w <= 4, ++a, b--, c[i] = 5, $name = 6, 16#ff, s <<= 1"
-        ),
-        ["x", "y", "a", "b", "c[i]", "*", "s"]
+    let names = body(
+        "(( x = 1, y += 2, z == 3, w <= 4, ++a, b--, c[i] = 5, 16#ff, s <<= 1 ))\nlet 'p = 1' q++ 'r == 2'\nprint $[++n] $(( $words[(I)--opt] ))",
     );
+    for name in ["x", "y", "a", "b", "c", "s", "p", "q", "n"] {
+        assert!(
+            names.defined.contains(&(Namespace::Var, name.into())),
+            "{name}"
+        );
+    }
+    for name in ["z", "w", "r", "opt", "*"] {
+        assert!(
+            !names.defined.contains(&(Namespace::Var, name.into())),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn arithmetic_the_parser_cannot_type_still_names_its_parameters() {
+    let names = body("(( started = int(rint(EPOCHREALTIME * 1000)) ))");
+    assert!(names.defined.contains(&(Namespace::Var, "started".into())));
+    let names = body("(( $name = 6 ))");
+    assert!(names.defined.contains(&(Namespace::Var, ANY.into())));
+}
+
+#[test]
+fn defaults_assign_what_zsh_assigns() {
+    let names = body(": ${cache::=1} ${1:=x}");
+    for name in ["cache", "1"] {
+        assert!(
+            names.defined.contains(&(Namespace::Var, name.into())),
+            "{name}"
+        );
+    }
+    let names = body(": ${(P)target:=x}");
+    assert!(names.defined.contains(&(Namespace::Var, ANY.into())));
+    assert!(!names.defined.contains(&(Namespace::Var, "target".into())));
 }
 
 #[test]
@@ -407,7 +438,7 @@ fn functions_a_called_function_defines_are_known_to_later_calls() {
     let outer = read_body(&parse("inner() { REPLY=1 }\ninner").unwrap().lists, true);
     ledger.bodies.insert("outer".to_string(), outer);
     let call = read_body(&parse("outer").unwrap().lists, true);
-    let (touches, functions) = ledger.running(&call);
+    let (touches, functions) = ledger.running(&call, &|_, _| false);
     assert!(touches.contains(&define(Namespace::Var, "REPLY")));
     assert!(functions.contains_key("inner"));
 }
@@ -511,4 +542,111 @@ fn rolling_back_restores_the_function_bodies_dead_code_changed() {
     ledger.reset(mark);
     assert!(ledger.bodies.contains_key("kept"));
     assert!(!ledger.bodies.contains_key("dead"));
+}
+
+#[test]
+fn assignments_declarations_and_loops_define_their_names() {
+    let names = read_body(
+        &parse("a=1 b+=(x)\nexport C=1 -x\nfor d in x; do typeset -g e; done")
+            .unwrap()
+            .lists,
+        false,
+    )
+    .names;
+    for name in ["a", "b", "C", "d", "e"] {
+        assert!(names.defines_var(name), "{name}");
+    }
+    assert!(assigns(
+        &parse("noglob read -r line").unwrap().lists,
+        "line"
+    ));
+}
+
+#[test]
+fn builtins_of_zsh_and_its_modules_define_what_they_assign() {
+    let vars = |text: &str| -> Vec<String> {
+        body(text)
+            .defined
+            .into_iter()
+            .filter(|(kind, _)| *kind == Namespace::Var)
+            .map(|(_, name)| name)
+            .collect()
+    };
+    assert_eq!(vars("vared line"), ["line"]);
+    assert_eq!(vars("shift 2 queue"), ["queue"]);
+    assert_eq!(vars("zformat -f out '%a' a:1"), ["out"]);
+    assert_eq!(vars("strftime -s stamp %Y 0"), ["stamp"]);
+    assert_eq!(vars("sysread -c count chunk"), ["chunk", "count"]);
+    assert_eq!(vars("zselect -r 0"), ["reply"]);
+    assert_eq!(vars("zstat -A info /"), ["info"]);
+    assert_eq!(vars("set -A list a b"), ["list"]);
+    assert_eq!(vars("exec {fd}>/dev/null"), ["fd"]);
+    assert_eq!(vars("print -r -- x"), Vec::<String>::new());
+    assert_eq!(vars("cd -q /"), ["OLDPWD", "PWD", "dirstack"]);
+}
+
+#[test]
+fn expansions_define_what_they_assign() {
+    let vars = |text: &str| -> Vec<String> {
+        body(text)
+            .defined
+            .into_iter()
+            .filter(|(kind, _)| *kind == Namespace::Var)
+            .map(|(_, name)| name)
+            .collect()
+    };
+    for (text, name) in [
+        (": ${dir::=/tmp}", "dir"),
+        (": $[n++]", "n"),
+        (": ${list[i++]}", "i"),
+        ("[[ $x =~ a(b) ]]", "MATCH"),
+        ("[[ $x == (#b)a(b) ]]", "match"),
+        ("case $x in (#m)a*) ;; esac", "MATCH"),
+        (": ${(P)name::=1}", ANY),
+        ("print *(e:'reply=(x)':)", ANY),
+        (": ${(e)template}", ANY),
+    ] {
+        assert!(vars(text).contains(&name.to_string()), "{text}");
+    }
+    assert!(!vars("print *(N.)").contains(&ANY.to_string()));
+}
+
+#[test]
+fn code_read_at_build_time_defines_what_it_runs() {
+    let names = body("eval 'evaled=1'\nsource /dev/null\ntrap 'trapped=1' EXIT");
+    assert!(names.defines_var("evaled"));
+    assert!(names.defines_var("trapped"));
+    assert!(!names.defines_var(ANY));
+    for unknown_code in [
+        "eval \"$code\"",
+        "source $file",
+        "trap \"$code\" DEBUG",
+        "$cmd",
+    ] {
+        assert!(body(unknown_code).defines_var(ANY), "{unknown_code}");
+    }
+    let top = read_body(&parse("trap 'later=1' EXIT").unwrap().lists, false).names;
+    assert!(!top.defines_var("later"));
+}
+
+#[test]
+fn a_call_to_a_function_the_build_has_not_read_may_change_anything() {
+    let ledger = Ledger::default();
+    let call = read_body(&parse("helper").unwrap().lists, true);
+    let opaque = |name: &str, _: bool| name == "helper";
+    let (touches, _) = ledger.running(&call, &opaque);
+    assert!(touches.contains(&define(Namespace::Var, ANY)));
+    let (touches, _) = ledger.running(&call, &|_, _| false);
+    assert!(!touches.contains(&define(Namespace::Var, ANY)));
+}
+
+#[test]
+fn code_that_may_change_anything_conflicts_with_every_name() {
+    let mut names = Names::default();
+    names.defined.insert((Namespace::Alias, "ll".into()));
+    names.defined.insert((Namespace::Var, "x".into()));
+    for (touch, key) in unknown() {
+        let expected = matches!(key.0, Namespace::Alias | Namespace::Var);
+        assert_eq!(names.conflict(touch, &key).is_some(), expected, "{key:?}");
+    }
 }

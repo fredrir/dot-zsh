@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::Path;
+use std::rc::Rc;
 
-use crate::syntax::{Command, Function as Definition, List};
+use crate::syntax::{Command, Function as Definition, List, Word};
 
 use super::statements::omitted;
 use super::{Compiler, Cx, Mode};
-use crate::diag::Redefinition;
+use crate::diag::{Redefinition, Unknowable};
 use crate::eval::alias;
 use crate::eval::expand::{self, Opaque};
 use crate::eval::state::Function;
@@ -15,6 +16,8 @@ use crate::syntax::edits::Edits;
 use crate::syntax::known::Known;
 use crate::syntax::script::{Script, Segment};
 use crate::syntax::walk;
+
+const CALLS: usize = 8;
 
 impl Compiler {
     pub(super) fn single_calls(
@@ -77,7 +80,9 @@ impl Compiler {
             ..*cx
         };
         self.progress.state.push_frame();
+        let dead = std::mem::replace(&mut self.dead, true);
         self.alias_exit_frame(|this| this.lists(script, &node.body.lists, true, edits, &body));
+        self.dead = dead;
         self.progress.state = saved;
         if edits.len() == before {
             let lists = std::slice::from_ref(list);
@@ -95,11 +100,14 @@ impl Compiler {
         cx: &Cx,
     ) {
         if !node.is_anonymous() {
-            self.check_aliases(script, node, cx);
+            if self.sticky.calls.is_empty() {
+                self.check_aliases(script, node, cx);
+            }
             self.sticky.emulation_changed |= walk::changes_emulation_in(&node.body.lists, true);
             let function = Function {
                 file: cx.origin.map(Path::to_path_buf).unwrap_or_default(),
                 fingerprint: node.fingerprint(),
+                body: node.body.lists.as_slice().into(),
             };
             let names: Vec<String> = node
                 .names
@@ -109,7 +117,7 @@ impl Compiler {
             self.record_alias_body(&names, &node.body.lists);
             for name in names {
                 self.record_function(&name, &node.body.lists);
-                self.progress.state.functions.insert(name, function.clone());
+                self.progress.state.define_function(&name, function.clone());
             }
             if !cx.analysis
                 && let Some(location) = cx.location()
@@ -130,15 +138,118 @@ impl Compiler {
             ..*cx
         };
         self.progress.state.push_frame();
+        self.progress.state.set_zero(Some("(anon)".to_string()));
         let option = self.progress.state.alias_table.option;
         let owned = lines.is_some();
-        let (_, exits) =
-            self.alias_exit_frame(|this| this.lists(script, &node.body.lists, owned, edits, &body));
+        let (_, exits) = self.with_exit_traps(&body, |this| {
+            this.without_loop_control(|this| {
+                this.alias_exit_frame(|this| {
+                    this.lists(script, &node.body.lists, owned, edits, &body)
+                })
+            })
+        });
         self.join_alias_exits(exits);
         if walk::sets_local_options(&node.body.lists) {
             self.progress.state.alias_table.option = option;
         }
         self.progress.state.pop_frame();
+    }
+
+    pub(super) fn callable(&self, name: &str) -> Option<Rc<[List]>> {
+        let calls = &self.sticky.calls;
+        if calls.len() >= CALLS || calls.iter().any(|call| call == name) {
+            return None;
+        }
+        let state = &self.progress.state;
+        let function = state
+            .functions
+            .get(name)
+            .filter(|_| !state.opaque(name, true))?;
+        Some(function.body.clone()).filter(|body| !body.is_empty())
+    }
+
+    pub(super) fn call(&mut self, name: &str, lists: &[List], args: &[Word], cx: &Cx) {
+        let Ok(script) = Script::parse(String::new()) else {
+            return;
+        };
+        let values = args
+            .iter()
+            .map(|arg| expand::words(arg, &self.progress.state))
+            .collect::<Option<Vec<_>>>()
+            .map(|values| values.concat());
+        let body = Cx {
+            mode: Mode::Function,
+            origin: None,
+            analysis: true,
+            ..*cx
+        };
+        self.sticky.calls.push(name.to_string());
+        self.progress.state.push_frame();
+        self.progress.state.set_positional(values);
+        self.progress.state.set_zero(Some(name.to_string()));
+        let option = self.progress.state.alias_table.option;
+        let (_, exits) = self.with_exit_traps(&body, |this| {
+            this.without_loop_control(|this| {
+                this.alias_exit_frame(|this| {
+                    this.lists(&script, lists, false, &mut Edits::default(), &body)
+                })
+            })
+        });
+        self.join_alias_exits(exits);
+        if walk::sets_local_options(lists) {
+            self.progress.state.alias_table.option = option;
+        }
+        self.progress.state.pop_frame();
+        self.sticky.calls.pop();
+    }
+
+    fn with_exit_traps<R>(&mut self, cx: &Cx, run: impl FnOnce(&mut Self) -> R) -> R {
+        self.sticky.exit_traps.push(Vec::new());
+        let result = run(self);
+        let traps = self.sticky.exit_traps.pop().unwrap_or_default();
+        let inner = Cx {
+            analysis: true,
+            ..*cx
+        };
+        for code in traps {
+            let Ok(script) = Script::parse(code) else {
+                self.lose("trap", Unknowable::Unparsed);
+                self.unknown_code();
+                continue;
+            };
+            let lists = &script.program.lists;
+            self.alias_exit_frame(|this| {
+                this.lists(&script, lists, false, &mut Edits::default(), &inner)
+            });
+        }
+        result
+    }
+
+    pub(super) fn exit_trap(&mut self, args: &[Word]) -> bool {
+        let Some((code, signals)) = args.split_first() else {
+            return false;
+        };
+        let signals: Vec<Option<String>> = signals
+            .iter()
+            .map(|signal| expand::arg(signal, &self.progress.state))
+            .collect();
+        let exits = signals
+            .iter()
+            .any(|signal| matches!(signal.as_deref(), Some("EXIT" | "0")));
+        let runs = signals
+            .iter()
+            .any(|signal| matches!(signal.as_deref(), None | Some("DEBUG" | "ZERR" | "ERR")));
+        let code = expand::arg(code, &self.progress.state).filter(|code| code != "-");
+        let dead = self.dead;
+        match (self.sticky.exit_traps.last_mut(), code) {
+            (Some(traps), Some(code)) if exits && !runs => {
+                if !dead {
+                    traps.push(code);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     fn check_aliases(&mut self, script: &Script, node: &Definition, cx: &Cx) {
@@ -218,14 +329,15 @@ fn first_command(list: &List) -> Option<String> {
 
 fn removal_mentions(list: &List, name: &str) -> Option<usize> {
     let simple = walk::sole_simple(list).filter(|simple| simple.assigns.is_empty())?;
-    let words = walk::words(simple);
+    let words = &simple.words;
     let (command, args) = words.split_first()?;
     let flags: String = args
         .iter()
+        .map(Word::text)
         .filter(|arg| arg.starts_with('-'))
         .flat_map(|arg| arg.chars().skip(1))
         .collect();
-    let removes = match Known::parse(command) {
+    let removes = match Known::parse(command.text()) {
         Some(Known::Unfunction) => true,
         Some(Known::Unset) => flags.contains('f'),
         _ => false,
@@ -233,8 +345,8 @@ fn removal_mentions(list: &List, name: &str) -> Option<usize> {
     if !removes {
         return None;
     }
-    let matches = |arg: &String| {
-        let Some(value) = expand::scalar(arg, &Opaque) else {
+    let matches = |arg: &&Word| {
+        let Some(value) = expand::arg(arg, &Opaque) else {
             return false;
         };
         let plain = |c: char| c.is_ascii_alphanumeric() || "_-.:+*?[]!".contains(c);
@@ -247,9 +359,14 @@ fn removal_mentions(list: &List, name: &str) -> Option<usize> {
         }
     };
     args.iter()
-        .filter(|arg| !arg.starts_with('-'))
-        .any(matches)
-        .then(|| words.iter().map(|word| word.matches(name).count()).sum())
+        .filter(|arg| !arg.text().starts_with('-'))
+        .any(|arg| matches(&arg))
+        .then(|| {
+            words
+                .iter()
+                .map(|word| word.text().matches(name).count())
+                .sum()
+        })
 }
 
 #[cfg(test)]

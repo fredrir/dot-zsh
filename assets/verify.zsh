@@ -87,6 +87,8 @@ __dzv_dump() {
       esac
       [[ $__dzv_name == HISTFILE && $HISTFILE == $__dzv_scratch_histfile ]] &&
         __dzv_value=$__dzv_histfile
+      [[ $__dzv_name == (ZSH_COMPDUMP|_comp_dumpfile) && $__dzv_value == @SCRATCH_COMPDUMP@ ]] &&
+        __dzv_value=@COMPDUMP@
       __dzv_record parameters $__dzv_name $__dzv_value
     done
     __dzv_record end '' ''

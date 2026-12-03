@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::diag::{Action, Error, IoContext, Result};
+use crate::exec;
 use crate::exec::env::Vars;
 use crate::exec::probe::TIMEOUT;
 use crate::exec::process::output;
@@ -41,20 +42,19 @@ pub(crate) fn current(source: &Path, wordcode: &Path, version: &str) -> bool {
 
 pub(crate) fn compile(zsh: &Path, source: &Path, env: &Vars) -> Result<()> {
     let wordcode = path(source);
-    let staging = PathBuf::from(format!("{}.{}.zwc", source.display(), std::process::id()));
-    let result = zcompile(zsh, &staging, source, env).and_then(|()| {
-        let source_time = modified(source).ok_or_else(|| Error::NoMtime(source.to_path_buf()))?;
-        if modified(&staging).is_none_or(|time| time <= source_time) {
-            fs::File::open(&staging)
-                .and_then(|file| file.set_modified(source_time + Duration::from_secs(1)))
-                .context(Action::Touch, &staging)?;
-        }
-        fs::rename(&staging, &wordcode).context(Action::Write, &wordcode)
-    });
-    if result.is_err() {
-        let _ = fs::remove_file(&staging);
+    let staging = exec::staging(&wordcode, ".zwc")?.into_temp_path();
+    zcompile(zsh, &staging, source, env)?;
+    let source_time = modified(source).ok_or_else(|| Error::NoMtime(source.to_path_buf()))?;
+    let file = fs::File::open(&staging).context(Action::Write, &wordcode)?;
+    if modified(&staging).is_none_or(|time| time <= source_time) {
+        file.set_modified(source_time + Duration::from_secs(1))
+            .context(Action::Touch, &wordcode)?;
     }
-    result
+    file.sync_all().context(Action::Write, &wordcode)?;
+    staging
+        .persist(&wordcode)
+        .map_err(|error| error.error)
+        .context(Action::Write, &wordcode)
 }
 
 fn zcompile(zsh: &Path, staging: &Path, source: &Path, env: &Vars) -> Result<()> {

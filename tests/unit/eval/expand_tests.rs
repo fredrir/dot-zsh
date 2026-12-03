@@ -1,28 +1,55 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::eval::options::{Opt, Options};
+use crate::syntax::known::Known;
+use crate::syntax::script;
 
-struct Vars(BTreeMap<&'static str, Var>);
+struct Vars {
+    vars: BTreeMap<&'static str, Var>,
+    options: Options,
+}
 
 impl Env for Vars {
     fn var(&self, name: &str) -> Var {
-        self.0.get(name).cloned().unwrap_or(Var::Unknown)
+        self.vars.get(name).cloned().unwrap_or(Var::Unknown)
+    }
+
+    fn option(&self, option: Opt) -> Option<bool> {
+        self.options.get(option)
     }
 }
 
 fn env() -> Vars {
-    Vars(BTreeMap::from([
-        ("HOME", Var::Scalar("/home/me".into())),
-        ("ZSH", Var::Scalar("/home/me/.oh-my-zsh".into())),
-        ("EMPTY", Var::Scalar(String::new())),
-        ("GONE", Var::Unset),
-        ("plugins", Var::Array(vec!["git".into(), "fzf".into()])),
-        ("file", Var::Scalar("/a/b/name.plugin.zsh".into())),
-    ]))
+    Vars {
+        vars: BTreeMap::from([
+            ("HOME", Var::Scalar("/home/me".into())),
+            ("IFS", Var::Scalar(" \t\n\0".into())),
+            ("ZSH", Var::Scalar("/home/me/.oh-my-zsh".into())),
+            ("EMPTY", Var::Scalar(String::new())),
+            ("GONE", Var::Unset),
+            ("plugins", Var::Array(vec!["git".into(), "fzf".into()])),
+            ("file", Var::Scalar("/a/b/name.plugin.zsh".into())),
+            ("pattern", Var::Scalar("f*".into())),
+            ("spaced", Var::Scalar("a b".into())),
+        ]),
+        options: Options::default(),
+    }
 }
 
-fn args(word: &str) -> Option<Vec<String>> {
-    words(word, &env(), Mode::Args)
+fn with(setting: &[&str]) -> Vars {
+    let mut env = env();
+    let values: Vec<Option<String>> = setting.iter().map(|word| Some((*word).into())).collect();
+    env.options.command(Known::Setopt, &values);
+    env
+}
+
+fn args(text: &str) -> Option<Vec<String>> {
+    words(&script::word(text), &env())
+}
+
+fn value(text: &str) -> Option<String> {
+    scalar(&script::word(text), &env())
 }
 
 #[test]
@@ -33,19 +60,50 @@ fn quotes_and_parameters_join_into_one_word() {
     );
     assert_eq!(args(r"$'a\tb'"), Some(vec!["a\tb".into()]));
     assert_eq!(args("~/bin"), Some(vec!["/home/me/bin".into()]));
+    assert_eq!(args(r"a\ b\\"), Some(vec![r"a b\".into()]));
 }
 
 #[test]
 fn defaults_and_modifiers_apply() {
     assert_eq!(
-        scalar("${GONE:-/opt/homebrew}/share", &env()),
+        value("${GONE:-/opt/homebrew}/share"),
         Some("/opt/homebrew/share".into())
     );
-    assert_eq!(scalar("${EMPTY-set}", &env()), Some(String::new()));
-    assert_eq!(scalar("${EMPTY:-unset}", &env()), Some("unset".into()));
-    assert_eq!(scalar("${file:t}", &env()), Some("name.plugin.zsh".into()));
-    assert_eq!(scalar("${file:h:t}", &env()), Some("b".into()));
-    assert_eq!(scalar("$file:r", &env()), Some("/a/b/name.plugin".into()));
+    assert_eq!(value("${EMPTY-set}"), Some(String::new()));
+    assert_eq!(value("${EMPTY:-unset}"), Some("unset".into()));
+    assert_eq!(value("${file:t}"), Some("name.plugin.zsh".into()));
+    assert_eq!(value("${file:h:t}"), Some("b".into()));
+    assert_eq!(value("${file:r}"), Some("/a/b/name.plugin".into()));
+}
+
+#[test]
+fn modifiers_follow_zsh_on_trailing_slashes_and_dot_files() {
+    let cases = [
+        ("a/", 'h', "."),
+        ("a/", 't', "a"),
+        ("/a/b/", 'h', "/a"),
+        ("//a", 'h', "//"),
+        ("a//b", 'h', "a"),
+        ("", 'h', "."),
+        (".zshrc", 'r', ""),
+        (".zshrc", 'e', "zshrc"),
+        ("a/.b", 'r', "a/"),
+        ("/a/./b/../c", 'a', "/a/c"),
+    ];
+    for (input, modifier, expected) in cases {
+        assert_eq!(
+            modify(input, modifier).as_deref(),
+            Some(expected),
+            "{input}:{modifier}"
+        );
+    }
+    assert_eq!(modify("a", 'U'), None);
+}
+
+#[test]
+fn unbraced_modifiers_are_not_evaluated() {
+    assert_eq!(value("$file:r"), None);
+    assert_eq!(value("$HOME:/usr/bin"), Some("/home/me:/usr/bin".into()));
 }
 
 #[test]
@@ -54,6 +112,7 @@ fn unknown_values_are_not_evaluated() {
     assert_eq!(args("${GONE:-$NEVER_SET}"), None);
     assert_eq!(args("$(date)"), None);
     assert_eq!(args("${(k)plugins}"), None);
+    assert_eq!(args("$1"), None);
 }
 
 #[test]
@@ -63,13 +122,28 @@ fn whole_arrays_expand_to_elements() {
         args(r#""${plugins[@]}""#),
         Some(vec!["git".into(), "fzf".into()])
     );
-    assert_eq!(scalar(r#""$plugins""#, &env()), Some("git fzf".into()));
+    assert_eq!(value(r#""$plugins""#), Some("git fzf".into()));
+    assert_eq!(
+        args("x${plugins}y"),
+        Some(vec!["xgit".into(), "fzfy".into()])
+    );
+}
+
+#[test]
+fn arrays_join_with_the_first_character_of_ifs() {
+    let mut env = env();
+    env.vars.insert("IFS", Var::Scalar(":".into()));
+    let joined = |text| scalar(&script::word(text), &env);
+    assert_eq!(joined(r#""$plugins""#), Some("git:fzf".into()));
 }
 
 #[test]
 fn unquoted_empty_words_disappear() {
     assert_eq!(args("$GONE"), Some(Vec::new()));
     assert_eq!(args(r#""$GONE""#), Some(vec![String::new()]));
+    assert_eq!(args("${GONE:-}"), Some(Vec::new()));
+    assert_eq!(args(r#"${GONE:-""}"#), Some(vec![String::new()]));
+    assert_eq!(args("{,}"), Some(vec![String::new(), String::new()]));
 }
 
 #[test]
@@ -93,13 +167,113 @@ fn braces_expand_before_globbing() {
 }
 
 #[test]
+fn braces_end_parameter_names_and_keep_their_alternatives_whole() {
+    let env = Vars {
+        vars: BTreeMap::from([("x", Var::Scalar("X".into()))]),
+        options: Options::default(),
+    };
+    let expand = |text| words(&script::word(text), &env);
+    assert_eq!(expand("$x{a,b}"), Some(vec!["Xa".into(), "Xb".into()]));
+    assert_eq!(
+        expand(r"{a\,b,'c,d'}"),
+        Some(vec!["a,b".into(), "c,d".into()])
+    );
+    assert_eq!(expand("{01..03}"), None);
+    assert_eq!(expand("{a..c}"), None);
+}
+
+#[test]
 fn qualifiers_other_than_null_glob_are_not_modelled() {
     assert_eq!(args("/tmp/*(N-/)"), None);
 }
 
 #[test]
+fn globs_need_an_absolute_pattern_and_an_order_every_locale_agrees_on() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().display();
+    std::fs::write(root.path().join("a.zsh"), "").unwrap();
+    assert_eq!(args("*.zsh"), None);
+    assert_eq!(
+        args(&format!("{base}/*.zsh")),
+        Some(vec![format!("{base}/a.zsh")])
+    );
+    std::fs::write(root.path().join("B.zsh"), "").unwrap();
+    assert_eq!(args(&format!("{base}/*.zsh")), None);
+    assert!(collates("02-utils.zsh", "10-history.zsh"));
+    assert!(collates("96-dev-hooks.zsh", "96-git-hooks.zsh"));
+    assert!(!collates("a-b.zsh", "a_b.zsh"));
+    assert_eq!(
+        collates("cli.zsh", "clipboard.zsh"),
+        cfg!(target_os = "macos")
+    );
+    assert_eq!(args("["), Some(vec!["[".into()]));
+}
+
+#[test]
+fn conditions_join_arrays_and_read_doubled_stars_as_one() {
+    assert_eq!(value("$plugins"), Some("git fzf".into()));
+    let pattern = pattern(&script::word("**.zsh"), &env()).unwrap();
+    assert!(pattern.matches("a/b.zsh"));
+}
+
+#[test]
+fn parameter_values_are_neither_globbed_nor_patterns() {
+    assert_eq!(args("$pattern"), Some(vec!["f*".into()]));
+    let pattern = pattern(&script::word("$pattern"), &env()).unwrap();
+    assert!(pattern.matches("f*"));
+    assert!(!pattern.matches("foo"));
+}
+
+#[test]
 fn patterns_match_quoted_parts_literally() {
-    let pattern = pattern(r#"*"$ZSH/*"*"#, &env()).unwrap();
+    let pattern = pattern(&script::word(r#"*"$ZSH/*"*"#), &env()).unwrap();
     assert!(pattern.matches("x:/home/me/.oh-my-zsh/*:y"));
     assert!(!pattern.matches("x:/home/me/.oh-my-zsh/lib:y"));
+}
+
+#[test]
+fn double_quoted_defaults_keep_their_quotes_and_tildes() {
+    assert_eq!(value(r#""${GONE:-~}""#), Some("~".into()));
+    assert_eq!(value("${GONE:-~/x}"), Some("/home/me/x".into()));
+    assert_eq!(value(r#""${GONE:-'a b'}""#), None);
+}
+
+#[test]
+fn assignments_expand_tildes_after_colons() {
+    let assign = |text| assigned(&script::word(text), &env());
+    assert_eq!(
+        assign("~/a:~/b:x~"),
+        Some("/home/me/a:/home/me/b:x~".into())
+    );
+    assert_eq!(assign("a:=ls"), None);
+}
+
+#[test]
+fn options_that_change_expansion_are_respected() {
+    let expand = |text, env: &Vars| words(&script::word(text), env);
+    assert_eq!(expand("$spaced", &env()), Some(vec!["a b".into()]));
+    assert_eq!(expand("$spaced", &with(&["shwordsplit"])), None);
+    assert_eq!(expand("$pattern", &with(&["globsubst"])), None);
+    assert_eq!(expand("$plugins", &with(&["ksharrays"])), None);
+    assert_eq!(expand("x$plugins", &with(&["rcexpandparam"])), None);
+    assert_eq!(expand("{a,b}", &with(&["ignorebraces"])), None);
+    assert_eq!(expand("{ab}", &with(&["braceccl"])), None);
+    assert_eq!(expand("x=~/y", &with(&["magicequalsubst"])), None);
+    assert_eq!(expand("x#", &env()), Some(vec!["x#".into()]));
+    assert_eq!(expand("x#", &with(&["extendedglob"])), None);
+    assert_eq!(expand("=ls", &env()), None);
+    assert_eq!(expand("/tmp/*", &with(&["globdots"])), None);
+    assert_eq!(expand("$GONE", &with(&["nounset"])), None);
+}
+
+#[test]
+fn filters_drop_the_elements_a_pattern_matches() {
+    let expand = |text| words(&script::word(text), &env());
+    assert_eq!(expand(r#""${(@)plugins:#g*}""#), Some(vec!["fzf".into()]));
+    assert_eq!(expand(r#""${(@)plugins:#fzf}""#), Some(vec!["git".into()]));
+    assert_eq!(
+        expand(r#""${(@)plugins:#nothing}""#),
+        Some(vec!["git".into(), "fzf".into()])
+    );
+    assert_eq!(expand(r#""${(@)plugins:#$OTHER}""#), None);
 }

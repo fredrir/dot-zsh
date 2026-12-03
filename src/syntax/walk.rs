@@ -1,9 +1,12 @@
 //! Questions about parsed statements that do not depend on build state.
 
+use std::ops::Range;
+
 use super::known::Known;
 use super::quote::unquoted;
 use super::tree::{
-    Command, ForList, List, Pipe, Simple, Value, simple_words, words_outside_functions,
+    Command, Flow, ForList, List, Pipe, Simple, Sublist, Value, Word, simple_words,
+    words_outside_functions,
 };
 
 pub(crate) fn words(simple: &Simple) -> Vec<String> {
@@ -56,8 +59,12 @@ pub(crate) fn sole_simple(list: &List) -> Option<&Simple> {
 }
 
 fn pipes(list: &List) -> Vec<&Pipe> {
+    sublist_pipes(&list.sublist)
+}
+
+fn sublist_pipes(sublist: &Sublist) -> Vec<&Pipe> {
     let mut out = Vec::new();
-    let mut sublist = Some(&list.sublist);
+    let mut sublist = Some(sublist);
     while let Some(current) = sublist {
         let mut pipe = Some(&current.pipe);
         while let Some(stage) = pipe {
@@ -113,6 +120,11 @@ fn command<'a>(cmd: &'a Command, depth: usize, out: &mut Vec<(usize, &'a Command
             visit(&node.always.lists, depth, out);
         }
         Command::Redirected(inner, _) => command(inner, depth, out),
+        Command::Time(Some(timed)) => {
+            for pipe in sublist_pipes(timed) {
+                command(&pipe.command, depth, out);
+            }
+        }
         _ => {}
     }
 }
@@ -121,6 +133,7 @@ fn command<'a>(cmd: &'a Command, depth: usize, out: &mut Vec<(usize, &'a Command
 pub(crate) struct Return {
     pub depth: Option<usize>,
     pub argument: Option<String>,
+    pub range: Range<usize>,
 }
 
 pub(crate) fn returns(lists: &[List]) -> Option<Vec<Return>> {
@@ -146,20 +159,24 @@ fn returns_command(cmd: &Command, depth: Option<usize>, out: &mut Vec<Return>) -
     let deeper = depth.map(|depth| depth + 1);
     match cmd {
         Command::Simple(simple) => {
-            let words = words(simple);
-            let words = invoked(&words);
-            let name = words.first().and_then(|word| unquoted(word));
-            if name.as_deref().and_then(Known::parse) == Some(Known::Return) {
+            if let Some(control) = simple
+                .control
+                .as_ref()
+                .filter(|control| control.flow == Flow::Return)
+            {
+                let words = words(simple);
+                let words = invoked(&words);
                 if words.len() > 2 || !simple.redirects.is_empty() {
                     return None;
                 }
                 out.push(Return {
                     depth,
                     argument: words.get(1).cloned(),
+                    range: control.span.clone(),
                 });
             }
         }
-        Command::Subshell(body) if depth.is_some() && runs(&body.lists, &["return"]) => {
+        Command::Subshell(body) if depth.is_some() && controls(&body.lists, &[Flow::Return]) => {
             return None;
         }
         Command::Subshell(body) => returns_in(&body.lists, None, out)?,
@@ -192,13 +209,36 @@ fn returns_command(cmd: &Command, depth: Option<usize>, out: &mut Vec<Return>) -
             returns_in(&node.always.lists, depth, out)?;
         }
         Command::Redirected(inner, _) => returns_command(inner, depth, out)?,
-        Command::Time(Some(_)) if depth.is_some() => return None,
+        Command::Time(Some(timed)) => {
+            for pipe in sublist_pipes(timed) {
+                returns_command(&pipe.command, depth, out)?;
+            }
+        }
         _ => {}
     }
     Some(())
 }
 
-// whether these statements, subshells included and function bodies left out, run one of these builtins
+pub(crate) fn ends_shell(simple: &Simple) -> bool {
+    simple
+        .control
+        .as_ref()
+        .is_some_and(|control| matches!(control.flow, Flow::Exit | Flow::Exec))
+}
+
+pub(crate) fn controls(lists: &[List], flows: &[Flow]) -> bool {
+    commands(lists)
+        .into_iter()
+        .any(|(_, command)| match command {
+            Command::Simple(simple) => simple
+                .control
+                .as_ref()
+                .is_some_and(|control| flows.contains(&control.flow)),
+            Command::Subshell(body) => controls(&body.lists, flows),
+            _ => false,
+        })
+}
+
 pub(crate) fn runs(lists: &[List], builtins: &[&str]) -> bool {
     commands(lists)
         .into_iter()
@@ -276,37 +316,6 @@ pub(crate) fn contains_function(lists: &[List]) -> bool {
 
 pub(crate) fn contains_loop_control(lists: &[List]) -> bool {
     runs(lists, &["break", "continue", "return"])
-}
-
-pub(crate) fn assigned(lists: &[List]) -> Vec<String> {
-    let mut names = Vec::new();
-    for (_, command) in commands(lists) {
-        match command {
-            Command::Simple(simple) => {
-                names.extend(
-                    simple
-                        .assigns
-                        .iter()
-                        .map(|assign| assign.name.text().to_string()),
-                );
-                let words = command_words(simple);
-                let command = words.first().and_then(|word| Known::parse(word));
-                if command.is_some_and(|command| {
-                    command.declares() || matches!(command, Known::Read | Known::Unset)
-                }) {
-                    names.extend(
-                        words[1..]
-                            .iter()
-                            .filter(|word| !word.starts_with(['-', '+']))
-                            .map(|word| word.split('=').next().unwrap_or_default().to_string()),
-                    );
-                }
-            }
-            Command::For(node) => names.extend(node.vars.iter().map(|var| var.text().to_string())),
-            _ => {}
-        }
-    }
-    names
 }
 
 pub(crate) fn command_test(expr: &str) -> Option<(&str, bool)> {
@@ -477,6 +486,12 @@ pub(crate) fn local_option(arg: &str) -> bool {
     LOCAL_OPTIONS.contains(&option_name(arg).as_str())
 }
 
+pub(crate) fn any_word(lists: &[List], test: &dyn Fn(&str) -> bool) -> bool {
+    let mut found = false;
+    super::tree::all_words(lists, &mut |word| found |= test(word.text()));
+    found
+}
+
 pub(crate) fn sets_options(lists: &[List]) -> bool {
     commands(lists)
         .into_iter()
@@ -499,8 +514,11 @@ pub(crate) fn sets_options(lists: &[List]) -> bool {
 
 pub(crate) fn reads_status(list: &List) -> bool {
     let bare = sole_simple(list).is_some_and(|simple| {
-        simple.redirects.is_empty()
-            && matches!(known_command(simple), Some((Known::Return | Known::Exit, args)) if args.is_empty())
+        let ends = simple
+            .control
+            .as_ref()
+            .is_some_and(|control| matches!(control.flow, Flow::Return | Flow::Exit));
+        ends && simple.redirects.is_empty() && command_words(simple).len() == 1
     });
     let text = top_level_text(std::slice::from_ref(list));
     bare || ["$?", "${?", "$status", "${status", "pipestatus"]
@@ -517,9 +535,9 @@ pub(crate) fn top_level_text(lists: &[List]) -> String {
     out
 }
 
-pub(crate) fn for_words(list: &ForList) -> Option<Vec<String>> {
+pub(crate) fn for_words(list: &ForList) -> Option<&[Word]> {
     match list {
-        ForList::Words(words) => Some(words.iter().map(|word| word.text().to_string()).collect()),
+        ForList::Words(words) => Some(words),
         _ => None,
     }
 }

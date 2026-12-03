@@ -58,7 +58,10 @@ impl Compiler {
             self.left_to_runtime(Some(origin), Declined::CompletionStyled(name));
             return None;
         }
-        let zsh = self.inputs.zsh()?;
+        let zsh = self
+            .inputs
+            .zsh()
+            .filter(|_| self.progress.state.exports_known())?;
         let code = sandbox(origin, &self.progress.state.var("ZSH"), job)?;
         let env = self.folder.inherited.command(&self.progress.state);
         let identity = [

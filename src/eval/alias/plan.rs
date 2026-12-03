@@ -1,11 +1,12 @@
 use super::{Entry, Seen, Table};
+use crate::diag::Unexpanded;
 use crate::syntax::edits::Edit;
 use crate::syntax::lexer::{Word, value_words};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Left {
     pub name: String,
-    pub reason: &'static str,
+    pub reason: Unexpanded,
 }
 
 #[derive(Clone, Copy)]
@@ -62,7 +63,7 @@ pub(crate) fn plan(
             if table.any || table.names.contains_key(name) {
                 return Err(Left {
                     name: name.to_string(),
-                    reason: "names a function",
+                    reason: Unexpanded::NamesFunction,
                 });
             }
             continue;
@@ -103,7 +104,7 @@ fn expand(
     let Some(words) = value_words(&text) else {
         return Err(Left {
             name: name.to_string(),
-            reason: "value is not one command of plain words",
+            reason: Unexpanded::NotPlainWords,
         });
     };
     in_use.push(suffix.unwrap_or(name).to_string());
@@ -158,15 +159,15 @@ fn definition<'a>(
     }
     match table.option {
         Some(false) => return Ok(None),
-        None => return left("aliases option not known on every path"),
+        None => return left(Unexpanded::OptionVaries),
         Some(true) => {}
     }
     if table.any {
-        return left("set by code the build does not follow");
+        return left(Unexpanded::Unfollowed);
     }
     match (entry, suffix_entry) {
         (Some(Entry::Unknown { .. }), _) | (None, Some(Entry::Unknown { .. })) => {
-            left("not known on every path")
+            left(Unexpanded::Varies)
         }
         (Some(Entry::Known { text, .. }), _) => Ok(Some((text.clone(), None))),
         (None, Some(Entry::Known { text, .. })) => Ok(Some((text.clone(), suffix))),

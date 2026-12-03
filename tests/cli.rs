@@ -91,8 +91,10 @@ fn io_errors_name_the_file_then_the_action() {
     assert_eq!(
         built.stderr,
         format!(
-            "dot-zsh: {}: read: Permission denied (os error 13); left to runtime\n",
-            part.display()
+            "dot-zsh: {}: read: Permission denied (os error 13); left to runtime\n\
+             dot-zsh: {}:1: source: file unreadable; nothing known after it\n",
+            part.display(),
+            home.path().join("rc.zsh").display()
         )
     );
 
@@ -127,14 +129,12 @@ fn io_errors_name_the_file_then_the_action() {
         )
     );
     fs::remove_file(&wordcode).unwrap();
-    let staging = unwritable();
-    let prefix = format!("dot-zsh: {}/.zshrc.zsh.", output.display());
-    assert!(staging.stderr.starts_with(&prefix), "{staging:?}");
-    assert!(
-        staging
-            .stderr
-            .ends_with(": write: Permission denied (os error 13)\n"),
-        "{staging:?}"
+    assert_eq!(
+        unwritable().stderr,
+        format!(
+            "dot-zsh: {}: write: Permission denied (os error 13)\n",
+            output.join("zshrc.zsh").display()
+        )
     );
 }
 
@@ -181,6 +181,43 @@ fn without_a_config_the_zshrc_zsh_reads_is_built_into_the_cache() {
     assert!(text.contains("part=zdotdir"), "{text}");
     let again = zero_config(home.path());
     assert!(again.stdout.contains("  current  "), "{again:?}");
+}
+
+#[test]
+fn a_glob_over_the_helpers_directory_names_the_helpers_file_from_the_first_build() {
+    let home = tree_pairs(&[
+        (
+            "zdot/.zshrc",
+            "for file in ~/.local/share/dot-zsh/*.zsh; do\n  source $file\ndone\n",
+        ),
+        (".local/share/dot-zsh/extra.zsh", "extra=1\n"),
+    ]);
+    let first = zero_config(home.path());
+    assert!(first.success() && first.stderr.is_empty(), "{first:?}");
+    let text = bundle(home.path());
+    assert!(
+        text.contains("\nextra=1\n") && text.contains("\nadd_path() {"),
+        "{text}"
+    );
+    let again = zero_config(home.path());
+    assert!(again.stdout.contains("  current  "), "{again:?}");
+    assert_eq!(bundle(home.path()), text);
+}
+
+#[test]
+fn plugins_found_on_the_plugin_path_are_built_in_without_oh_my_zsh() {
+    let home = tree_pairs(&[
+        (
+            "zdot/.zshrc",
+            "source ~/.local/share/dot-zsh/helpers.zsh\nadd_plugin_path ~/plugins\nadd_plugins true:foo\nfor file in $zsh_plugin_sources; do\n  source $file\ndone\n",
+        ),
+        ("plugins/foo/foo.zsh", "foo_loaded=1\n"),
+    ]);
+    let built = zero_config(home.path());
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let text = bundle(home.path());
+    assert!(text.contains("\nfoo_loaded=1\n"), "{text}");
+    assert!(!text.contains("add_plugins true:foo"), "{text}");
 }
 
 #[test]

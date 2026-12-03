@@ -4,9 +4,11 @@
 mod aliases;
 mod bindkey;
 mod branches;
+mod changes;
 pub(crate) mod completions;
 pub(crate) mod constants;
 pub(crate) mod defer;
+mod effects;
 mod functions;
 mod inputs;
 mod ledger;
@@ -16,6 +18,7 @@ mod rollback;
 mod rules;
 mod scope;
 mod simple;
+mod snapshots;
 mod statements;
 pub(crate) mod system;
 mod text;
@@ -26,6 +29,7 @@ use std::path::{Path, PathBuf};
 
 use crate::diag::{Declined, Diagnostic, Diagnostics, Error, Result};
 use crate::eval::alias;
+use crate::eval::options::Opt;
 use crate::eval::state::State;
 use crate::exec::cache::Cache;
 use crate::exec::fold::Folder;
@@ -33,7 +37,7 @@ use crate::syntax::edits::Edits;
 use crate::syntax::scan::{self, ZeroForm};
 use crate::syntax::script::{self, Script};
 use crate::syntax::walk;
-use crate::syntax::{lexer, quote};
+use crate::syntax::{List, lexer, quote};
 use completions::Completions;
 use constants::Constants;
 use defer::Deferral;
@@ -52,6 +56,8 @@ const STOPPED: &str = "typeset -g _dot_zsh_stopped=$TRY_BLOCK_ERROR";
 const STATUS: &str = include_str!("../../assets/status.zsh");
 
 const RAISE: &str = include_str!("../../assets/raise.zsh");
+
+const RETURNED: &str = include_str!("../../assets/returned.zsh");
 
 pub(crate) const HELPERS: &str = include_str!("../../assets/helpers.zsh");
 
@@ -102,6 +108,10 @@ pub(crate) struct Compiler {
     folder: Folder,
     progress: Progress,
     sticky: Sticky,
+    ended_shell: bool,
+    place: Option<String>,
+    dead: bool,
+    loops: Vec<Option<loops::Exits>>,
 }
 
 impl Compiler {
@@ -119,6 +129,10 @@ impl Compiler {
             folder: settings.folder,
             progress: Progress::new(settings.state, settings.completions),
             sticky: Sticky::default(),
+            ended_shell: false,
+            place: None,
+            dead: false,
+            loops: Vec::new(),
         }
     }
 
@@ -224,14 +238,30 @@ impl Compiler {
     }
 
     fn compile(&mut self, script: &Script, cx: &Cx, whole: bool) -> Result<String, Declined> {
+        if cx.mode != Mode::Function && self.reads_rc_quotes(&script.program.lists) {
+            return Err(Declined::RcQuotes);
+        }
         let mut edits = Edits::default();
         let table = whole.then(|| self.progress.state.alias_table.clone());
         let cx = &cx
             .start_script()
             .parsed_with(table.as_ref().unwrap_or(cx.parse));
-        let ((), exits) =
-            self.alias_exit_frame(|this| this.compile_lists(script, &mut edits, cx, !whole));
+        let file = matches!(cx.mode, Mode::Plain | Mode::Function)
+            .then_some(cx.origin)
+            .flatten();
+        let zero = file.map(|path| {
+            self.progress
+                .state
+                .set_zero(Some(path.display().to_string()))
+        });
+        let (ended, exits) = self.without_loop_control(|this| {
+            this.alias_exit_frame(|this| this.compile_lists(script, &mut edits, cx, !whole))
+        });
+        self.ended_shell = ended && exits.is_empty();
         self.join_alias_exits(exits);
+        if let Some(zero) = zero {
+            self.progress.state.set_zero(zero);
+        }
         if cx.analysis {
             return Ok(String::new());
         }
@@ -245,25 +275,21 @@ impl Compiler {
         if edits.returns_rewritten != returns {
             return Err(Declined::TopLevelReturn);
         }
-        let scan = scan::scan(&script.text);
-        if scan.unterminated && cx.mode != Mode::Root {
-            return Err(Declined::UnbalancedQuoting);
-        }
+        let scan = scan::within(&script.program.lists, 0);
         let stray_prompt = scan.zero_refs.iter().any(|zero| match zero.form {
             ZeroForm::Prompt { file } => {
                 !edits.zero_done.contains(&zero.range.start)
                     && (file || !edits.in_function(zero.range.start))
             }
-            ZeroForm::Name { .. } => false,
+            ZeroForm::Name => false,
         });
         if stray_prompt {
             return Err(Declined::PromptReference);
         }
-        let names_zero = !scan.unsupported_zero.is_empty()
-            || scan
-                .zero_refs
-                .iter()
-                .any(|zero| matches!(zero.form, ZeroForm::Name { .. }));
+        let names_zero = scan
+            .zero_refs
+            .iter()
+            .any(|zero| zero.form == ZeroForm::Name);
         let zero = match (names_zero, cx.mode, cx.origin) {
             (false, _, _) => None,
             (true, Mode::Startup, _) => Some("$ZSH_ARGZERO".to_string()),
@@ -281,7 +307,8 @@ impl Compiler {
             text.push('\n');
         }
         if returns > 0 {
-            text = format!("repeat 1 do\n{text}done\n");
+            self.use_helper(RETURNED);
+            text = format!("repeat 1 do\n{text}done\n_dot_zsh_returned\n");
         }
         let saved = (zero.is_some() && cx.mode != Mode::Function)
             .then(|| format!("__dz0_{}", cx.open_files()));
@@ -307,6 +334,15 @@ impl Compiler {
             (Some(origin), None) => format!("0={origin}\n{text}"),
             (None, _) => text,
         })
+    }
+
+    fn reads_rc_quotes(&self, lists: &[List]) -> bool {
+        let unsure = self.progress.state.options.get(Opt::RcQuotes) != Some(false)
+            || walk::any_word(lists, &|word| {
+                let word: String = word.chars().filter(|c| *c != '_').collect();
+                word.to_ascii_lowercase().contains("rcquotes")
+            });
+        unsure && walk::any_word(lists, &quote::rc_quoted)
     }
 
     fn use_helper(&mut self, helper: &'static str) {

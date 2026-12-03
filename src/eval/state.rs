@@ -3,24 +3,40 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use super::expand::{Env, Var};
+use super::options::{Opt, Options, Snapshot};
+use crate::syntax::List;
 
 const SPECIAL: &[&str] = &[
+    "_",
     "argv",
     "aliases",
     "builtins",
     "cdpath",
     "commands",
     "dirstack",
+    "dis_aliases",
+    "dis_builtins",
+    "dis_functions",
+    "dis_functions_source",
+    "dis_galiases",
+    "dis_patchars",
+    "dis_reswords",
+    "dis_saliases",
+    "epochtime",
+    "errnos",
     "fignore",
     "fpath",
     "funcfiletrace",
     "funcsourcetrace",
     "funcstack",
     "functions",
+    "functions_source",
     "functrace",
     "galiases",
+    "histchars",
     "history",
     "historywords",
     "jobdirs",
@@ -29,6 +45,10 @@ const SPECIAL: &[&str] = &[
     "keymaps",
     "mailpath",
     "manpath",
+    "mapfile",
+    "match",
+    "mbegin",
+    "mend",
     "module_path",
     "modules",
     "nameddirs",
@@ -37,38 +57,141 @@ const SPECIAL: &[&str] = &[
     "patchars",
     "path",
     "pipestatus",
+    "prompt",
     "psvar",
     "reswords",
     "saliases",
     "signals",
     "status",
+    "sysparams",
     "terminfo",
     "termcap",
     "userdirs",
+    "usergroups",
     "watch",
     "widgets",
     "zsh_eval_context",
     "zsh_scheduled_events",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+const TIED: &[(&str, &str)] = &[
+    ("CDPATH", "cdpath"),
+    ("FIGNORE", "fignore"),
+    ("FPATH", "fpath"),
+    ("MAILPATH", "mailpath"),
+    ("MANPATH", "manpath"),
+    ("MODULE_PATH", "module_path"),
+    ("PSVAR", "psvar"),
+    ("ZSH_EVAL_CONTEXT", "zsh_eval_context"),
+];
+
+#[derive(Debug, Clone)]
 pub(crate) struct Function {
     pub file: PathBuf,
     pub fingerprint: u64,
+    pub body: Rc<[List]>,
 }
 
-#[derive(Debug, Clone)]
+impl PartialEq for Function {
+    fn eq(&self, other: &Self) -> bool {
+        self.file == other.file && self.fingerprint == other.fingerprint
+    }
+}
+
+impl Eq for Function {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Attribute {
+    Unique,
+    Transformed,
+    Readonly,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Names {
+    names: BTreeSet<String>,
+    any: bool,
+}
+
+impl Names {
+    fn insert(&mut self, name: String) -> bool {
+        self.names.insert(name)
+    }
+
+    fn remove(&mut self, name: &str) -> bool {
+        self.names.remove(name)
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
+    fn covers(&self, name: &str) -> bool {
+        self.any || self.contains(name)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &String> {
+        self.names.iter()
+    }
+
+    fn clear(&mut self) {
+        self.names.clear();
+    }
+
+    fn extend(&mut self, names: impl IntoIterator<Item = String>) {
+        self.names.extend(names);
+    }
+
+    fn merge(&mut self, other: &Names) {
+        self.extend(other.iter().cloned());
+        self.any |= other.any;
+    }
+}
+
+impl FromIterator<String> for Names {
+    fn from_iter<I: IntoIterator<Item = String>>(names: I) -> Self {
+        Self {
+            names: names.into_iter().collect(),
+            any: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Saved {
+    var: Var,
+    exported: bool,
+    attribute: Option<Attribute>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Frame {
+    locals: BTreeMap<String, Saved>,
+    positional: Option<Vec<String>>,
+    zero: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct State {
     vars: BTreeMap<String, Var>,
+    shapes: BTreeMap<String, String>,
+    snapshots: BTreeMap<String, Snapshot>,
+    causes: BTreeMap<String, BTreeSet<String>>,
     ambient: BTreeMap<String, Option<String>>,
-    exported: BTreeSet<String>,
+    forgotten: bool,
+    exported: Names,
+    attributes: BTreeMap<String, Attribute>,
+    pub options: Options,
     host: String,
     path: Option<Vec<PathBuf>>,
     pub functions: BTreeMap<String, Function>,
+    opaque: Names,
     pub aliases: BTreeSet<String>,
     pub alias_table: super::alias::Table,
     pub omz_alias_styles: bool,
-    frames: Vec<BTreeMap<String, (Var, bool)>>,
+    styles: Names,
+    frames: Vec<Frame>,
+    zero: Option<String>,
 }
 
 impl State {
@@ -79,23 +202,50 @@ impl State {
     ) -> Self {
         Self {
             vars: BTreeMap::new(),
+            shapes: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
+            causes: BTreeMap::new(),
+            forgotten: false,
             exported: ambient
                 .iter()
                 .filter(|(_, value)| value.is_some())
                 .map(|(name, _)| name.clone())
                 .collect(),
+            attributes: BTreeMap::new(),
+            options: Options::default(),
             ambient,
             host,
             path: Some(path),
             functions: BTreeMap::new(),
+            opaque: Names::default(),
             aliases: BTreeSet::new(),
             alias_table: super::alias::Table::default(),
             omz_alias_styles: false,
+            styles: Names::default(),
             frames: Vec::new(),
+            zero: None,
         }
     }
 
     pub(crate) fn set(&mut self, name: &str, value: Var) {
+        self.shapes.remove(name);
+        self.snapshots.remove(name);
+        self.causes.remove(name);
+        if name == "argv" {
+            self.set_positional(None);
+        }
+        let value = self.stored(name, value);
+        match self.options.get(Opt::AllExport) {
+            _ if value == Var::Unset => {
+                self.exported.remove(name);
+                self.attributes.remove(name);
+            }
+            Some(true) => {
+                self.exported.insert(name.to_string());
+            }
+            Some(false) => {}
+            None => self.exported.any = true,
+        }
         if name == "PATH" || name == "path" {
             self.path = match &value {
                 Var::Scalar(value) => Some(search_path(OsStr::new(value))),
@@ -104,10 +254,67 @@ impl State {
             };
             return;
         }
-        if value == Var::Unset {
-            self.exported.remove(name);
+        if let Some(partner) = partner(name) {
+            self.vars.insert(partner.to_string(), Var::Unknown);
         }
         self.vars.insert(name.to_string(), value);
+    }
+
+    fn stored(&self, name: &str, value: Var) -> Var {
+        let attribute = match self.attributes.get(name) {
+            Some(attribute) => Some(*attribute),
+            None if self.forgotten => Some(Attribute::Transformed),
+            None => None,
+        };
+        match (attribute, value) {
+            (_, Var::Unset) => Var::Unset,
+            (Some(Attribute::Unique), Var::Array(values)) => {
+                let mut seen = BTreeSet::new();
+                Var::Array(
+                    values
+                        .into_iter()
+                        .filter(|value| seen.insert(value.clone()))
+                        .collect(),
+                )
+            }
+            (Some(Attribute::Unique), Var::Scalar(value)) if partner(name).is_some() => {
+                let mut seen = BTreeSet::new();
+                let parts: Vec<&str> = value.split(':').filter(|part| seen.insert(*part)).collect();
+                Var::Scalar(parts.join(":"))
+            }
+            (None | Some(Attribute::Unique), value) => value,
+            (Some(_), _) => Var::Unknown,
+        }
+    }
+
+    pub(crate) fn mark(&mut self, name: &str, attribute: Attribute) {
+        let names = [Some(name), partner(name)];
+        for name in names.into_iter().flatten() {
+            let strongest = strongest(self.attributes.get(name).copied(), attribute);
+            self.attributes.insert(name.to_string(), strongest);
+            if attribute != Attribute::Readonly {
+                let current = self.var(name);
+                let value = self.stored(name, current);
+                self.restore(name, value);
+            }
+        }
+    }
+
+    fn restore(&mut self, name: &str, value: Var) {
+        self.snapshots.remove(name);
+        self.causes.remove(name);
+        match name {
+            "PATH" | "path" => {
+                self.path = match &value {
+                    Var::Array(values) => Some(values.iter().map(PathBuf::from).collect()),
+                    Var::Scalar(value) => Some(search_path(OsStr::new(value))),
+                    _ => None,
+                };
+            }
+            _ => {
+                self.vars.insert(name.to_string(), value);
+            }
+        }
     }
 
     pub(crate) fn export(&mut self, name: &str, exported: bool) {
@@ -121,8 +328,116 @@ impl State {
         self.exported.iter().map(String::as_str)
     }
 
+    pub(crate) fn exports_known(&self) -> bool {
+        !self.exported.any
+    }
+
     pub(crate) fn forget(&mut self, name: &str) {
         self.set(name, Var::Unknown);
+    }
+
+    pub(crate) fn shape(&self, name: &str) -> Option<&str> {
+        self.shapes.get(name).map(String::as_str)
+    }
+
+    pub(crate) fn set_shape(&mut self, name: &str, shape: String) {
+        if self.vars.get(name) == Some(&Var::Unknown) {
+            self.shapes.insert(name.to_string(), shape);
+        }
+    }
+
+    pub(crate) fn root_causes(&self, name: &str) -> BTreeSet<String> {
+        match self.causes.get(name) {
+            Some(roots) => roots.clone(),
+            None => BTreeSet::from([name.to_string()]),
+        }
+    }
+
+    pub(crate) fn set_causes(&mut self, name: &str, from: &[String]) {
+        if self.vars.get(name) == Some(&Var::Unknown) {
+            let roots = from
+                .iter()
+                .flat_map(|cause| self.root_causes(cause))
+                .collect();
+            self.causes.insert(name.to_string(), roots);
+        }
+    }
+
+    pub(crate) fn snapshot(&self, name: &str) -> Option<&Snapshot> {
+        self.snapshots.get(name)
+    }
+
+    pub(crate) fn set_snapshot(&mut self, name: &str, snapshot: Snapshot) {
+        if self.vars.get(name) == Some(&Var::Unknown) {
+            self.snapshots.insert(name.to_string(), snapshot);
+        }
+    }
+
+    pub(crate) fn define_style(&mut self, style: Option<&str>) {
+        match style {
+            Some(style) => {
+                self.styles.insert(style.to_string());
+            }
+            None => self.styles.any = true,
+        }
+    }
+
+    pub(crate) fn unset_style(&self, style: &str) -> bool {
+        !self.styles.covers(style)
+    }
+
+    pub(crate) fn unset_matching(&mut self, matches: impl Fn(&str) -> bool) {
+        let names: Vec<String> = self
+            .vars
+            .keys()
+            .chain(self.ambient.keys())
+            .chain(["PATH".to_string(), "path".to_string()].iter())
+            .filter(|name| matches(name))
+            .cloned()
+            .collect();
+        for name in names {
+            self.set(&name, Var::Unset);
+        }
+    }
+
+    pub(crate) fn knows(&self) -> bool {
+        !self.forgotten
+    }
+
+    pub(crate) fn forget_vars(&mut self) {
+        self.vars.clear();
+        self.shapes.clear();
+        self.snapshots.clear();
+        self.causes.clear();
+        self.forgotten = true;
+        self.path = None;
+        self.exported.any = true;
+        self.set_positional(None);
+    }
+
+    pub(crate) fn define_function(&mut self, name: &str, function: Function) {
+        self.opaque.remove(name);
+        self.functions.insert(name.to_string(), function);
+    }
+
+    pub(crate) fn define_opaque(&mut self, name: &str) {
+        self.functions.remove(name);
+        self.opaque.insert(name.to_string());
+    }
+
+    pub(crate) fn remove_function(&mut self, name: &str) {
+        self.functions.remove(name);
+        self.opaque.remove(name);
+    }
+
+    pub(crate) fn forget_functions(&mut self) {
+        self.functions.clear();
+        self.opaque.clear();
+        self.opaque.any = true;
+    }
+
+    pub(crate) fn opaque(&self, name: &str, read: bool) -> bool {
+        self.opaque.contains(name) || (!read && self.opaque.any)
     }
 
     pub(crate) fn prepend_path(&mut self, dirs: &[PathBuf]) {
@@ -138,6 +453,9 @@ impl State {
     #[allow(clippy::option_option)]
     pub(crate) fn command(&self, name: &str) -> Option<Option<PathBuf>> {
         if name.contains('/') {
+            if self.options.get(Opt::PathDirs) != Some(false) {
+                return None;
+            }
             let path = PathBuf::from(name);
             return Some(is_executable(&path).then_some(path));
         }
@@ -150,14 +468,50 @@ impl State {
     }
 
     pub(crate) fn push_frame(&mut self) {
-        self.frames.push(BTreeMap::new());
+        self.frames.push(Frame {
+            locals: BTreeMap::new(),
+            positional: None,
+            zero: self.zero.take(),
+        });
+        self.options.push_frame();
+    }
+
+    pub(crate) fn set_zero(&mut self, zero: Option<String>) -> Option<String> {
+        std::mem::replace(&mut self.zero, zero)
+    }
+
+    pub(crate) fn set_positional(&mut self, values: Option<Vec<String>>) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.positional = values;
+        }
+    }
+
+    fn positional(&self, name: &str) -> Var {
+        let values = self
+            .frames
+            .last()
+            .and_then(|frame| frame.positional.as_ref());
+        match (values, name.parse::<usize>()) {
+            (_, Ok(0)) if self.options.get(Opt::FunctionArgZero) == Some(true) => {
+                self.zero.clone().map_or(Var::Unknown, Var::Scalar)
+            }
+            (_, Ok(0) | Err(_)) | (None, _) => Var::Unknown,
+            (Some(values), Ok(index)) => values
+                .get(index - 1)
+                .map_or(Var::Unset, |value| Var::Scalar(value.clone())),
+        }
     }
 
     pub(crate) fn declare_local(&mut self, name: &str) {
-        let previous = (self.var(name), self.exported.contains(name));
+        let saved = Saved {
+            var: self.var(name),
+            exported: self.exported.contains(name),
+            attribute: self.attributes.get(name).copied(),
+        };
         if let Some(frame) = self.frames.last_mut() {
-            frame.entry(name.to_string()).or_insert(previous);
+            frame.locals.entry(name.to_string()).or_insert(saved);
             self.exported.remove(name);
+            self.attributes.remove(name);
         }
     }
 
@@ -166,34 +520,92 @@ impl State {
     }
 
     pub(crate) fn is_local(&self, name: &str) -> bool {
-        self.frames.iter().any(|frame| frame.contains_key(name))
+        self.frames
+            .iter()
+            .any(|frame| frame.locals.contains_key(name))
     }
 
     pub(crate) fn pop_frame(&mut self) {
-        if let Some(frame) = self.frames.pop() {
-            for (name, (value, exported)) in frame {
-                self.set(&name, value);
-                self.export(&name, exported);
-            }
+        let Some(frame) = self.frames.pop() else {
+            return;
+        };
+        self.zero = frame.zero;
+        for (name, saved) in frame.locals {
+            match saved.attribute {
+                Some(attribute) => self.attributes.insert(name.clone(), attribute),
+                None => self.attributes.remove(&name),
+            };
+            self.restore(&name, saved.var);
+            self.export(&name, saved.exported);
         }
+        self.options.pop_frame();
     }
 
     pub(crate) fn merge(&mut self, other: &State) {
+        if self.forgotten != other.forgotten {
+            self.forget_vars();
+        }
+        for (frame, other) in self.frames.iter_mut().zip(&other.frames) {
+            if frame.positional != other.positional {
+                frame.positional = None;
+            }
+        }
+        if self.zero != other.zero {
+            self.zero = None;
+        }
         let names: BTreeSet<String> = self.vars.keys().chain(other.vars.keys()).cloned().collect();
         for name in names {
-            if self.var(&name) != other.var(&name) {
-                self.vars.insert(name, Var::Unknown);
+            let (mine, theirs) = (self.var(&name), other.var(&name));
+            if mine == theirs && mine != Var::Unknown {
+                continue;
             }
+            let roots = |state: &State| match state.var(&name) {
+                Var::Unknown => state.root_causes(&name),
+                _ => BTreeSet::new(),
+            };
+            let mut joined = roots(self);
+            joined.extend(roots(other));
+            if joined != BTreeSet::from([name.clone()]) {
+                self.causes.insert(name.clone(), joined);
+            }
+            self.vars.insert(name, Var::Unknown);
         }
         if self.path != other.path {
             self.path = None;
         }
+        self.exported.merge(&other.exported);
+        self.merge_attributes(other);
+        self.options.merge(&other.options);
+        let redefined: Vec<String> = self
+            .functions
+            .iter()
+            .filter(|(name, function)| {
+                other
+                    .functions
+                    .get(*name)
+                    .is_some_and(|other| other != *function)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
         self.functions
             .retain(|name, function| other.functions.get(name) == Some(function));
-        self.exported.extend(other.exported.iter().cloned());
+        self.opaque.extend(redefined);
+        self.opaque.merge(&other.opaque);
         self.aliases.retain(|name| other.aliases.contains(name));
         self.alias_table.merge(&other.alias_table);
         self.omz_alias_styles |= other.omz_alias_styles;
+        self.styles.merge(&other.styles);
+        self.shapes
+            .retain(|name, shape| other.shape(name) == Some(shape.as_str()));
+        self.snapshots
+            .retain(|name, snapshot| other.snapshots.get(name) == Some(snapshot));
+    }
+
+    fn merge_attributes(&mut self, other: &State) {
+        for (name, attribute) in &other.attributes {
+            let strongest = strongest(self.attributes.get(name).copied(), *attribute);
+            self.attributes.insert(name.clone(), strongest);
+        }
     }
 }
 
@@ -212,11 +624,19 @@ impl Env for State {
                 None => Var::Unknown,
             };
         }
+        if name.bytes().all(|byte| byte.is_ascii_digit()) {
+            return self.positional(name);
+        }
         if let Some(value) = self.vars.get(name) {
             return value.clone();
         }
-        if name == "HOST" {
-            return Var::Scalar(self.host.clone());
+        if self.forgotten {
+            return Var::Unknown;
+        }
+        match name {
+            "HOST" => return Var::Scalar(self.host.clone()),
+            "IFS" => return Var::Scalar(" \t\n\0".to_string()),
+            _ => {}
         }
         if let Some(value) = self.ambient.get(name) {
             return value.clone().map_or(Var::Unset, Var::Scalar);
@@ -229,6 +649,30 @@ impl Env for State {
         } else {
             Var::Unknown
         }
+    }
+
+    fn option(&self, option: Opt) -> Option<bool> {
+        self.options.get(option)
+    }
+}
+
+fn strongest(current: Option<Attribute>, added: Attribute) -> Attribute {
+    match (current, added) {
+        (Some(Attribute::Unique) | None, added) => added,
+        (Some(current), Attribute::Unique) => current,
+        (Some(_), _) => Attribute::Transformed,
+    }
+}
+
+fn partner(name: &str) -> Option<&'static str> {
+    match name {
+        "PATH" => Some("path"),
+        "path" => Some("PATH"),
+        _ => TIED.iter().find_map(|(upper, lower)| match name {
+            _ if name == *upper => Some(*lower),
+            _ if name == *lower => Some(*upper),
+            _ => None,
+        }),
     }
 }
 

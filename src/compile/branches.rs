@@ -1,9 +1,11 @@
 use std::ops::{Range, RangeInclusive};
 
-use crate::syntax::{If, List, Logic, Program};
+use crate::syntax::{ArmEnd, Case, If, List, Logic, Program, Sublist};
 
+use super::statements::last_stage;
 use super::truth::Decide;
 use super::{Compiler, Cx};
+use crate::eval::state::State;
 use crate::syntax::edits::Edits;
 use crate::syntax::scan;
 use crate::syntax::script::{self, Script, Segment};
@@ -24,9 +26,10 @@ impl Compiler {
                 rest.next.is_none() && !rest.negated && rest.pipe.next.is_none()
             });
         let Some((operator, rest)) = sublist.next.as_ref().filter(|_| simple_chain) else {
-            self.forget(std::slice::from_ref(list));
-            return (None, false);
+            self.probe_modules(std::slice::from_ref(list));
+            return (None, self.follow_chain(script, sublist, edits, cx));
         };
+        self.probe_modules(std::slice::from_ref(list));
         let truth = self
             .truth(&sublist.pipe.command, Decide::State)
             .map(|truth| truth != sublist.negated);
@@ -42,9 +45,7 @@ impl Compiler {
             _ => None,
         };
         if truth.is_none() {
-            self.forget(std::slice::from_ref(&List::of(
-                sublist.pipe.command.clone(),
-            )));
+            self.command(script, &sublist.pipe.command, None, edits, cx);
         }
         match runs {
             Some(true) => {
@@ -80,6 +81,63 @@ impl Compiler {
         }
     }
 
+    fn follow_chain(
+        &mut self,
+        script: &Script,
+        first: &Sublist,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) -> bool {
+        let saved = self.progress.state.clone();
+        let mut paths: Vec<(State, Option<bool>)> = Vec::new();
+        if let Step::Exits(status) = self.chain_step(script, first, edits, cx) {
+            paths.push((self.progress.state.clone(), status));
+        }
+        let mut node = first;
+        while let Some((operator, next)) = &node.next {
+            node = next;
+            let mut taken = Vec::new();
+            for (state, status) in paths {
+                let runs = status.map(|status| status == (*operator == Logic::And));
+                if runs != Some(true) {
+                    let skipped = status.or(Some(*operator == Logic::Or));
+                    taken.push((state.clone(), skipped));
+                }
+                if runs != Some(false) {
+                    self.progress.state = state;
+                    if let Step::Exits(status) = self.chain_step(script, next, edits, cx) {
+                        taken.push((self.progress.state.clone(), status));
+                    }
+                }
+            }
+            paths = join_by_status(taken);
+        }
+        let Some((first, rest)) = paths.split_first() else {
+            self.progress.state = saved;
+            return true;
+        };
+        let mut state = first.0.clone();
+        for (other, _) in rest {
+            state.merge(other);
+        }
+        self.progress.state = state;
+        false
+    }
+
+    fn chain_step(&mut self, script: &Script, node: &Sublist, edits: &mut Edits, cx: &Cx) -> Step {
+        if let Some(truth) = self.pipe_truth(node, Decide::State) {
+            return Step::Exits(Some(truth));
+        }
+        if node.coproc {
+            return Step::Exits(None);
+        }
+        let stage = last_stage(&node.pipe);
+        match self.command(script, &stage.command, None, edits, cx) {
+            (_, true) => Step::EndsShell,
+            (_, false) => Step::Exits(None),
+        }
+    }
+
     pub(super) fn branch(
         &mut self,
         script: &Script,
@@ -89,23 +147,25 @@ impl Compiler {
         cx: &Cx,
     ) -> (Option<String>, bool) {
         let owned = lines.is_some();
-        let conds = std::iter::once(&node.cond).chain(node.elif.iter().map(|(cond, _)| cond));
-        for cond in conds {
-            self.forget(&cond.lists);
-        }
         let saved = self.progress.state.clone();
         let mut arms: Vec<(Option<&Program>, &Program)> = vec![(Some(&node.cond), &node.then)];
         arms.extend(node.elif.iter().map(|(cond, body)| (Some(cond), body)));
         if let Some(body) = &node.else_ {
             arms.push((None, body));
         }
+        for (cond, _) in &arms {
+            if let Some(cond) = cond {
+                self.probe_modules(&cond.lists);
+            }
+        }
         let kept = (owned && cx.eliminates())
             .then(|| self.kept_arm(script, &arms, cx))
             .flatten();
         let mut exits = Vec::new();
         let mut decided = false;
+        let mut tested = saved.clone();
         for (cond, body) in &arms {
-            self.progress.state = saved.clone();
+            self.progress.state = tested.clone();
             let taken = match cond {
                 None => Some(true),
                 Some(cond) => self.program_truth(cond, Decide::State),
@@ -116,13 +176,17 @@ impl Compiler {
                 }
                 continue;
             }
+            if let Some(cond) = cond.filter(|_| taken.is_none()) {
+                self.lists(script, &cond.lists, false, edits, cx);
+                tested = self.progress.state.clone();
+            }
             if !self.lists(script, &body.lists, owned, edits, cx) {
                 exits.push(self.progress.state.clone());
             }
             decided |= taken == Some(true);
         }
         if !decided {
-            exits.push(saved.clone());
+            exits.push(tested);
         }
         let ends = match exits.split_first() {
             None => {
@@ -158,6 +222,36 @@ impl Compiler {
         let range = script.byte_range(lines);
         drop_code(script, range, kept.body.as_ref(), kept.returns, edits);
         (Some(text), ends)
+    }
+
+    pub(super) fn case(&mut self, script: &Script, node: &Case, edits: &mut Edits, cx: &Cx) {
+        let start = self.progress.state.clone();
+        let mut exits = vec![start.clone()];
+        let mut carried: Option<State> = None;
+        for arm in &node.arms {
+            let mut entry = start.clone();
+            if let Some(carried) = &carried {
+                entry.merge(carried);
+            }
+            self.progress.state = entry;
+            if self.lists(script, &arm.body.lists, false, edits, cx) {
+                continue;
+            }
+            let end = self.progress.state.clone();
+            match arm.end {
+                ArmEnd::Break => exits.push(end),
+                ArmEnd::FallThrough | ArmEnd::TestNext => match &mut carried {
+                    Some(carried) => carried.merge(&end),
+                    None => carried = Some(end),
+                },
+            }
+        }
+        exits.extend(carried);
+        let mut joined = start;
+        for exit in &exits {
+            joined.merge(exit);
+        }
+        self.progress.state = joined;
     }
 
     fn dead_arm(
@@ -266,6 +360,22 @@ struct Kept {
     index: Option<usize>,
     body: Option<Range<usize>>,
     returns: usize,
+}
+
+enum Step {
+    EndsShell,
+    Exits(Option<bool>),
+}
+
+fn join_by_status(paths: Vec<(State, Option<bool>)>) -> Vec<(State, Option<bool>)> {
+    let mut out: Vec<(State, Option<bool>)> = Vec::new();
+    for (state, status) in paths {
+        match out.iter_mut().find(|(_, known)| *known == status) {
+            Some((joined, _)) => joined.merge(&state),
+            None => out.push((state, status)),
+        }
+    }
+    out
 }
 
 fn drop_code(

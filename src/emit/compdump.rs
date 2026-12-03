@@ -55,21 +55,11 @@ pub(crate) fn stale(dir: &Path, host: &str, omz: Option<&Path>, rebound: &[&Path
             .cloned()
             .collect(),
     };
-    let mut stamps: Vec<PathBuf> = paths
-        .into_iter()
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(".zcompdump") && name.ends_with(STAMP))
-        })
-        .collect();
-    stamps.sort();
     let mut refresh = Refresh {
         abandoned,
         ..Refresh::default()
     };
-    for stamp in stamps {
-        let dump = PathBuf::from(stamp.to_string_lossy().trim_end_matches(STAMP).to_string());
+    for (dump, stamp) in stamped(paths) {
         let exists = dump.is_file();
         if exists && !is_stale(&dump, &stamp, omz, rebound) {
             continue;
@@ -80,6 +70,42 @@ pub(crate) fn stale(dir: &Path, host: &str, omz: Option<&Path>, rebound: &[&Path
         refresh.stale.push((dump, stamp));
     }
     refresh
+}
+
+pub(crate) fn current(dir: &Path) -> Option<PathBuf> {
+    let paths = fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path());
+    stamped(paths)
+        .into_iter()
+        .filter(|(dump, _)| dump.is_file())
+        .filter_map(|(dump, stamp)| Some((fs::metadata(&stamp).ok()?.modified().ok()?, dump)))
+        .max()
+        .map(|(_, dump)| dump)
+}
+
+pub(crate) fn stamp(dump: &Path) -> PathBuf {
+    PathBuf::from(format!("{}{STAMP}", dump.display()))
+}
+
+fn stamped(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, PathBuf)> {
+    let mut stamps: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".zcompdump") && name.ends_with(STAMP))
+        })
+        .collect();
+    stamps.sort();
+    stamps
+        .into_iter()
+        .map(|stamp| {
+            let dump = PathBuf::from(stamp.to_string_lossy().trim_end_matches(STAMP).to_string());
+            (dump, stamp)
+        })
+        .collect()
 }
 
 fn is_abandoned(path: &Path, host: &str) -> bool {
@@ -99,7 +125,7 @@ fn is_abandoned(path: &Path, host: &str) -> bool {
             .is_some_and(|age| age > ABANDONED)
 }
 
-fn wordcode(dump: &Path) -> PathBuf {
+pub(crate) fn wordcode(dump: &Path) -> PathBuf {
     PathBuf::from(format!("{}.zwc", dump.display()))
 }
 

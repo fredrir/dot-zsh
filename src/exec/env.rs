@@ -15,12 +15,23 @@ const LOGIN: &[&str] = &[
     "SHELL",
     "TMPDIR",
     "TERM",
+    "TERMINFO",
+    "TERMINFO_DIRS",
     "COLORTERM",
-    "TERM_PROGRAM",
-    "TERM_PROGRAM_VERSION",
     "LANG",
     "TZ",
     "__CF_USER_TEXT_ENCODING",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+];
+
+const TERMINAL: &[&str] = &[
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "LC_TERMINAL",
+    "LC_TERMINAL_VERSION",
 ];
 
 const SESSION: &[&str] = &[
@@ -36,7 +47,11 @@ const SESSION: &[&str] = &[
 ];
 
 pub(crate) fn login(name: &str) -> bool {
-    LOGIN.contains(&name) || name.starts_with("LC_")
+    !terminal(name) && (LOGIN.contains(&name) || name.starts_with("LC_"))
+}
+
+pub(crate) fn terminal(name: &str) -> bool {
+    TERMINAL.contains(&name)
 }
 
 pub(crate) fn session(name: &str) -> bool {

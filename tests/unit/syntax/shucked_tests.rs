@@ -1,5 +1,6 @@
 use super::*;
 use crate::syntax::script::{Script, parse, reprint};
+use crate::syntax::{Assigned, Part};
 
 fn owned(text: &str) -> Vec<Option<(usize, usize)>> {
     let script = Script::parse(text.to_string()).unwrap();
@@ -357,8 +358,68 @@ fn an_if_closed_by_the_end_of_input_is_rejected_or_read_as_zsh_does() {
 fn nocorrect_is_dropped_before_a_command() {
     rejected_or_read_as("nocorrect noglob ls *", "noglob ls *");
     rejected_or_read_as("x=1 nocorrect nocorrect ls", "x=1 ls");
-    rejected_or_read_as("nocorrect f() { :; }", "f() { :; }");
     rejected_or_read_as("'nocorrect' ls", "'nocorrect' ls");
+}
+
+fn lowered(program: &Program, list: usize) -> Vec<String> {
+    let Command::Simple(simple) = &program.lists[list].sublist.pipe.command else {
+        panic!("simple command expected");
+    };
+    simple
+        .words
+        .iter()
+        .skip(1)
+        .map(|word| match word.parts() {
+            Some(parts) => format!("{:?}", parts.list),
+            None => "unparsed".to_string(),
+        })
+        .collect()
+}
+
+#[test]
+fn words_lower_into_the_parts_zsh_expands() {
+    let program = parse(r#"print a\ b "x$y" ${w:-d}"#).unwrap();
+    assert_eq!(
+        lowered(&program, 0),
+        [
+            r#"[Text { text: "a", at: 0 }, Text { text: "\\ b", at: 1 }]"#,
+            r#"[Double([Quoted("x"), Param(Param { name: "y", braced: false, subscript: None, operation: None })])]"#,
+            r#"[Param(Param { name: "w", braced: true, subscript: None, operation: Default { colon: true, word: [Text { text: "d", at: 0 }] } })]"#,
+        ]
+    );
+}
+
+#[test]
+fn quotes_the_parser_may_read_otherwise_are_left_unread() {
+    let program = parse(
+        "print \"x\\$\" $'\\u00e9' \"a\\\\b\" $'\\e'\nsetopt rc_quotes\nprint 'a''b'\na=($'\\x41')\n",
+    )
+    .unwrap();
+    assert_eq!(
+        lowered(&program, 0),
+        [
+            "[Unknown]",
+            "[Unknown]",
+            r#"[Double([Quoted("a\\b")])]"#,
+            r#"[Quoted("\u{1b}")]"#
+        ]
+    );
+    assert_eq!(lowered(&program, 2), ["[Unknown]"]);
+    let Command::Simple(assign) = &program.lists[3].sublist.pipe.command else {
+        panic!("simple command expected");
+    };
+    let Value::Array(values) = &assign.assigns[0].value else {
+        panic!("array expected");
+    };
+    assert!(matches!(
+        values[0].parts().unwrap().list.as_slice(),
+        [Part::Unknown]
+    ));
+}
+
+#[test]
+fn a_function_after_nocorrect_is_rejected_or_read_as_zsh_does() {
+    rejected_or_read_as("nocorrect f() { :; }", "f () { : }");
 }
 
 #[test]
@@ -368,4 +429,93 @@ fn parse_errors_name_their_line_and_column_once() {
     };
     assert!(message.starts_with("line 3, column "), "{message}");
     assert!(!message.contains("parse error"), "{message}");
+}
+
+fn assigned(words: &[Word]) -> Vec<String> {
+    words
+        .iter()
+        .flat_map(|word| &word.expansions().assigned)
+        .map(|assigned| match assigned {
+            Assigned::Name(name) => name.clone(),
+            Assigned::Dynamic => "*".to_string(),
+        })
+        .collect()
+}
+
+#[test]
+fn words_name_the_parameters_their_expansions_assign() {
+    let program = parse(
+        ": ${a:=1} ${b::=2} ${c=3} ${(f)d:=4} ${map[k]:=5} ${e:-6} ${#f} ${=g} '${h:=7}' $(: ${i:=8}) \"${j:=9}\" ${(P)k:=10} $(( n++ )) $(print $(( m = 1 )))",
+    )
+    .unwrap();
+    assert_eq!(
+        assigned(&simple(&program).words),
+        ["a", "b", "c", "d", "map[k]", "j", "*", "n"]
+    );
+}
+
+#[test]
+fn arithmetic_is_read_from_the_typed_tree() {
+    let program = parse("(( x = 1, y += 2, z == 3, ++a, b--, c[i] = 5, w[(I)--o] ))").unwrap();
+    let Command::Arith(expr) = &program.lists[0].sublist.pipe.command else {
+        panic!("arithmetic expected");
+    };
+    assert_eq!(
+        assigned(std::slice::from_ref(expr)),
+        ["x", "y", "a", "b", "c[i]"]
+    );
+    let program = parse("let 'p = 1' q++ $r=2").unwrap();
+    assert_eq!(assigned(&simple(&program).words), ["p", "q", "*"]);
+}
+
+fn control(text: &str) -> Option<(Flow, &str)> {
+    let program = parse(text).unwrap();
+    let control = simple(&program).control.clone()?;
+    Some((control.flow, &text[control.span]))
+}
+
+#[test]
+fn leaving_commands_are_typed_with_their_span() {
+    assert_eq!(
+        control("x=1 exit 3 >/dev/null"),
+        Some((Flow::Exit, "exit 3"))
+    );
+    assert_eq!(
+        control("builtin return 1"),
+        Some((Flow::Return, "return 1"))
+    );
+    assert_eq!(control("\\return"), Some((Flow::Return, "\\return")));
+    assert_eq!(
+        control("noglob 'break' 2"),
+        Some((Flow::Break, "'break' 2"))
+    );
+    assert_eq!(control("continue"), Some((Flow::Continue, "continue")));
+    assert_eq!(control("command return"), None);
+    assert_eq!(control("print return"), None);
+}
+
+#[test]
+fn exec_with_a_command_ends_the_shell_and_without_one_does_not() {
+    for text in [
+        "exec zsh",
+        "exec -l zsh",
+        "exec -a name zsh -i",
+        "builtin exec tmux",
+        "exec - zsh",
+    ] {
+        assert_eq!(
+            control(text).map(|(flow, _)| flow),
+            Some(Flow::Exec),
+            "{text}"
+        );
+    }
+    for text in [
+        "exec >/dev/null 2>&1",
+        "exec",
+        "exec -a name",
+        "exec $cmd",
+        "command exec zsh",
+    ] {
+        assert_eq!(control(text), None, "{text}");
+    }
 }

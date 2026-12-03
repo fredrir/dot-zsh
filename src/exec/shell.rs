@@ -1,33 +1,49 @@
 //! One login zsh on a pty, started as a terminal starts it, from a scratch
 //! `ZDOTDIR` whose startup files read the real ones with the `ZDOTDIR` a login
 //! shell has, then a hook that dumps what it records to a file and kills the
-//! shell. Whatever is left in the shell's session is killed with it.
+//! shell. Whatever is left in the shell's session, or carries its marker
+//! variable, is killed with it.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
-use std::process::Child;
 use std::time::{Duration, Instant};
 
 use glob::Pattern;
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use nix::sys::signal::{Signal, kill};
 use pty_process::Size;
 use pty_process::blocking::{Command, Pty, open};
-use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 
 use super::env::{self, Vars};
+use super::session::Session;
 use crate::diag::{Action, Error, IoContext, Result};
+use crate::emit::compdump;
 use crate::syntax::quote;
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 
 const WITHHELD: &[&str] = &["ZSH_COMPDUMP", "PATH"];
 
+const MARKER: &str = "__dzv_session";
+
+const COMPDUMP_COPY: &str = ".zcompdump";
+
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+const COMPDUMP: &str = "__dzv_compdump() {\n\
+                        local _comp_dumpfile=${_comp_dumpfile-compinit.dump} __dzv_status\n\
+                        [[ $_comp_dumpfile == @SCRATCH@/* ]] || _comp_dumpfile=@SCRATCH@/${_comp_dumpfile//\\//%}\n\
+                        \\builtin unfunction compdump\n\
+                        \\builtin autoload -Uz compdump\n\
+                        compdump \"$@\"\n\
+                        __dzv_status=$?\n\
+                        \\builtin functions -c __dzv_compdump compdump\n\
+                        return __dzv_status\n\
+                        }\n\
+                        \\builtin functions -c __dzv_compdump compdump\n";
 
 const RESTORE: &str = "if (( __dzv_zdotdir_set )); then ZDOTDIR=$__dzv_zdotdir; else \\builtin unset ZDOTDIR; fi\n\
                        [[ $__dzv_global_rcs == on ]] && \\builtin setopt global_rcs\n";
@@ -38,6 +54,7 @@ pub(crate) fn environment(caller: &Vars, ambient: &[String], passed: &[Pattern])
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
             let wanted = env::login(&name)
+                || env::terminal(&name)
                 || env::session(&name)
                 || ambient.iter().any(|ambient| *ambient == name)
                 || passed.iter().any(|pattern| pattern.matches(&name));
@@ -68,6 +85,7 @@ pub(crate) struct Launch<'a> {
     pub startup_dir: &'a Path,
     pub system_dir: &'a Path,
     pub env: Vars,
+    pub compdump: Option<&'a Path>,
 }
 
 pub(crate) fn run(
@@ -96,7 +114,8 @@ pub(crate) fn run(
         .envs(&launch.env)
         .env("ZDOTDIR", &zdotdir)
         .env("_ZO_DATA_DIR", scratch.join("zoxide"))
-        .env("ZSH_COMPDUMP", zdotdir.join(".zcompdump"))
+        .env("ZSH_COMPDUMP", zdotdir.join(COMPDUMP_COPY))
+        .env(MARKER, scratch)
         .current_dir(&zdotdir);
     let term = launch.env.get(OsStr::new("TERM"));
     if term.is_none_or(|term| term.is_empty() || term == "dumb") {
@@ -105,70 +124,40 @@ pub(crate) fn run(
     if matches!(startup, Startup::Sources) {
         command = command.env("DOT_ZSH_SKIP", "1");
     }
-    let mut shell = Session(command.spawn(pts).map_err(|source| Error::Spawn {
+    let child = command.spawn(pts).map_err(|source| Error::Spawn {
         label,
         zsh: launch.zsh.to_path_buf(),
         source,
-    })?);
+    })?;
+    let mut shell =
+        Session::new(child, marker(scratch)).map_err(|source| Error::Wait { label, source })?;
 
     let deadline = Instant::now() + timeout;
-    let status = loop {
+    loop {
         drain(&pty).map_err(Error::pty(label))?;
-        if let Some(status) = shell
-            .0
-            .try_wait()
+        if shell
+            .exited()
             .map_err(|source| Error::Wait { label, source })?
         {
-            break status;
+            break;
         }
         if Instant::now() >= deadline {
             return Err(Error::TimedOut { label, timeout });
         }
-    };
-    drop(shell);
+    }
+    let status = shell
+        .end()
+        .map_err(|source| Error::Wait { label, source })?;
     match std::fs::read(scratch.join("dump")) {
         Ok(dump) if !dump.is_empty() => Ok(dump),
         _ => Err(Error::NoDump { label, status }),
     }
 }
 
-struct Session(Child);
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        end_session(self.0.id());
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn end_session(leader: u32) {
-    let Ok(mut system) = System::new() else {
-        return;
-    };
-    let leader = sysinfo::Pid::from_u32(leader);
-    for _ in 0..100 {
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing(),
-        );
-        let members: Vec<i32> = system
-            .processes()
-            .values()
-            .filter(|process| {
-                process.session_id() == Some(leader) && process.status() != ProcessStatus::Zombie
-            })
-            .filter_map(|process| i32::try_from(process.pid().as_u32()).ok())
-            .collect();
-        if members.is_empty() {
-            return;
-        }
-        for member in members {
-            let _ = kill(nix::unistd::Pid::from_raw(member), Signal::SIGKILL);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+fn marker(scratch: &Path) -> OsString {
+    let mut marker = OsString::from(format!("{MARKER}="));
+    marker.push(scratch);
+    marker
 }
 
 fn prepare(launch: &Launch, scratch: &Path, startup: &Startup, hook_text: &str) -> Result<PathBuf> {
@@ -179,10 +168,15 @@ fn prepare(launch: &Launch, scratch: &Path, startup: &Startup, hook_text: &str) 
         .ok_or(Error::NoHome)?;
     let zdotdir = scratch.join("zdotdir");
     let dump = scratch.join("dump");
-    for stale in [&dump, &zdotdir] {
-        let _ = std::fs::remove_dir_all(stale).or_else(|_| std::fs::remove_file(stale));
+    for stale in std::fs::read_dir(scratch).into_iter().flatten().flatten() {
+        let stale = stale.path();
+        let _ = std::fs::remove_dir_all(&stale).or_else(|_| std::fs::remove_file(&stale));
     }
     std::fs::create_dir_all(&zdotdir).context(Action::Create, &zdotdir)?;
+    let copy = zdotdir.join(COMPDUMP_COPY);
+    if let Some(user) = launch.compdump {
+        seed(user, &copy)?;
+    }
     let word = |path: &Path| quote::word(&path.to_string_lossy());
     let completions = match startup {
         Startup::Bundle(dirs, _) => dirs
@@ -196,6 +190,8 @@ fn prepare(launch: &Launch, scratch: &Path, startup: &Startup, hook_text: &str) 
     let text = hook_text
         .replace("@HISTFILE@", &word(&scratch.join("history")))
         .replace("@DUMP@", &word(&dump))
+        .replace("@SCRATCH_COMPDUMP@", &word(&copy))
+        .replace("@COMPDUMP@", &word(launch.compdump.unwrap_or(&copy)))
         .replace("@COMPLETIONS@", &completions);
     write(&hook, &text)?;
     let rc = match startup {
@@ -204,6 +200,24 @@ fn prepare(launch: &Launch, scratch: &Path, startup: &Startup, hook_text: &str) 
     };
     startup_files(launch, &home, &zdotdir, &rc, &hook)?;
     Ok(zdotdir)
+}
+
+fn seed(dump: &Path, copy: &Path) -> Result<()> {
+    let pairs = [
+        (dump.to_path_buf(), copy.to_path_buf()),
+        (compdump::stamp(dump), compdump::stamp(copy)),
+        (compdump::wordcode(dump), compdump::wordcode(copy)),
+    ];
+    for (from, to) in pairs {
+        let Ok(modified) = std::fs::metadata(&from).and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        std::fs::copy(&from, &to).context(Action::Read, &from)?;
+        std::fs::File::open(&to)
+            .and_then(|file| file.set_modified(modified))
+            .context(Action::Touch, &to)?;
+    }
+    Ok(())
 }
 
 fn startup_files(
@@ -250,11 +264,9 @@ fn startup_files(
     write(
         &zdotdir.join(".zshenv"),
         &format!(
-            "typeset -g {initial} __dzv_global_rcs=${{options[globalrcs]}}\n\
-             compinit() {{ local ZDOTDIR={scratch}; \\builtin unfunction compinit; \\builtin autoload -Uz compinit; compinit \"$@\" }}\n\
-             {}",
+            "typeset -g {initial} __dzv_global_rcs=${{options[globalrcs]}}\n{}{}",
+            COMPDUMP.replace("@SCRATCH@", &word(zdotdir)),
             next(None, &zshenv),
-            scratch = word(zdotdir),
         ),
     )?;
     write(

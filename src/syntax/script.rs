@@ -98,6 +98,16 @@ impl Script {
 thread_local! {
     static PARSED: RefCell<HashMap<String, Result<Program, ParseError>>> =
         RefCell::new(HashMap::new());
+    static WORDS: RefCell<HashMap<String, Word>> = RefCell::new(HashMap::new());
+}
+
+pub(crate) fn word(text: &str) -> Word {
+    if let Some(word) = WORDS.with_borrow(|words| words.get(text).cloned()) {
+        return word;
+    }
+    let word = shucked::word(text);
+    WORDS.with_borrow_mut(|words| words.insert(text.to_string(), word.clone()));
+    word
 }
 
 pub(crate) fn parse(text: &str) -> Result<Program, ParseError> {

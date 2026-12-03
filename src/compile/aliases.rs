@@ -4,27 +4,21 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use crate::syntax::{Command, List};
+use crate::syntax::{Command, List, Operation, Param, Part, Simple, Word};
 
 use super::ledger::{ANY, Key, Namespace, Touch};
 use super::rules::Helper;
 use super::text::EVAL_FRAMES;
 use super::{Compiler, Cx, Origin, RAISE, STOPPED};
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, Unexpanded, Unknowable};
 use crate::eval::alias::{self, Kind, Left};
-use crate::eval::expand;
+use crate::eval::expand::{self, Env, Var};
 use crate::exec::probe::{self, Expansion};
 use crate::syntax::edits::{Edit, Edits};
 use crate::syntax::known::Known;
 use crate::syntax::script::{self, Script};
 use crate::syntax::walk;
-use crate::syntax::{self, lexer, scan};
-
-const PATH_DEPENDENT: &[&str] = &[
-    "not known on every path",
-    "aliases option not known on every path",
-    "names a function",
-];
+use crate::syntax::{self, lexer, quote, scan};
 
 const MARKER: &str = "__dzv_alias";
 
@@ -38,12 +32,12 @@ const TABLES: &[&str] = &[
 ];
 
 impl Compiler {
-    pub(super) fn alias_command(&mut self, command: Known, args: &[String]) {
+    pub(super) fn alias_command(&mut self, command: Known, args: &[Word]) {
         let mut flags = String::new();
         let mut operands = Vec::new();
         let mut ended = false;
         for arg in args {
-            match arg.as_str() {
+            match arg.text() {
                 "--" if !ended => ended = true,
                 flag if !ended && flag.len() > 1 && flag.starts_with(['-', '+']) => {
                     flags.push_str(&flag[1..]);
@@ -57,7 +51,22 @@ impl Compiler {
         let suffix = flags.contains('s');
         let values: Vec<Option<String>> = operands
             .iter()
-            .map(|operand| expand::scalar(operand, &self.progress.state))
+            .map(|operand| expand::arg(operand, &self.progress.state))
+            .collect();
+        let names: Vec<Option<String>> = operands
+            .iter()
+            .map(|operand| {
+                let state = &self.progress.state;
+                let value = |param: &Param| match (&param.operation, param.subscript) {
+                    (Operation::None, None) => match state.var(&param.name) {
+                        Var::Scalar(value) => Some(value),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                alias_name(operand, &value)
+                    .or_else(|| literal_name(operand.text()).map(str::to_string))
+            })
             .collect();
         let table = &mut self.progress.state.alias_table;
         match command {
@@ -67,17 +76,15 @@ impl Compiler {
                     (false, true) => Kind::Global,
                     (false, false) => Kind::Regular,
                 };
-                for (operand, value) in operands.iter().zip(values) {
-                    match value {
-                        Some(value) => {
+                for (value, name) in values.into_iter().zip(names) {
+                    match (value, name) {
+                        (Some(value), _) => {
                             if let Some((name, text)) = value.split_once('=') {
                                 table.define(kind, name, Some(text.to_string()));
                             }
                         }
-                        None => match literal_name(operand) {
-                            Some(name) => table.define(kind, name, None),
-                            None => table.forget_all(),
-                        },
+                        (None, Some(name)) => table.define(kind, &name, None),
+                        (None, None) => table.forget_all(),
                     }
                 }
             }
@@ -119,7 +126,7 @@ impl Compiler {
         }
     }
 
-    pub(super) fn alias_call(&mut self, name: &str, args: &[String]) -> bool {
+    pub(super) fn alias_call(&mut self, name: &str, args: &[Word]) -> bool {
         if Helper::parse(name) == Some(Helper::OmzSource)
             && self.helper_ok(Helper::OmzSource)
             && !self.progress.state.omz_alias_styles
@@ -131,17 +138,55 @@ impl Compiler {
         };
         let values: Vec<Option<String>> = args
             .iter()
-            .map(|arg| expand::scalar(arg, &self.progress.state))
+            .map(|arg| expand::arg(arg, &self.progress.state))
             .collect();
         self.alias_effects(&commands, |raw, state| {
-            positional(raw, &values).or_else(|| expand::scalar(raw, state))
+            positional(raw, &values).or_else(|| expand::arg(raw, state))
         })
+    }
+
+    pub(super) fn aliased(&mut self, simple: &Simple, cx: &Cx) -> bool {
+        let Some(text) = script::reprint(simple) else {
+            return false;
+        };
+        let Some(words) = lexer::words(&text) else {
+            return false;
+        };
+        let seen = alias::Seen::default();
+        if !alias::mentioned(&text, &words, cx.parse, &seen) {
+            return false;
+        }
+        let expanded = match alias::plan(&text, &words, cx.parse, &seen) {
+            Ok(edits) if edits.is_empty() => return false,
+            Ok(edits) => alias::apply(&text, &edits, false),
+            Err(left) => {
+                self.lose(
+                    &format!("alias {}", left.name),
+                    Unknowable::Alias(left.reason),
+                );
+                self.unknown_code();
+                return true;
+            }
+        };
+        match Script::parse(expanded) {
+            Ok(script) => {
+                let none = alias::Table::default();
+                let inner = Cx {
+                    analysis: true,
+                    ..cx.parsed_with(&none)
+                };
+                let lists = &script.program.lists;
+                self.lists(&script, lists, false, &mut Edits::default(), &inner);
+            }
+            Err(_) => self.unknown_code(),
+        }
+        true
     }
 
     pub(super) fn alias_unfollowed(&mut self, lists: &[List]) {
         let commands = alias_commands(lists);
         if !commands.is_empty()
-            && !self.alias_effects(&commands, |raw, state| expand::scalar(raw, state))
+            && !self.alias_effects(&commands, |raw, state| expand::arg(raw, state))
         {
             self.progress.state.alias_table.forget_all();
         }
@@ -149,32 +194,45 @@ impl Compiler {
 
     fn alias_effects(
         &mut self,
-        commands: &[Vec<String>],
-        resolve: impl Fn(&str, &crate::eval::state::State) -> Option<String>,
+        commands: &[Vec<Word>],
+        resolve: impl Fn(&Word, &crate::eval::state::State) -> Option<String>,
     ) -> bool {
         let mut names = Vec::new();
         for words in commands {
             let Some((command, operands)) = words.split_first() else {
                 continue;
             };
-            let command = Known::parse(command);
+            let command = walk::named(command.text());
             let mut flags = String::new();
             let mut ended = false;
             for operand in operands {
-                if !ended && operand.len() > 1 && operand.starts_with(['-', '+']) {
-                    ended |= operand == "--";
-                    flags.push_str(&operand[1..]);
+                let text = operand.text();
+                if !ended && text.len() > 1 && text.starts_with(['-', '+']) {
+                    ended |= text == "--";
+                    flags.push_str(&text[1..]);
                     continue;
                 }
                 ended = true;
                 let raw = match command {
                     _ if flags.contains('L') => continue,
-                    Some(Known::Alias) => match unquoted_split(operand) {
-                        Some(raw) => raw,
-                        None => continue,
-                    },
+                    Some(Known::Alias) => {
+                        let whole = resolve(operand, &self.progress.state);
+                        let name = match whole.as_deref().map(|whole| whole.split_once('=')) {
+                            Some(Some((name, _))) => Some(name.to_string()),
+                            Some(None) => continue,
+                            None => alias_name(operand, &|_| None),
+                        };
+                        match name {
+                            Some(name) => {
+                                names.push((name, Ok(alias_kind(&flags))));
+                                continue;
+                            }
+                            None if operand.text().contains('=') => return false,
+                            None => continue,
+                        }
+                    }
                     _ if flags.contains(['a', 'm']) => return false,
-                    _ => operand.as_str(),
+                    _ => operand.clone(),
                 };
                 let kind = match (command, flags.contains('s'), flags.contains('g')) {
                     (Some(Known::Unalias), suffix, _) => Err(suffix),
@@ -182,7 +240,7 @@ impl Compiler {
                     (_, false, true) => Ok(Kind::Global),
                     _ => Ok(Kind::Regular),
                 };
-                match resolve(raw, &self.progress.state) {
+                match resolve(&raw, &self.progress.state) {
                     Some(alias) => names.push((alias, kind)),
                     None => return false,
                 }
@@ -198,10 +256,10 @@ impl Compiler {
         true
     }
 
-    pub(super) fn alias_option(&mut self, command: Option<Known>, args: &[String]) {
+    pub(super) fn alias_option(&mut self, command: Option<Known>, args: &[Word]) {
         let values: Vec<Option<String>> = args
             .iter()
-            .map(|arg| expand::scalar(arg, &self.progress.state))
+            .map(|arg| expand::arg(arg, &self.progress.state))
             .collect();
         let option = &mut self.progress.state.alias_table.option;
         match command {
@@ -328,7 +386,7 @@ impl Compiler {
             }
             Err(left) => {
                 let line = script.text[..range.start].matches('\n').count() + 1;
-                self.alias_left(cx, line, &left);
+                self.alias_left(cx, line, text, &left);
             }
         }
     }
@@ -362,7 +420,7 @@ impl Compiler {
         match self.alias_rewrite(&text, &[], |_| true, cx.parse) {
             Ok(found) => alias::apply(&text, &found, true),
             Err(left) => {
-                self.alias_left(cx, cx.line, &left);
+                self.alias_left(cx, cx.line, &text, &left);
                 text
             }
         }
@@ -386,7 +444,7 @@ impl Compiler {
         let Some(zsh) = self.inputs.zsh() else {
             return Err(Left {
                 name: String::new(),
-                reason: "zsh not found",
+                reason: Unexpanded::NoZsh,
             });
         };
         let found: Vec<Edit> = match &words {
@@ -418,8 +476,8 @@ impl Compiler {
         };
         if !reparses || !probe::same_expansion(zsh, &expansion, &mut self.folder) {
             let reason = match words {
-                Some(_) => "zsh reads the expansion otherwise",
-                None => "statement not read by the build",
+                Some(_) => Unexpanded::ReadOtherwise,
+                None => Unexpanded::NotRead,
             };
             return Err(Left {
                 name: String::new(),
@@ -429,7 +487,29 @@ impl Compiler {
         Ok(found)
     }
 
-    fn alias_left(&mut self, cx: &Cx, line: usize, left: &Left) {
+    fn alias_left(&mut self, cx: &Cx, line: usize, text: &str, left: &Left) {
+        let after_loss =
+            self.progress.diagnostics.unknown_after() > 0 && !self.progress.state.knows();
+        let named;
+        let left = match after_loss && !cx.parse.names(&left.name) {
+            false => left,
+            true => {
+                let words = lexer::words(text).unwrap_or_default();
+                let Some(word) = words
+                    .iter()
+                    .filter(|word| word.plain)
+                    .find(|word| cx.parse.expands_at(&text[word.range.clone()], word.command))
+                    .map(|word| &text[word.range.clone()])
+                else {
+                    return;
+                };
+                named = Left {
+                    name: word.to_string(),
+                    reason: left.reason,
+                };
+                &named
+            }
+        };
         let place = match cx.source {
             Some(Origin::File(file)) => format!("{file}:{line}"),
             Some(Origin::Fixed(location)) => location.to_string(),
@@ -463,14 +543,13 @@ impl Compiler {
 }
 
 fn runtime_parse_fits(text: &str, left: &Left, cx: &Cx) -> bool {
-    if !PATH_DEPENDENT.contains(&left.reason) || cx.scope.deferral_suspended || cx.scope.loops > 0 {
+    if !left.reason.varies() || cx.scope.deferral_suspended || cx.scope.loops > 0 {
         return false;
     }
     let (Ok(program), Some(_)) = (script::parse(text), lexer::words(text)) else {
         return false;
     };
-    let scan = scan::scan(text);
-    if scan.unterminated || !scan.zero_refs.is_empty() || !scan.unsupported_zero.is_empty() {
+    if !scan::within(&program.lists, 0).zero_refs.is_empty() {
         return false;
     }
     if walk::file_returns(&program.lists) != Some(0) {
@@ -486,51 +565,81 @@ fn literal_name(operand: &str) -> Option<&str> {
     (!name.is_empty()
         && name
             .bytes()
-            .all(|byte| byte.is_ascii_graphic() && !b"'\"\\$`".contains(&byte)))
+            .all(|byte| byte.is_ascii_graphic() && !b"'\"\\$`{}*?[]~".contains(&byte)))
     .then_some(name)
 }
 
-fn unquoted_split(operand: &str) -> Option<&str> {
-    let mut quote = None;
-    for (index, byte) in operand.bytes().enumerate() {
-        match (quote, byte) {
-            (None, b'\'' | b'"') => quote = Some(byte),
-            (Some(open), _) if byte == open => quote = None,
-            (None, b'=') => return Some(&operand[..index]),
-            _ => {}
+// zsh splits an `alias` operand at its first `=` after quote removal
+fn alias_name(operand: &Word, value: &dyn Fn(&Param) -> Option<String>) -> Option<String> {
+    let mut name = String::new();
+    for part in &operand.parts()?.list {
+        let ended = match part {
+            Part::Text { text, .. } => take(&mut name, &quote::unquoted(text)?),
+            Part::Quoted(text) => take(&mut name, text),
+            Part::Double(inner) => {
+                let mut ended = false;
+                for part in inner {
+                    ended = match part {
+                        Part::Quoted(text) => take(&mut name, text),
+                        Part::Param(param) => take(&mut name, &value(param)?),
+                        _ => return None,
+                    };
+                    if ended {
+                        break;
+                    }
+                }
+                ended
+            }
+            Part::Param(param) => take(&mut name, &value(param)?),
+            Part::Unknown => return None,
+        };
+        if ended {
+            return Some(name);
         }
     }
     None
 }
 
-fn positional(raw: &str, values: &[Option<String>]) -> Option<String> {
-    let raw = raw
-        .strip_prefix('"')
-        .and_then(|raw| raw.strip_suffix('"'))
-        .unwrap_or(raw);
-    let digits = raw.strip_prefix('$')?;
-    let digits = digits
-        .strip_prefix('{')
-        .and_then(|digits| digits.strip_suffix('}'))
-        .unwrap_or(digits);
-    let index: usize = digits.parse().ok()?;
+fn alias_kind(flags: &str) -> Kind {
+    match (flags.contains('s'), flags.contains('g')) {
+        (true, _) => Kind::Suffix,
+        (false, true) => Kind::Global,
+        (false, false) => Kind::Regular,
+    }
+}
+
+fn take(name: &mut String, text: &str) -> bool {
+    match text.split_once('=') {
+        Some((head, _)) => {
+            name.push_str(head);
+            true
+        }
+        None => {
+            name.push_str(text);
+            false
+        }
+    }
+}
+
+fn positional(raw: &Word, values: &[Option<String>]) -> Option<String> {
+    let index = expand::positional(raw)?;
     match values.get(index.checked_sub(1)?) {
         Some(value) => value.clone(),
         None => Some(String::new()),
     }
 }
 
-fn alias_commands(lists: &[List]) -> Vec<Vec<String>> {
+fn alias_commands(lists: &[List]) -> Vec<Vec<Word>> {
     let visits = walk::commands(lists);
     visits
         .iter()
         .filter_map(|(_, visit)| match visit {
-            Command::Simple(simple) => Some(walk::invoked(&walk::words(simple)).to_vec()),
+            Command::Simple(simple) => Some(walk::invoked(&simple.words).to_vec()),
             _ => None,
         })
         .filter(|words| {
             matches!(
-                words.first().and_then(|word| Known::parse(word)),
+                words.first().and_then(|word| walk::named(word.text())),
                 Some(Known::Alias | Known::Unalias)
             )
         })

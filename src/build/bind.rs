@@ -5,19 +5,13 @@ use crate::emit::wordcode;
 use crate::exec::shell;
 use crate::integrations::autosuggest;
 
-pub(super) fn autosuggest(
-    plan: &Plan,
-    target: &Target,
-    compiled: &mut Compiled,
-    dry_run: bool,
-) -> Result<()> {
+pub(super) fn autosuggest(plan: &Plan, target: &Target, compiled: &mut Compiled) -> Result<()> {
     if !compiled.output.body.contains(autosuggest::PLACEHOLDER) {
         return Ok(());
     }
     let preliminary = compiled.bundle(target)?;
-    let code = match binding(plan, target, compiled, &preliminary, dry_run) {
+    let code = match binding(plan, target, compiled, &preliminary) {
         Ok(code) => code,
-        Err(Declined::NotRecorded) => String::new(),
         Err(reason) => {
             compiled
                 .output
@@ -38,7 +32,6 @@ fn binding(
     target: &Target,
     compiled: &mut Compiled,
     preliminary: &str,
-    dry_run: bool,
 ) -> Result<String, Declined> {
     let (Ok(zsh), Ok(startup_dir)) = (&plan.zsh, plan.zdotdir()) else {
         return Ok(String::new());
@@ -59,17 +52,11 @@ fn binding(
         startup_dir,
         system_dir: &plan.system_dir,
         env: plan.inherited.command(&plan.state()),
+        compdump: None,
     };
     let output = &mut compiled.output;
-    let code = autosuggest::binding(
-        &mut output.cache,
-        &launch,
-        &bundle,
-        preliminary,
-        !dry_run,
-        prepare,
-    )?
-    .code()?;
+    let code =
+        autosuggest::binding(&mut output.cache, &launch, &bundle, preliminary, prepare)?.code()?;
     match output.mentions_alias_set_before(&code) {
         true => Err(Declined::AliasSetBefore),
         false => Ok(code),

@@ -1,18 +1,24 @@
 //! shucked: parsing in zsh mode, and lowering its tree into `tree`.
 
+mod expansions;
+mod typed;
+mod untyped;
+
 use shucked_ast::{
     ArrayElem, ArrayExpr, Assignment, AssignmentValue, BackgroundOperator, BinaryOp,
     BuiltinCommand, CaseCommand, CaseTerminator, Command as Node, CompoundCommand,
     ConditionalBinaryOp, ConditionalExpr, ConditionalUnaryOp, DeclClause, DeclOperand, ForTarget,
-    RedirectKind as NodeRedirect, RedirectTarget, SimpleCommand, Span, Stmt, StmtSeq,
-    StmtTerminator, Word as NodeWord,
+    RedirectKind as NodeRedirect, RedirectTarget, SimpleCommand, Span, StaticCommandWrapperTarget,
+    Stmt, StmtSeq, StmtTerminator, VarRef, Word as NodeWord, static_command_name_text,
+    static_command_wrapper_target_index, static_word_text,
 };
 use shucked_parser::parser::{ParseResult, ParseStatus, Parser};
 use shucked_parser::{Error, ShellDialect};
 
 use super::tree::{
-    Arm, ArmEnd, Assign, Case, Command, Cond, For, ForList, Function, Heredoc, If, List, Logic,
-    Pipe, Program, Redirect, RedirectKind, Repeat, Simple, Sublist, Try, Value, While, Word,
+    Arm, ArmEnd, Assign, Case, Command, Cond, Control, Flow, For, ForList, Function, Heredoc, If,
+    List, Logic, Pipe, Program, Redirect, RedirectKind, Repeat, Shape, Simple, Sublist, Try, Value,
+    While, Word,
 };
 use crate::diag::ParseError;
 
@@ -55,6 +61,8 @@ struct Lower<'a> {
     open_heredoc: bool,
 }
 
+const MODIFIERS: &[&str] = &["-", "builtin", "noglob"];
+
 impl Lower<'_> {
     fn slice(&self, span: Span) -> &str {
         self.text
@@ -62,11 +70,11 @@ impl Lower<'_> {
             .unwrap_or_default()
     }
 
-    fn word(&self, word: &NodeWord) -> Word {
-        Word::new(self.slice(word.span))
+    fn typed(&self) -> typed::Typed<'_> {
+        typed::Typed { text: self.text }
     }
 
-    fn words(&self, words: &[NodeWord]) -> Vec<Word> {
+    fn words(&mut self, words: &[NodeWord]) -> Vec<Word> {
         words.iter().map(|word| self.word(word)).collect()
     }
 
@@ -208,14 +216,17 @@ impl Lower<'_> {
                 else_: node.else_branch.as_ref().map(|body| self.program(body)),
             }),
             CompoundCommand::For(node) => {
-                let list = node.words.as_ref().map_or(ForList::Positional, |words| {
-                    ForList::Words(self.words(words))
-                });
-                self.looped(self.targets(&node.targets), list, &node.body, false)
+                let list = match &node.words {
+                    Some(words) => ForList::Words(self.words(words)),
+                    None => ForList::Positional,
+                };
+                let vars = self.targets(&node.targets);
+                self.looped(vars, list, &node.body, false)
             }
             CompoundCommand::Foreach(node) => {
                 let list = ForList::Words(self.words(&node.words));
-                self.looped(self.targets(&node.targets), list, &node.body, false)
+                let vars = self.targets(&node.targets);
+                self.looped(vars, list, &node.body, false)
             }
             CompoundCommand::Select(node) => {
                 let vars = vec![Word::new(self.slice(node.variable_span))];
@@ -223,11 +234,10 @@ impl Lower<'_> {
                 self.looped(vars, list, &node.body, true)
             }
             CompoundCommand::ArithmeticFor(node) => {
-                let part = |span: Option<Span>| Word::new(span.map_or("", |span| self.slice(span)));
                 let list = ForList::Arithmetic {
-                    init: part(node.init_span),
-                    cond: part(node.condition_span),
-                    step: part(node.step_span),
+                    init: self.arithmetic(node.init_span, node.init_ast.as_ref()),
+                    cond: self.arithmetic(node.condition_span, node.condition_ast.as_ref()),
+                    step: self.arithmetic(node.step_span, node.step_ast.as_ref()),
                 };
                 self.looped(Vec::new(), list, &node.body, false)
             }
@@ -248,9 +258,9 @@ impl Lower<'_> {
             CompoundCommand::Case(node) => self.case(node),
             CompoundCommand::Subshell(node) => Command::Subshell(self.program(&node.body)),
             CompoundCommand::BraceGroup(node) => Command::Group(self.program(&node.body)),
-            CompoundCommand::Arithmetic(node) => Command::Arith(Word::new(
-                node.expr_span.map_or("", |span| self.slice(span)),
-            )),
+            CompoundCommand::Arithmetic(node) => {
+                Command::Arith(self.arithmetic(node.expr_span, node.expr_ast.as_ref()))
+            }
             CompoundCommand::Time(node) => Command::Time(
                 node.command
                     .as_ref()
@@ -267,7 +277,7 @@ impl Lower<'_> {
         }
     }
 
-    fn targets(&self, targets: &[ForTarget]) -> Vec<Word> {
+    fn targets(&mut self, targets: &[ForTarget]) -> Vec<Word> {
         targets
             .iter()
             .map(|target| self.word(&target.word))
@@ -293,7 +303,7 @@ impl Lower<'_> {
                     patterns: item
                         .patterns
                         .iter()
-                        .map(|pattern| Word::new(self.slice(pattern.span)))
+                        .map(|pattern| self.pattern_word(pattern))
                         .collect(),
                     body: self.program(&item.body),
                     end: match item.terminator {
@@ -309,90 +319,193 @@ impl Lower<'_> {
     }
 
     fn simple(&mut self, node: &SimpleCommand, redirects: Vec<Redirect>) -> Simple {
-        let name = node.has_name().then(|| self.word(&node.name));
+        let named: Vec<(Option<usize>, &NodeWord)> = std::iter::once((None, &node.name))
+            .filter(|_| node.has_name())
+            .chain(
+                node.args
+                    .iter()
+                    .enumerate()
+                    .map(|(at, word)| (Some(at), word)),
+            )
+            // zsh drops the reserved word `nocorrect` before a command
+            .skip_while(|(_, word)| self.slice(word.span) == "nocorrect")
+            .collect();
+        let nodes: Vec<&NodeWord> = named.iter().map(|(_, word)| *word).collect();
+        let invoked = self.invoked(&nodes);
+        let lets = nodes
+            .get(invoked)
+            .and_then(|word| static_command_name_text(word, self.text))
+            .is_some_and(|name| name == "let");
+        let words = named
+            .iter()
+            .enumerate()
+            .map(|(position, (arg, word))| match lets && position > invoked {
+                true => self.let_operand(word, node, *arg),
+                false => self.word(word),
+            })
+            .collect();
         Simple {
             assigns: self.assigns(&node.assignments),
-            // zsh drops the reserved word `nocorrect` before a command
-            words: name
-                .into_iter()
-                .chain(self.words(&node.args))
-                .skip_while(|word| word.text() == "nocorrect")
-                .collect(),
+            words,
             redirects,
+            control: self.control(&nodes[invoked..]),
         }
     }
 
-    fn builtin(&mut self, node: &BuiltinCommand, redirects: Vec<Redirect>) -> Simple {
-        let (operand, extra, assignments, span) = match node {
-            BuiltinCommand::Break(node) => {
-                (&node.depth, &node.extra_args, &node.assignments, node.span)
-            }
-            BuiltinCommand::Continue(node) => {
-                (&node.depth, &node.extra_args, &node.assignments, node.span)
-            }
-            BuiltinCommand::Return(node) => {
-                (&node.code, &node.extra_args, &node.assignments, node.span)
-            }
-            BuiltinCommand::Exit(node) => {
-                (&node.code, &node.extra_args, &node.assignments, node.span)
-            }
+    fn invoked(&self, words: &[&NodeWord]) -> usize {
+        words
+            .iter()
+            .take_while(|word| {
+                static_command_name_text(word, self.text)
+                    .is_some_and(|name| MODIFIERS.contains(&name.as_ref()))
+            })
+            .count()
+    }
+
+    fn control(&self, words: &[&NodeWord]) -> Option<Control> {
+        let first = words.first()?;
+        let flow = match static_command_name_text(first, self.text)?.as_ref() {
+            "return" => Flow::Return,
+            "exit" => Flow::Exit,
+            "break" => Flow::Break,
+            "continue" => Flow::Continue,
+            "exec" if self.execs(words) => Flow::Exec,
+            _ => return None,
         };
-        let start = assignments
+        let end = words.last().map_or(first.span, |word| word.span);
+        Some(Control {
+            flow,
+            span: first.span.start.offset()..end.end.offset(),
+        })
+    }
+
+    fn execs(&self, words: &[&NodeWord]) -> bool {
+        let text = |index: usize| static_word_text(words.get(index)?, self.text);
+        let StaticCommandWrapperTarget::Wrapper {
+            target_index: Some(target),
+        } = static_command_wrapper_target_index(words.len(), 0, "exec", text)
+        else {
+            return false;
+        };
+        let command = words
+            .get(target..)
+            .unwrap_or_default()
+            .iter()
+            .map(|word| static_word_text(word, self.text))
+            .find(|word| word.as_deref() != Some("-"));
+        matches!(command, Some(Some(_)))
+    }
+
+    fn builtin(&mut self, node: &BuiltinCommand, redirects: Vec<Redirect>) -> Simple {
+        let (flow, operand, extra, assignments, span) = match node {
+            BuiltinCommand::Break(node) => (
+                Flow::Break,
+                &node.depth,
+                &node.extra_args,
+                &node.assignments,
+                node.span,
+            ),
+            BuiltinCommand::Continue(node) => (
+                Flow::Continue,
+                &node.depth,
+                &node.extra_args,
+                &node.assignments,
+                node.span,
+            ),
+            BuiltinCommand::Return(node) => (
+                Flow::Return,
+                &node.code,
+                &node.extra_args,
+                &node.assignments,
+                node.span,
+            ),
+            BuiltinCommand::Exit(node) => (
+                Flow::Exit,
+                &node.code,
+                &node.extra_args,
+                &node.assignments,
+                node.span,
+            ),
+        };
+        let after = assignments
             .last()
             .map_or(span.start.offset(), |assign| assign.span.end.offset());
-        let rest = self.text.get(start..span.end.offset()).unwrap_or_default();
+        let rest = self.text.get(after..span.end.offset()).unwrap_or_default();
+        let start = after + rest.len() - rest.trim_start().len();
         let keyword = rest.split_ascii_whitespace().next().unwrap_or_default();
+        let operands: Vec<&NodeWord> = operand.iter().chain(extra).collect();
+        let end = operands
+            .last()
+            .map_or(start + keyword.len(), |word| word.span.end.offset());
         let words = std::iter::once(Word::new(keyword))
-            .chain(operand.iter().map(|word| self.word(word)))
-            .chain(self.words(extra))
+            .chain(operands.iter().map(|word| self.word(word)))
             .collect();
         Simple {
             assigns: self.assigns(assignments),
             words,
             redirects,
+            control: Some(Control {
+                flow,
+                span: start..end,
+            }),
         }
     }
 
     fn declaration(&mut self, node: &DeclClause, redirects: Vec<Redirect>) -> Simple {
         let variant = Word::new(self.slice(node.variant_span));
-        let operands = node.operands.iter().map(|operand| match operand {
-            DeclOperand::Flag(word) | DeclOperand::Dynamic(word) => self.word(word),
-            DeclOperand::Name(reference) => Word::new(self.slice(reference.span)),
-            DeclOperand::Assignment(assign) => self.declared(assign),
-        });
-        let words = std::iter::once(variant).chain(operands).collect();
+        let operands: Vec<Word> = node
+            .operands
+            .iter()
+            .map(|operand| match operand {
+                DeclOperand::Flag(word) | DeclOperand::Dynamic(word) => self.word(word),
+                DeclOperand::Name(reference) => self.reference_word(reference),
+                DeclOperand::Assignment(assign) => self.declared(assign),
+            })
+            .collect();
         Simple {
             assigns: self.assigns(&node.assignments),
-            words,
+            words: std::iter::once(variant).chain(operands).collect(),
             redirects,
+            control: None,
         }
     }
 
     // an array operand is spelled as zsh prints it: its elements in one line, comments dropped
-    fn declared(&self, assign: &Assignment) -> Word {
-        match &assign.value {
-            AssignmentValue::Scalar(_) => Word::new(self.slice(assign.span)),
+    fn declared(&mut self, assign: &Assignment) -> Word {
+        let mut expansions = self.subscript_expansions(&assign.target);
+        let shape = match &assign.value {
+            AssignmentValue::Scalar(value) => {
+                self.typed().declared(assign.span.start.offset(), value)
+            }
+            AssignmentValue::Compound(_) => Shape::Unparsed,
+        };
+        let text = match &assign.value {
+            AssignmentValue::Scalar(value) => {
+                expansions.extend(self.word(value).into_expansions());
+                self.slice(assign.span).to_string()
+            }
             AssignmentValue::Compound(array) => {
                 let operator = if assign.append { "+=" } else { "=" };
                 let elements: Vec<String> = self
                     .elements(array)
-                    .iter()
-                    .map(|word| word.text().to_string())
+                    .into_iter()
+                    .map(|word| {
+                        let text = word.text().to_string();
+                        expansions.extend(word.into_expansions());
+                        text
+                    })
                     .collect();
-                Word::new(format!(
-                    "{}{operator}({})",
-                    self.name(assign),
-                    elements.join(" ")
-                ))
+                format!("{}{operator}({})", self.name(assign), elements.join(" "))
             }
-        }
+        };
+        Word::expanded(text, expansions).shaped(shape)
     }
 
-    fn assigns(&self, assignments: &[Assignment]) -> Vec<Assign> {
+    fn assigns(&mut self, assignments: &[Assignment]) -> Vec<Assign> {
         assignments
             .iter()
             .map(|assign| Assign {
-                name: Word::new(self.name(assign)),
+                name: Word::expanded(self.name(assign), self.subscript_expansions(&assign.target)),
                 value: match &assign.value {
                     AssignmentValue::Scalar(value) => Value::Scalar(self.word(value)),
                     AssignmentValue::Compound(array) => Value::Array(self.elements(array)),
@@ -402,20 +515,28 @@ impl Lower<'_> {
             .collect()
     }
 
-    fn name(&self, assign: &Assignment) -> &str {
-        let target = &assign.target;
-        let end = target
+    fn name(&self, assign: &Assignment) -> String {
+        self.reference_text(&assign.target).to_string()
+    }
+
+    fn reference_text(&self, reference: &VarRef) -> &str {
+        let end = reference
             .subscript
             .as_ref()
-            .map_or(target.name_span.end.offset(), |subscript| {
+            .map_or(reference.name_span.end.offset(), |subscript| {
                 subscript.syntax_source_text().span().end.offset() + 1
             });
         self.text
-            .get(target.name_span.start.offset()..end)
+            .get(reference.name_span.start.offset()..end)
             .unwrap_or_default()
     }
 
-    fn elements(&self, array: &ArrayExpr) -> Vec<Word> {
+    fn reference_word(&mut self, reference: &VarRef) -> Word {
+        let expansions = self.subscript_expansions(reference);
+        Word::expanded(self.slice(reference.span), expansions)
+    }
+
+    fn elements(&mut self, array: &ArrayExpr) -> Vec<Word> {
         array
             .elements
             .iter()
@@ -428,11 +549,13 @@ impl Lower<'_> {
                         .start
                         .offset()
                         .saturating_sub(1);
-                    Word::new(
-                        self.text
-                            .get(start..value.span().end.offset())
-                            .unwrap_or_default(),
-                    )
+                    let mut expansions = self.key_expansions(key);
+                    expansions.extend(self.word(value).into_expansions());
+                    let text = self
+                        .text
+                        .get(start..value.span().end.offset())
+                        .unwrap_or_default();
+                    Word::expanded(text, expansions)
                 }
             })
             .collect()
@@ -477,7 +600,7 @@ impl Lower<'_> {
                 self.open_heredoc |= !heredoc.closer_is_exact();
                 let terminator = self.word(&heredoc.delimiter.raw);
                 let body = Heredoc {
-                    body: Word::new(self.slice(heredoc.body.span)),
+                    body: self.heredoc_body(&heredoc.body),
                     terminator: terminator.clone(),
                     quoted: heredoc.delimiter.quoted,
                 };
@@ -493,8 +616,7 @@ impl Lower<'_> {
         }
     }
 
-    fn cond(&self, expr: &ConditionalExpr) -> Cond {
-        let operand = |expr: &ConditionalExpr| Word::new(self.slice(expr.span()));
+    fn cond(&mut self, expr: &ConditionalExpr) -> Cond {
         match expr {
             ConditionalExpr::Binary(node) => {
                 let (left, right) = (&*node.left, &*node.right);
@@ -505,17 +627,22 @@ impl Lower<'_> {
                     ConditionalBinaryOp::Or => {
                         Cond::Or(Box::new(self.cond(left)), Box::new(self.cond(right)))
                     }
-                    ConditionalBinaryOp::RegexMatch => Cond::Regex(operand(left), operand(right)),
+                    ConditionalBinaryOp::RegexMatch => {
+                        Cond::Regex(self.cond_word(left), self.cond_word(right))
+                    }
                     _ => Cond::Binary(
-                        operand(left),
+                        self.cond_word(left),
                         Word::new(self.slice(node.op_span)),
-                        operand(right),
+                        self.cond_word(right),
                     ),
                 }
             }
             ConditionalExpr::Unary(node) => match node.op {
                 ConditionalUnaryOp::Not => Cond::Not(Box::new(self.cond(&node.expr))),
-                _ => Cond::Unary(Word::new(self.slice(node.op_span)), operand(&node.expr)),
+                _ => Cond::Unary(
+                    Word::new(self.slice(node.op_span)),
+                    self.cond_word(&node.expr),
+                ),
             },
             ConditionalExpr::Parenthesized(node) => self.cond(&node.expr),
             ConditionalExpr::Module(node) => {
@@ -524,8 +651,34 @@ impl Lower<'_> {
             ConditionalExpr::Word(_)
             | ConditionalExpr::Pattern(_)
             | ConditionalExpr::Regex(_)
-            | ConditionalExpr::VarRef(_) => Cond::Unary(Word::new("-n"), operand(expr)),
+            | ConditionalExpr::VarRef(_) => Cond::Unary(Word::new("-n"), self.cond_word(expr)),
         }
+    }
+}
+
+pub(super) fn word(text: &str) -> Word {
+    let source = format!(": {text}");
+    let result = Parser::with_dialect(&source, ShellDialect::Zsh).parse();
+    let mut lower = Lower {
+        text: &source,
+        reach: 0,
+        open_heredoc: false,
+    };
+    let (ParseStatus::Clean, [stmt]) = (result.status, result.file.body.stmts.as_slice()) else {
+        return Word::new(text);
+    };
+    let Node::Simple(simple) = &stmt.command else {
+        return Word::new(text);
+    };
+    match simple.args.as_slice() {
+        [word]
+            if stmt.redirects.is_empty()
+                && word.span.start.offset() == 2
+                && word.span.end.offset() == source.len() =>
+        {
+            lower.word(word)
+        }
+        _ => Word::new(text),
     }
 }
 

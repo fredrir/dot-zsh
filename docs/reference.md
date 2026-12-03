@@ -31,6 +31,8 @@ Install with `cargo install --locked --git https://github.com/fredrir/dot-zsh`.
   - [Deferred code](#deferred-code)
   - [Native rewrites](#native-rewrites)
   - [Build-time decisions](#build-time-decisions)
+  - [Build state](#build-state)
+  - [Code the build cannot read](#code-the-build-cannot-read)
 - [Runtime semantics](#runtime-semantics)
   - [Global startup files](#global-startup-files)
   - [Deferred code at runtime](#deferred-code-at-runtime)
@@ -49,9 +51,9 @@ Install with `cargo install --locked --git https://github.com/fredrir/dot-zsh`.
 
 | Command | Arguments | Description |
 | --- | --- | --- |
-| `dot-zsh` | — | Compiles the zsh startup config into one bundle with fixed command output folded in. |
+| `dot-zsh` | none | Compiles the zsh startup config into one bundle with fixed command output folded in. |
 | `dot-zsh where` | `<NAME>...` | Prints the file and line where bundled shell functions were defined. One or more names are required. |
-| `dot-zsh verify` | — | Compares the state a login shell reaches from the bundle and from the sources. |
+| `dot-zsh verify` | none | Compares the state a login shell reaches from the bundle and from the sources. |
 
 ### Options
 
@@ -79,7 +81,7 @@ Building prints one line per target:
 
 `<status>` is `current`, `would update` (with `--dry-run`), or `updated`. When the target sets `system = true`, `  system compiled` or `  system left to zsh` is appended. Each refreshed completion dump adds a line `<path>  completion dump refreshed`. Warnings and skipped notes go to stderr as `dot-zsh: <note>`.
 
-With `--dry-run` the status, notes, and refreshed dumps are what the build would report, except what only writing finds: a failed write or `zcompile`, and a zsh-autosuggestions binding not yet recorded, which a dry run leaves to the plugin.
+With `--dry-run` the status, notes, and refreshed dumps are what the build would report, except what only writing finds: a failed write or `zcompile`. A dry run still runs every build command whose output is not in the [build cache](#build-cache), side effects included: folded and `cached_eval` commands, completion jobs, and the zsh-autosuggestions recording shell.
 
 A note about the user's own file is a warning; any other is a skipped note. A file in a git checkout is own when a target's `source`, `env`, or `profile` file, symlinks resolved, is in the same checkout. A `.git` file with a `gitdir:` line, as in a submodule or a linked worktree, makes its directory a checkout of its own. A file in no checkout is own when it is under the config file's directory or a target file's directory.
 
@@ -108,7 +110,7 @@ Every path value (`output`, `source`, `env`, `profile`, `[system].dir`, `[defer]
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `output` | path (string) | `${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh` | Build directory; holds `<name>.zsh`, its sidecars, and `commands.json`. |
-| `ambient` | array of strings | `["HOME", "USER"]` | Variable names the build reads from its own environment and treats as known while compiling a target's code. A name absent from the environment is known unset. A set list replaces the default. Commands the build runs see only these, the caller's `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TERM`, `COLORTERM`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `LANG`, `LC_*`, and `TZ`, the variables compiled code has exported with a known value, and `PATH` as compiled. |
+| `ambient` | array of strings | `["HOME", "USER"]` | Variable names the build reads from its own environment and treats as known while compiling a target's code. A name absent from the environment is known unset. A set list replaces the default. `ZDOTDIR` is always read this way. Commands the build runs see only these, the caller's `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TERM`, `TERMINFO`, `TERMINFO_DIRS`, `COLORTERM`, `LANG`, `LC_*` but `LC_TERMINAL` and `LC_TERMINAL_VERSION`, `TZ`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, and `XDG_STATE_HOME`, the variables compiled code has exported with a known value (one whose value the build does not know is left out), and `PATH` as compiled. |
 | `target` | array of tables | one target with every default | `[[target]]` entries; each produces a bundle. |
 | `fold` | table | defaults | Commands folded at build time; see [Fold](#fold). |
 | `system` | table | defaults | Global startup file settings; see [System](#system). |
@@ -135,8 +137,8 @@ The `[system]` table is used by a target with `system = true`.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `dir` | path (string) | `/etc` on macOS, `/etc/zsh` elsewhere | Directory zsh was built to read the global `zprofile` and `zshrc` from. |
-| `ambient` | array of strings | `[]` | Variables known while the global files run. `PATH` is never known there. |
+| `dir` | path (string) | `/etc` on macOS; elsewhere `/etc/zsh` if it is a directory, else `/etc` | Directory zsh was built to read the global `zprofile` and `zshrc` from. |
+| `ambient` | array of strings | `[]` | Variables known while the global files run, with `ZDOTDIR`. `PATH` is never known there. |
 | `path_helper_root` | string | `""` | Prefix for `/etc/paths` and `/etc/manpaths`, used as `PATH_HELPER_ROOT`. |
 
 ### Defer
@@ -184,7 +186,7 @@ The `output` key in the config sets the build directory; the paths here use the 
 
 ### Wordcode
 
-The build compiles the wordcode file (`.zwc`) with `$SHELL` if that is zsh, else `zsh` on `PATH`. A shell that read the bundle as text (`$ZSH_EVAL_CONTEXT` does not end in `filecode`) recompiles it in the background; zsh does this when the wordcode is older or from another zsh version. Otherwise no process starts. A build that changes the bundle removes the old `.zwc` before it writes the bundle, since zsh also loads a `.zwc` from the same second as its source.
+The build compiles the wordcode file (`.zwc`) with `$SHELL` if that is zsh, else `zsh` on `PATH`. A shell that read the bundle as text (`$ZSH_EVAL_CONTEXT` does not end in `filecode`) recompiles it in the background; zsh does this when the wordcode is older or from another zsh version. It runs `sync` on its staging file before it moves it over the `.zwc` (where `sync` takes no file, as on macOS, it syncs every file system), since zsh runs a `.zwc` whose header is intact even when the rest is not. Otherwise no process starts. A build that changes the bundle removes the old `.zwc` before it writes the bundle, since zsh also loads a `.zwc` from the same second as its source.
 
 ### Build cache
 
@@ -200,7 +202,7 @@ A command that could not start or finish is not kept; `cached_eval` of it is lef
 
 ### Completion dump
 
-`~/.zcompdump-*.fpath` records the `fpath` the completion dump was built for. While the recorded `fpath` matches and the dump is not newer than that stamp, the bundle runs `compinit -C`. A build removes a dump whose completion functions changed, and removes `compdump` staging files (`<dump>.$HOST.<pid>`) older than a minute.
+`~/.zcompdump-*.fpath` records the `fpath` the completion dump was built for. While the recorded `fpath` matches and the dump is not newer than that stamp, the bundle runs `compinit -C`, and defines the `getent` function that `compaudit` defines where `getent` is not a command. A build removes a dump whose completion functions changed, and removes `compdump` staging files (`<dump>.$HOST.<pid>`) older than a minute.
 
 ## Compilation model
 
@@ -211,7 +213,7 @@ The compiler walks each target's startup code in execution order and tracks the 
 1. Read the config, ambient variables, hostname, `PATH`, and the build cache; find the zsh used for wordcode.
 2. Compute the login block when `system = true`; the `env` files are analyzed so their aliases are known while the global files are analyzed. Then compile the target's `source`.
 3. Place completion scripts, record the zsh-autosuggestions binding, and emit the bundle.
-4. Unless `--dry-run`, write the bundle, completion files, wordcode, origins, and guard; refresh completion dumps; write the helpers file; save the cache. A file is written only when its text changes, to a hidden staging file in its directory that is then renamed over it.
+4. Unless `--dry-run`, write the bundle, completion files, wordcode, origins, and guard; refresh completion dumps; write the helpers file; save the cache. A file is written only when its text changes, to a hidden staging file in its directory that is synced to disk and then renamed over it.
 
 ### Bundle layout
 
@@ -222,7 +224,7 @@ The compiler walks each target's startup code in execution order and tracks the 
 
 ### Inlined code
 
-Files sourced by absolute path, `cached_eval` output, and `_omz_source` files are compiled into the bundle instead of being read at startup. Relative `source` paths and files that do not compile stay as written. A `source` of a file that is still being compiled stays as written, and what that file sets is unknown after it. `eval "$(cmd)"` output is inlined when `cmd` is in `[fold].commands`; inside a function it becomes a `{ } always` block when it parses and reads no call frames or line numbers. Code that would mean something else after inlining is kept in place or left to runtime; see [Runtime semantics](#runtime-semantics).
+Files sourced by absolute path, `cached_eval` output, and `_omz_source` files are compiled into the bundle instead of being read at startup. Relative `source` paths and files that do not compile stay as written. A `source` of a file that is still being compiled stays as written; it is read for what it sets up to eight files deep. `eval "$(cmd)"` output is inlined when `cmd` is in `[fold].commands`; inside a function it becomes a `{ } always` block when it parses and reads no call frames or line numbers. Code that would mean something else after inlining is kept in place or left to runtime; see [Runtime semantics](#runtime-semantics).
 
 ### Folded commands
 
@@ -254,8 +256,42 @@ Files sourced by absolute path, `cached_eval` output, and `_omz_source` files ar
 | `if` chain | Only the arm that runs; `:` when none does. |
 | `test && cmd`, `test \|\| cmd` | `cmd`; `:` or `! :` (same status) when it never runs. |
 | Tests | `has_cmd name`, `(( $+commands[name] ))`, `true`, `false`, `[[ ]]` on constants; with `!`, `&&`, `\|\|`. |
+| Words | Expanded with the options set before them; kept when an option, value, or file name order they depend on is not known. |
 | Function run once | Tests in its body are decided when only definitions lie between its definition, the statement that starts with its call, and its `unset -f` or `unfunction`, and its file names it nowhere else. |
 | Kept | Variable and file tests, loop bodies, and arms that share lines or read `$?` first. |
+
+### Build state
+
+What the build knows after code runs, for the decisions above:
+
+| Code | After it |
+| --- | --- |
+| Assignments, declarations, and builtins that set parameters (`read`, `print -v`, `getopts`, `zparseopts`, `zstyle -s`, ...) | Values the build computes; others unknown. Attributes count: `-U` arrays drop repeats, `-i`, `-l`, `-r` and the like leave later values unknown. |
+| Expansions that assign (`${name::=word}`, arithmetic, `=~` and `(#b)` matches) | What they assign is unknown. |
+| A parameter arithmetic reads (`(( $v ))`, `(( v ))`, `[[ $v -eq 1 ]]`) | When the build knows a value that assigns, what it assigns is unknown. A value it does not know is taken as a number. |
+| Pipelines, `&` jobs, coprocs, `( )` and `$( )` | Only the last stage of a pipeline changes the shell. |
+| A call of a function whose body the build read | What the body does with those arguments. |
+| A loop | What a pass may change is unknown at its start, unless its words are known: then each pass is followed, with `break` and `continue`. |
+| A chain of `&&` and `\|\|` | Each path, with the status the build knows on it. |
+| A parameter built only from the option table (`${(kv)options}`, `${(k)options[(R)on]}`) | `eval` of it, or `setopt` or `unsetopt` of its names, restores those options and changes nothing else. |
+| A `source` path with unknown parts | Each file on disk it can name, read for what it sets. |
+| `eval` of text, a `source` of a path or file, or a call of a function the build cannot read | Nothing; see [Code the build cannot read](#code-the-build-cannot-read). |
+| `zmodload` of a module, and `$+name` of a parameter zsh/parameter provides | Decided by whether the build's zsh loads it. |
+| An option that changes how words expand (`sh_word_split`, `glob_dots`, `ksh_arrays`, ...), set or not known | Words are left to runtime. |
+| `setopt all_export` | Parameters assigned while it is on are exported to build commands; while it is not known, no build command runs. |
+| Functions zsh ships | `compinit`, `add-zsh-hook`, `add-zle-hook-widget`, `bashcompinit`, `colors`, `is-at-least`, `regexp-replace`, `select-word-style` and `zrecompile` as zsh ships them. |
+
+### Code the build cannot read
+
+Code the build cannot read: `eval` of text it cannot compute, a `source` of a path it cannot name or a file it cannot read, a call of a function whose body it has not read, a command whose name it cannot compute, a trap that fires at points it does not know, glob qualifiers and `(e)` that run code, and quotes `rc_quotes` reads otherwise. After it every parameter, function, alias and option is unknown, on that path and where paths join.
+
+| Step | After it |
+| --- | --- |
+| Inlining | A `source` or `eval` whose path or text depends on what is unknown stays as written. |
+| Folding | Commands run only while every exported parameter name is known. |
+| `[defer]` | Units that run before it stay in place. |
+
+The build warns once for each such statement: `<file>:<line>: <command>: <reason>; nothing known after it`. The reason names the parameters set outside the build that the unknown values come from, on every path that reaches the statement. Notes that follow only from it are not printed: units it keeps in place, and words after it that are not aliases the build knows.
 
 ## Runtime semantics
 
@@ -312,9 +348,9 @@ A unit selected for deferral stays in place when:
 
 | Case | Reason |
 | --- | --- |
-| Top level | Uses `typeset`, `local`, `trap`, `emulate -L`, local options, `return`, or loop control. |
+| Top level | Uses `typeset`, `local`, `trap`, `emulate -L`, local options, `return`, `exit`, `exec`, or loop control. |
 | compinit section | Uses `$0`, sets `fpath`, or shares lines. |
-| Later startup code | Changes or calls an alias, function, widget, zstyle, option, variable, completion, or key binding it sets; or changes a key binding or zstyle it reads. |
+| Later startup code | Changes, calls, or reads an alias, function, widget, zstyle, option, variable, completion, or key binding it sets, or code the build cannot read runs, or the shell may end; or changes a key binding or zstyle it reads. |
 | Any unit | Adds a precmd hook; or `defer` is unrecognized. If `defer` is unrecognized, no `[defer]` code is deferred. |
 
 ### Aliases
@@ -324,7 +360,7 @@ Aliases are expanded as zsh would parse the sources, and the result is checked w
 | Expanded | Behavior |
 | --- | --- |
 | Where | As zsh parses the sources: a sourced file one statement at a time, `eval` output at once, a function body with its definition; not in `$(...)`. |
-| Which | Regular in command position, and the next word after a value ending in a space; global anywhere; suffix on a command word; never quoted or escaped words, nor the alias being expanded. |
+| Which | Regular in command position, and the next word after a value ending in a space; global anywhere but in parentheses of a case pattern; suffix on a command word; never quoted or escaped words, nor the alias being expanded. |
 | Aliases | Set before in source order on every path, deferred code's included; a `return` from a file or function is a path; the `aliases` option is honored. |
 | Bundle | Code in one block, which zsh parses in one piece, as text and as wordcode, before it sets any alias. |
 | Spelled | A word an alias set before the bundle (in `.zshenv` or a global startup file) could expand again is quoted, as `\grep --color=auto`. |
@@ -415,7 +451,6 @@ Left to the plugin when:
 | The run changes other parameters, removes a function, widget, or parameter, or makes a widget other than `user:` or `completion:` | The plugin binds the widgets at runtime. |
 | The run names a function that is not plain | The plugin binds the widgets at runtime. |
 | Code names an alias set before the bundle | The plugin binds the widgets at runtime. |
-| Dry run without a record | The plugin binds the widgets at runtime. |
 
 ## Verify
 
@@ -423,14 +458,14 @@ Left to the plugin when:
 
 | Run | Behavior |
 | --- | --- |
-| Shells | `-zsh` on a pty, bundle then sources (`DOT_ZSH_SKIP=1`). |
+| Shells | `-zsh` on a pty, bundle then sources (`DOT_ZSH_SKIP=1`); when they differ, sources then bundle again, and a difference is reported only when both runs show it. |
 | `--direct` | The bundle shell sources the first target's bundle in place of `.zshrc`. |
 | `ZDOTDIR`, cwd | Scratch dir whose startup files source `~/.zshenv` if it exists, else `${ZDOTDIR:-$HOME}/.zshenv`, then the global `zprofile`, `zshrc`, `zlogin` from `[system].dir` and `.zprofile`, `.zshrc`, `.zlogin` from `${ZDOTDIR:-$HOME}`, as zsh reads them; the dump hook after `.zshrc`. |
 | `$ZDOTDIR` | What a login shell has while each of those files runs and after: unset at first, unless `ZDOTDIR` names a directory other than `$HOME` and `~/.zshenv` does not exist; then what the files set. The scratch dir only while `/etc/zshenv` runs. |
-| Environment | Caller's terminal variables (`TERM`, `LANG`, `LC_*`, ...), `ambient`, and `[verify].env`; `PATH=/usr/bin:/bin:/usr/sbin:/sbin`; `ZSH_COMPDUMP` in the scratch dir. |
-| Dump | At the first prompt once `_defer_queue` and `_dot_zsh_defer_queue` are empty; then `kill -KILL` for the shell and every process left in its session. |
+| Environment | What build commands see of the caller (see `ambient`), its `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `LC_TERMINAL`, `LC_TERMINAL_VERSION`, session variables (`DISPLAY`, `SSH_*`, ...), and `[verify].env`; `PATH=/usr/bin:/bin:/usr/sbin:/sbin`; `ZSH_COMPDUMP` in the scratch dir. |
+| Dump | At the first prompt once `_defer_queue` and `_dot_zsh_defer_queue` are empty; then `kill -KILL` for the shell, every process left in its session, and every process that carries its `__dzv_session` variable. A process that leaves the session without that variable in an environment dot-zsh can read, as for Apple's own programs on macOS, outlives the shell. |
 | Compared | Options, aliases (all kinds), functions, widgets, key bindings per keymap, keymaps, zstyles, named dirs, modules, disabled names, math functions, traps, global parameters and their types. |
-| Not written | History (`HISTFILE` scratch after `.zshrc`), bundle, wordcode, the completion dump (`ZSH_COMPDUMP` and the default of `compinit` without `-d` scratch), zoxide data (`_ZO_DATA_DIR` scratch); startup's own cache refreshes still run. |
+| Not written | History (`HISTFILE` scratch after `.zshrc`), bundle, wordcode, the completion dump (`compinit` dumps to the scratch dir whatever `-d` names, `_comp_dumpfile` as given; `ZSH_COMPDUMP` starts in the scratch dir, at a copy of the dump the newest `.zcompdump*.fpath` stamp in `$ZDOTDIR` names, and is compared as that dump's path), zoxide data (`_ZO_DATA_DIR` scratch); startup's own cache refreshes still run, and code that writes a dump itself at a path other than `$ZSH_COMPDUMP` writes there. |
 
 Stops and warnings:
 
@@ -451,8 +486,8 @@ Tolerated differences:
 | `fpath` | The bundle's `<target>.completions` directory is dropped. |
 | `<target>.completions/` scripts | Sourced in the bundle shell before the dump, aliases off, as the first Tab loads them. |
 | Function bodies | As zsh lists them; `${__dzN}` for a `$(cmd)`, a `{ } always` block for `eval "$(cmd)"`, native expansions for their command; a backslash before a word, which the build adds against a second alias expansion. |
-| `add-zle-hook-widget` indices | Order only. |
-| Queue residue, bundle only | `add-zle-hook-widget`, `azhw:*`, `_defer_drain`, `_defer_typeahead`, `zle-*` dispatchers, `zle-hook types`. |
+| `zle-*` hooks | Equal when they run the same widgets in the same order, directly or through `add-zle-hook-widget`; its indices count for order only. |
+| Queue residue, bundle only | `add-zle-hook-widget`, `azhw:*`, `_defer_drain`, `_defer_typeahead`, `zle-hook types`. |
 | `menu-select` | Completion widget in the bundle, complist's builtin in the sources: deferred `compinit` runs after `zmodload zsh/complist`; with zsh-autosuggestions' copy. |
 | Session values | Parameters matching `[verify].ignore`; `$$`, `RANDOM`, `SECONDS`, `TTY`, `COLUMNS`, ... not dumped. |
 

@@ -1,11 +1,15 @@
-use crate::syntax::{Assign, Simple, Value};
+use crate::syntax::{Assign, Command, List, Simple, Value, Word};
 
+use super::effects::unknown_parameters;
+use super::ledger::{ANY, Key, Namespace, Touch};
 use super::rules::{self, Helper};
 use super::{Compiler, Cx, Mode};
-use crate::diag::Declined;
-use crate::eval::expand::{self, Env, Mode as Expand, Var};
+use crate::diag::{Declined, Unknowable};
+use crate::eval::expand::{self, Env, Var};
+use crate::eval::options::{Held, TableRead};
+use crate::eval::state::Attribute;
 use crate::syntax::known::Known;
-use crate::syntax::walk;
+use crate::syntax::{quote, script, walk};
 
 impl Compiler {
     pub(super) fn simple(
@@ -14,37 +18,72 @@ impl Compiler {
         rewrite: bool,
         cx: &Cx,
     ) -> (Option<String>, bool) {
-        self.record_expansions(simple);
+        if self.aliased(simple, cx) {
+            return (None, false);
+        }
+        let expansions = self.record_expansions(simple);
+        self.apply(&expansions);
         if simple.words.is_empty() {
             for assign in &simple.assigns {
                 self.assign(assign, false);
             }
             return (None, false);
         }
-        let words = walk::words(simple);
-        let invoked = walk::invoked(&words);
+        let saved: Vec<(String, Var)> = simple
+            .assigns
+            .iter()
+            .map(|assign| {
+                let name = assign.name.text().to_string();
+                let value = self.progress.state.var(&name);
+                (name, value)
+            })
+            .collect();
+        for assign in &simple.assigns {
+            self.assign(assign, false);
+        }
+        let result = self.run(simple, rewrite, cx);
+        for (name, value) in saved {
+            self.progress.state.set(&name, value);
+        }
+        result
+    }
+
+    fn run(&mut self, simple: &Simple, rewrite: bool, cx: &Cx) -> (Option<String>, bool) {
+        let Some(invoked) = self.invoked(simple) else {
+            return (None, false);
+        };
         let Some(first) = invoked.first() else {
             return (None, false);
         };
-        let name = expand::scalar(first, &self.progress.state).unwrap_or_else(|| first.clone());
+        let name =
+            expand::arg(first, &self.progress.state).unwrap_or_else(|| first.text().to_string());
         let rewrite = rewrite && simple.assigns.is_empty() && simple.redirects.is_empty();
         let args = &invoked[1..];
-        let aliases_applied = invoked.len() == words.len() && self.alias_call(&name, args);
-        self.record_command(&name, args, aliases_applied);
+        let aliases_applied = invoked.len() == simple.words.len() && self.alias_call(&name, args);
+        let callable = self.callable(&name);
+        let builtin = callable.is_none() && !self.progress.state.opaque(&name, false);
+        if builtin && matches!(name.as_str(), "cd" | "chdir" | "pushd" | "popd") {
+            self.change_directory(args, cx);
+            return (None, false);
+        }
+        let effects = match callable {
+            Some(_) => self.record_call(&name),
+            None => self.record_command(&name, args, aliases_applied),
+        };
         let in_function = cx.mode == Mode::Function || self.progress.state.in_function();
         self.sticky.emulation_changed |= walk::sets_emulation(simple, in_function);
         let command = Known::parse(&name);
         self.alias_option(command, args);
         if let Some(helper) = Helper::parse(&name) {
-            return match helper {
-                Helper::CachedEval => rules::cached_eval(self, args, rewrite, cx),
-                Helper::AddPath | Helper::AddPluginPath | Helper::AddPlugins | Helper::AddFpath => {
-                    rules::helper(self, helper, args, rewrite)
-                }
-                Helper::OmzSource => rules::omz_source(self, args, rewrite, cx),
-                Helper::Defer => (self.queue_source(args, rewrite, cx), false),
-                Helper::HasCmd => (None, false),
-            };
+            if self.helper_matches(helper) {
+                return self.helper(helper, args, rewrite, cx);
+            }
+            if helper.folds() {
+                self.helper_ok(helper);
+            }
+        }
+        if walk::ends_shell(simple) {
+            self.record_end();
         }
         match command {
             Some(Known::Return) => {
@@ -55,17 +94,50 @@ impl Compiler {
                 (None, true)
             }
             Some(Known::Exit) => (None, true),
-            Some(Known::Source) if simple.assigns.is_empty() => {
-                rules::source(self, args, rewrite, cx)
+            Some(flow @ (Known::Break | Known::Continue))
+                if args.iter().all(|arg| arg.text() == "1") =>
+            {
+                (None, self.leave_iterated_pass(flow == Known::Break))
             }
+            Some(Known::Source) => rules::source(self, args, rewrite, cx),
             Some(Known::Eval) => rules::eval(self, simple, args, rewrite, cx),
-            Some(Known::Emulate) if cx.scope.startup => {
-                self.progress.refusals.push(Declined::Emulate);
+            Some(Known::Emulate) => {
+                if cx.scope.startup {
+                    self.progress.refusals.push(Declined::Emulate);
+                }
+                self.emulate(args, &effects);
                 (None, false)
             }
-            Some(Known::Command) if args.first().is_some_and(|arg| arg == "rm") => {
-                (rules::remove(invoked, rewrite), false)
+            Some(Known::Command) if args.first().is_some_and(|arg| arg.text() == "rm") => (
+                rules::remove(walk::invoked(&walk::words(simple)), rewrite),
+                false,
+            ),
+            command => {
+                match callable {
+                    Some(body) => self.call(&name, &body, args, cx),
+                    None if name == "shift" => self.shift(args, &effects),
+                    None => self.builtin(command, args, &effects),
+                }
+                (None, walk::ends_shell(simple))
             }
+        }
+    }
+
+    fn invoked<'a>(&mut self, simple: &'a Simple) -> Option<&'a [Word]> {
+        let invoked = walk::invoked(&simple.words);
+        let modifiers = &simple.words[..simple.words.len() - invoked.len()];
+        if modifiers
+            .iter()
+            .any(|word| quote::unquoted(word.text()).as_deref() == Some("noglob"))
+        {
+            self.forget(&[List::of(Command::Simple(simple.clone()))]);
+            return None;
+        }
+        Some(invoked)
+    }
+
+    fn builtin(&mut self, command: Option<Known>, args: &[Word], effects: &[(Touch, Key)]) {
+        match command {
             Some(command @ (Known::Alias | Known::Unalias | Known::Disable | Known::Enable)) => {
                 self.alias_command(command, args);
                 if matches!(command, Known::Alias | Known::Unalias)
@@ -73,49 +145,73 @@ impl Compiler {
                 {
                     self.track_aliases(command, args);
                 }
-                (None, false)
+                self.apply(effects);
             }
-            Some(Known::Unset) => {
-                let functions = args
-                    .iter()
-                    .any(|arg| arg.starts_with('-') && arg.contains('f'));
-                for arg in args.iter().filter(|arg| !arg.starts_with('-')) {
-                    if functions {
-                        self.progress.state.functions.remove(arg);
-                    } else {
-                        self.progress.state.set(arg, Var::Unset);
-                    }
+            Some(Known::Unset) => self.unset(args),
+            Some(Known::Unfunction) => self.unfunction(args),
+            Some(Known::Zstyle) => self.zstyle_command(args, effects),
+            Some(command @ (Known::Setopt | Known::Unsetopt)) => {
+                let names = match command {
+                    Known::Setopt => Held::OptionNames(TableRead::OnNames),
+                    _ => Held::OptionNames(TableRead::OffNames),
+                };
+                if !self.restored(args, |held| held == names) {
+                    let values = self.values(args);
+                    self.progress.state.options.command(command, &values);
                 }
-                (None, false)
             }
-            Some(Known::Unfunction) => {
-                for arg in args {
-                    self.progress.state.functions.remove(arg);
-                }
-                (None, false)
-            }
-            Some(Known::Zstyle) => {
-                let values: Vec<String> = args
-                    .iter()
-                    .filter_map(|arg| expand::scalar(arg, &self.progress.state))
-                    .collect();
-                if values.len() >= 2 && values[0].starts_with(":omz:") && values[1] == "aliases" {
-                    self.progress.state.omz_alias_styles = true;
-                }
-                (None, false)
-            }
-            Some(command) if command.declares() => {
-                self.declare(command, simple, args);
-                (None, false)
-            }
-            _ => (None, false),
+            Some(Known::Set) => self.set(args),
+            Some(Known::AddZshHook) => self.add_zsh_hook(args, effects),
+            Some(command) if command.declares() => self.declare(command, args),
+            _ => self.apply(effects),
         }
     }
 
-    fn track_aliases(&mut self, command: Known, args: &[String]) {
+    fn values(&self, args: &[Word]) -> Vec<Option<String>> {
+        args.iter()
+            .map(|arg| expand::arg(arg, &self.progress.state))
+            .collect()
+    }
+
+    fn zstyle_command(&mut self, args: &[Word], effects: &[(Touch, Key)]) {
+        let all = self.values(args);
+        let values: Vec<String> = all.iter().flatten().cloned().collect();
+        if values.len() >= 2 && values[0].starts_with(":omz:") && values[1] == "aliases" {
+            self.progress.state.omz_alias_styles = true;
+        }
+        self.apply(effects);
+        match all.as_slice() {
+            _ if values.len() == args.len() => self.zstyle_lookup(&values),
+            [Some(first), style, ..] if !first.starts_with('-') => {
+                self.progress.state.define_style(style.as_deref());
+            }
+            [None, ..] => self.progress.state.define_style(None),
+            _ => {}
+        }
+    }
+
+    fn helper(
+        &mut self,
+        helper: Helper,
+        args: &[Word],
+        rewrite: bool,
+        cx: &Cx,
+    ) -> (Option<String>, bool) {
+        match helper {
+            Helper::CachedEval => rules::cached_eval(self, args, rewrite, cx),
+            Helper::AddPath | Helper::AddPluginPath | Helper::AddPlugins | Helper::AddFpath => {
+                rules::helper(self, helper, args, rewrite)
+            }
+            Helper::OmzSource => rules::omz_source(self, args, rewrite, cx),
+            Helper::Defer => (self.queue_source(args, rewrite, cx), false),
+            Helper::HasCmd => (None, false),
+        }
+    }
+
+    fn track_aliases(&mut self, command: Known, args: &[Word]) {
         let values: Vec<String> = args
             .iter()
-            .filter_map(|arg| expand::scalar(arg, &self.progress.state))
+            .filter_map(|arg| expand::arg(arg, &self.progress.state))
             .collect();
         let flags: String = values
             .iter()
@@ -137,92 +233,416 @@ impl Compiler {
         }
     }
 
-    fn declare(&mut self, command: Known, simple: &Simple, args: &[String]) {
-        let flags: String = args
+    fn unset(&mut self, args: &[Word]) {
+        let flags = flags(args);
+        if flags.contains('f') {
+            self.unfunction(args);
+            return;
+        }
+        for arg in args
             .iter()
-            .filter(|arg| arg.starts_with(['-', '+']))
-            .flat_map(|arg| arg.chars().skip(1))
+            .filter(|arg| !arg.text().starts_with(['-', '+']))
+        {
+            let state = &mut self.progress.state;
+            match expand::arg(arg, state) {
+                None => state.forget_vars(),
+                Some(pattern) if flags.contains('m') => match glob::Pattern::new(&pattern) {
+                    Ok(pattern) => state.unset_matching(|name| pattern.matches(name)),
+                    Err(_) => state.forget_vars(),
+                },
+                Some(name) => match name.split_once('[') {
+                    Some(("functions", key)) => {
+                        let key = key.strip_suffix(']').unwrap_or(key);
+                        state.remove_function(key);
+                    }
+                    Some((base, _)) => state.forget(base),
+                    None => state.set(&name, Var::Unset),
+                },
+            }
+        }
+    }
+
+    fn unfunction(&mut self, args: &[Word]) {
+        let flags = flags(args);
+        for arg in args
+            .iter()
+            .filter(|arg| !arg.text().starts_with(['-', '+']))
+        {
+            let value = expand::arg(arg, &self.progress.state);
+            let functions = self.progress.state.functions.keys().cloned();
+            let removed: Vec<String> = match value {
+                Some(pattern) if flags.contains('m') => match glob::Pattern::new(&pattern) {
+                    Ok(pattern) => functions.filter(|name| pattern.matches(name)).collect(),
+                    Err(_) => Vec::new(),
+                },
+                Some(name) => vec![name],
+                None => Vec::new(),
+            };
+            for name in removed {
+                self.progress.state.remove_function(&name);
+                self.progress.alias_bodies.remove(&name);
+            }
+        }
+    }
+
+    fn shift(&mut self, args: &[Word], effects: &[(Touch, Key)]) {
+        let arrays = args
+            .iter()
+            .any(|arg| !arg.text().bytes().all(|byte| byte.is_ascii_digit()));
+        if !arrays {
+            self.progress.state.set_positional(None);
+        }
+        self.apply(effects);
+    }
+
+    fn add_zsh_hook(&mut self, args: &[Word], effects: &[(Touch, Key)]) {
+        let Some(values) = self
+            .values(args)
+            .into_iter()
+            .collect::<Option<Vec<String>>>()
+        else {
+            return self.apply(effects);
+        };
+        let flags: String = values
+            .iter()
+            .filter(|value| value.starts_with(['-', '+']))
+            .flat_map(|value| value.chars().skip(1))
             .collect();
+        let [hook, function] = values
+            .iter()
+            .filter(|value| !value.starts_with('-'))
+            .collect::<Vec<_>>()[..]
+        else {
+            return;
+        };
+        if flags.contains(['L', 'h']) {
+            return;
+        }
+        let name = format!("{hook}_functions");
+        let mut hooks = match self.progress.state.var(&name) {
+            Var::Array(hooks) => hooks,
+            Var::Scalar(hook) => vec![hook],
+            Var::Unset => Vec::new(),
+            Var::Unknown => return self.apply(effects),
+        };
+        let state = &mut self.progress.state;
+        match flags.contains(['d', 'D']) {
+            true if flags.contains('D') => match glob::Pattern::new(function) {
+                Ok(pattern) => hooks.retain(|hook| !pattern.matches(hook)),
+                Err(_) => return state.forget(&name),
+            },
+            true => hooks.retain(|hook| hook != function),
+            false if !hooks.contains(function) => hooks.push(function.clone()),
+            false => {}
+        }
+        if !flags.contains(['d', 'D']) && !state.functions.contains_key(function.as_str()) {
+            state.define_opaque(function);
+        }
+        let value = match hooks.is_empty() && flags.contains(['d', 'D']) {
+            true => Var::Unset,
+            false => Var::Array(hooks),
+        };
+        state.set(&name, value);
+    }
+
+    // a directory change runs `chpwd` and the functions in `chpwd_functions`
+    fn change_directory(&mut self, args: &[Word], cx: &Cx) {
+        for name in ["PWD", "OLDPWD", "dirstack"] {
+            self.touch(Touch::Define, (Namespace::Var, name.to_string()));
+            self.progress.state.forget(name);
+        }
+        if flags(args).contains('q') {
+            return;
+        }
+        let hooks = match self.progress.state.var("chpwd_functions") {
+            Var::Array(hooks) => hooks,
+            Var::Scalar(hook) => vec![hook],
+            Var::Unset => Vec::new(),
+            Var::Unknown => {
+                self.lose("cd", Unknowable::Parameter("chpwd_functions".into()));
+                return self.unknown_code();
+            }
+        };
+        for hook in std::iter::once("chpwd".to_string()).chain(hooks) {
+            match self.callable(&hook) {
+                Some(body) => {
+                    self.record_call(&hook);
+                    self.call(&hook, &body, &[], cx);
+                }
+                None if self.progress.state.opaque(&hook, false) => self.unknown_code(),
+                None => {}
+            }
+        }
+    }
+
+    // what `zstyle` leaves in the parameter when no style was set
+    fn zstyle_lookup(&mut self, values: &[String]) {
+        let state = &mut self.progress.state;
+        let (name, style, empty) = match values {
+            [option, _, style, name, ..] if option == "-s" => {
+                (name, style, Var::Scalar(String::new()))
+            }
+            [option, _, style, name, ..] if option == "-b" => {
+                (name, style, Var::Scalar("no".into()))
+            }
+            [option, _, style, name, ..] if option == "-a" => (name, style, Var::Array(Vec::new())),
+            [option, name, _, style] if option == "-g" => (name, style, Var::Array(Vec::new())),
+            [option, _, style, ..] if option == "-e" => return state.define_style(Some(style)),
+            [option, ..] if option.starts_with('-') => return,
+            [_, style, ..] => return state.define_style(Some(style)),
+            _ => return,
+        };
+        if state.unset_style(style) {
+            state.set(name, empty);
+        }
+    }
+
+    fn set(&mut self, args: &[Word]) {
+        let values = self.values(args);
+        self.progress.state.options.command(Known::Set, &values);
+        let mut values = values.into_iter();
+        while let Some(value) = values.next() {
+            let state = &mut self.progress.state;
+            match value.as_deref() {
+                None => {
+                    state.set_positional(None);
+                    state.forget_vars();
+                    return;
+                }
+                Some("-o" | "+o") => {
+                    values.next();
+                }
+                Some("-A" | "+A") => {
+                    match values.next().flatten() {
+                        Some(name) => state.forget(&name),
+                        None => state.forget_vars(),
+                    }
+                    return;
+                }
+                Some(flags)
+                    if flags.len() > 1 && flags != "--" && flags.starts_with(['-', '+']) => {}
+                Some(_) => {
+                    state.set_positional(None);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn emulate(&mut self, args: &[Word], effects: &[(Touch, Key)]) {
+        let values = self.values(args);
+        self.progress.state.options.command(Known::Emulate, &values);
+        if args
+            .iter()
+            .any(|arg| arg.text().starts_with('-') && arg.text().contains('c'))
+        {
+            self.apply(effects);
+        }
+    }
+
+    fn declare(&mut self, command: Known, args: &[Word]) {
+        let flags = flags(args);
+        let operands = args
+            .iter()
+            .filter(|arg| !arg.text().starts_with(['-', '+']));
+        if flags.contains('f') {
+            if flags.contains(['u', 'U']) {
+                for operand in operands {
+                    match expand::arg(operand, &self.progress.state) {
+                        Some(name) => self.progress.state.define_opaque(&name),
+                        None => self.progress.state.forget_functions(),
+                    }
+                }
+            }
+            return;
+        }
+        if flags.contains('m') {
+            self.progress.state.forget_vars();
+            return;
+        }
         let global = flags.contains('g') || command == Known::Export;
         let local = command == Known::Local || (self.progress.state.in_function() && !global);
         let array = flags.contains('a') || flags.contains('A');
+        let attribute = attribute(command, args);
         let exported = match command {
             Known::Export => Some(true),
             _ => args
                 .iter()
                 .rev()
-                .find_map(|arg| match arg.split_at_checked(1) {
+                .find_map(|arg| match arg.text().split_at_checked(1) {
                     Some(("-", flags)) if flags.contains('x') => Some(true),
                     Some(("+", flags)) if flags.contains('x') => Some(false),
                     _ => None,
                 }),
         };
-        for assign in &simple.assigns {
-            self.assign(assign, local);
-            if let Some(exported) = exported {
-                self.progress.state.export(assign.name.text(), exported);
+        let operands: Vec<&Word> = match flags.contains('T') {
+            true => operands.take(2).collect(),
+            false => operands.collect(),
+        };
+        let empty = match array {
+            true => Var::Array(Vec::new()),
+            false => Var::Scalar(String::new()),
+        };
+        for operand in operands {
+            let Some(Declared { name, value }) = self.declared_operand(operand) else {
+                self.progress.state.forget_vars();
+                continue;
+            };
+            let name = name.as_str();
+            if let Some((base, _)) = name.split_once('[') {
+                self.record_assign(base, local);
+                self.progress.state.forget(base);
+                continue;
             }
-        }
-        for arg in args.iter().filter(|arg| !arg.starts_with(['-', '+'])) {
-            match arg.split_once('=') {
-                Some((variable, value)) => {
-                    self.record_assign(variable, local);
+            match value {
+                Some(value) => {
+                    self.record_assign(name, local);
                     if local {
-                        self.progress.state.declare_local(variable);
+                        self.progress.state.declare_local(name);
                     }
-                    let value = if value.starts_with('(') {
-                        Var::Unknown
-                    } else {
-                        expand::scalar(value, &self.progress.state)
-                            .map_or(Var::Unknown, Var::Scalar)
-                    };
-                    self.progress.state.set(variable, value);
+                    self.progress.state.set(name, value);
                 }
                 None if local => {
-                    self.progress.state.declare_local(arg);
-                    self.progress.state.set(
-                        arg,
-                        if array {
-                            Var::Array(Vec::new())
-                        } else {
-                            Var::Unset
-                        },
-                    );
+                    self.progress.state.declare_local(name);
+                    self.progress.state.set(name, empty.clone());
                 }
-                None if array && self.progress.state.var(arg) == Var::Unset => {
-                    self.progress.state.set(arg, Var::Array(Vec::new()));
+                None if flags.contains('p') => {}
+                None if self.progress.state.var(name) == Var::Unset => {
+                    self.progress.state.set(name, empty.clone());
                 }
                 None => {}
             }
+            if let Some(attribute) = attribute {
+                self.progress.state.mark(name, attribute);
+            }
             if let Some(exported) = exported {
-                let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
                 self.progress.state.export(name, exported);
             }
         }
     }
 
+    fn declared_operand(&self, operand: &Word) -> Option<Declared> {
+        let state = &self.progress.state;
+        let literal = |word: &Word| {
+            expand::arg(word, state).or_else(|| {
+                let text = word.text();
+                (!text.contains(['$', '`', '"', '\'', '\\'])).then(|| text.to_string())
+            })
+        };
+        let (name, value) = match operand.split_at_equals() {
+            Some((name, value)) => {
+                let assigned = match value.text().starts_with('(') {
+                    true => None,
+                    false => expand::assigned(&value, state),
+                };
+                (
+                    literal(&name)?,
+                    Some(assigned.map_or(Var::Unknown, Var::Scalar)),
+                )
+            }
+            None if operand.parts().is_none() => match operand.text().split_once('=') {
+                Some((name, _)) => (literal(&script::word(name))?, Some(Var::Unknown)),
+                None => (literal(operand)?, None),
+            },
+            None => {
+                let text = expand::arg(operand, state)?;
+                match text.split_once('=') {
+                    Some((name, value)) => (name.to_string(), Some(Var::Scalar(value.to_string()))),
+                    None => (text, None),
+                }
+            }
+        };
+        let base = name.split('[').next().unwrap_or_default();
+        let plain = !base.is_empty()
+            && !base.starts_with(|c: char| c.is_ascii_digit())
+            && base.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
+        plain.then_some(Declared { name, value })
+    }
+
     fn assign(&mut self, assign: &Assign, local: bool) {
         let name = assign.name.text();
-        self.record_assignment(assign, local);
-        if local {
-            self.progress.state.declare_local(name);
-        }
         let value = match &assign.value {
-            Value::Scalar(value) => {
-                expand::scalar(value.text(), &self.progress.state).map(Var::Scalar)
-            }
+            Value::Scalar(value) => expand::assigned(value, &self.progress.state).map(Var::Scalar),
             Value::Array(values) => values
                 .iter()
-                .map(|value| expand::words(value.text(), &self.progress.state, Expand::Args))
+                .map(|value| expand::words(value, &self.progress.state))
                 .collect::<Option<Vec<_>>>()
                 .map(|values| Var::Array(values.concat())),
+        };
+        let shape = match (&value, &assign.value, assign.append) {
+            (None, Value::Scalar(value), false) => self.shape_of(value),
+            _ => None,
+        };
+        let causes: Option<Vec<String>> = match (&value, &assign.value) {
+            (None, Value::Scalar(word)) => Some(unknown_parameters(word, &self.progress.state)),
+            (None, Value::Array(words)) => Some(
+                words
+                    .iter()
+                    .flat_map(|word| unknown_parameters(word, &self.progress.state))
+                    .collect(),
+            ),
+            _ => None,
         };
         let next = match (value, assign.append) {
             (None, _) => Var::Unknown,
             (Some(value), false) => value,
             (Some(value), true) => append(self.progress.state.var(name), value),
         };
-        self.progress.state.set(name, next);
+        if local {
+            self.progress.state.declare_local(name);
+        }
+        let touches = self.record_assignment(assign, local);
+        self.apply(&touches);
+        match (touches.first(), &next) {
+            (Some((_, (Namespace::Function, function))), Var::Scalar(text)) if function != ANY => {
+                self.define_text(function, text);
+            }
+            _ if !name.contains('[') => {
+                self.progress.state.set(name, next);
+                if let Some(shape) = shape {
+                    self.progress.state.set_shape(name, shape);
+                }
+                if let Some(causes) = &causes {
+                    self.progress.state.set_causes(name, causes);
+                }
+                self.take_snapshot(name, &assign.value);
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Declared {
+    name: String,
+    value: Option<Var>,
+}
+
+fn flags(args: &[Word]) -> String {
+    args.iter()
+        .map(Word::text)
+        .filter(|arg| arg.starts_with(['-', '+']))
+        .flat_map(|arg| arg.chars().skip(1))
+        .collect()
+}
+
+fn attribute(command: Known, args: &[Word]) -> Option<Attribute> {
+    let letters = |sign: char| -> String {
+        args.iter()
+            .map(Word::text)
+            .filter(|arg| arg.starts_with(sign))
+            .flat_map(|arg| arg.chars().skip(1))
+            .collect()
+    };
+    let (added, removed) = (letters('-'), letters('+'));
+    match () {
+        () if matches!(command, Known::Integer | Known::Float) => Some(Attribute::Transformed),
+        () if added.contains(['i', 'E', 'F', 'l', 'u', 'L', 'R', 'Z', 'A', 'T']) => {
+            Some(Attribute::Transformed)
+        }
+        () if removed.contains('U') => Some(Attribute::Transformed),
+        () if command == Known::Readonly || added.contains('r') => Some(Attribute::Readonly),
+        () if added.contains('U') => Some(Attribute::Unique),
+        () => None,
     }
 }
 

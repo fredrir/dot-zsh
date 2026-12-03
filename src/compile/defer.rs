@@ -5,14 +5,14 @@
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 
-use crate::syntax::{Command, List};
+use crate::syntax::{Command, List, Word};
 use glob::Pattern;
 
-use super::ledger::{COMPS, Names, Namespace, Touch, Unit};
+use super::ledger::{self, ANY, COMPS, Names, Namespace, Touch, Unit};
 use super::rules::{BUNDLED_DEFER, Helper, bundled_queue};
 use super::{Compiler, Cx, Mode};
 use crate::config;
-use crate::diag::{Diagnostic, Error, Result};
+use crate::diag::{Diagnostic, Error, Result, Undeferred};
 use crate::integrations::autosuggest;
 use crate::syntax::edits::Edits;
 use crate::syntax::known::Known;
@@ -108,7 +108,7 @@ impl Compiler {
             return None;
         };
         let (reason, compinit) =
-            script::parse(&text).map_or((Some("compiled code does not parse"), false), |program| {
+            script::parse(&text).map_or((Some(Undeferred::Unparsed), false), |program| {
                 let reason =
                     hazard(&program.lists).or_else(|| scope_hazard(&names, &program.lists));
                 (reason, calls_compinit(&program.lists))
@@ -122,18 +122,13 @@ impl Compiler {
         Some(format!("{head}{text}{tail}"))
     }
 
-    pub(super) fn queue_source(
-        &mut self,
-        args: &[String],
-        rewrite: bool,
-        cx: &Cx,
-    ) -> Option<String> {
+    pub(super) fn queue_source(&mut self, args: &[Word], rewrite: bool, cx: &Cx) -> Option<String> {
         let [source, file] = args else {
             return None;
         };
         let top_level = cx.mode != Mode::Function && !self.progress.state.in_function();
         let open = !cx.scope.dead && cx.scope.loops == 0 && !cx.scope.deferral_suspended;
-        if Known::parse(source) != Some(Known::Source)
+        if Known::parse(source.text()) != Some(Known::Source)
             || !rewrite
             || cx.analysis
             || !top_level
@@ -150,7 +145,7 @@ impl Compiler {
         self.progress.queued.push(Queued {
             path,
             token: token.clone(),
-            original: format!("defer {source} {file}\n"),
+            original: format!("defer {} {}\n", source.text(), file.text()),
         });
         Some(token)
     }
@@ -238,13 +233,35 @@ impl Compiler {
         (completions + &head, tail)
     }
 
-    fn kept_in_place(&mut self, place: &Path, reason: &str) {
+    fn kept_in_place(&mut self, place: &Path, reason: Undeferred) {
+        if unknown_names(&reason) && self.progress.diagnostics.unknown_after() > 0 {
+            return;
+        }
         let own = self.inputs.owns(place);
         let diagnostic = Diagnostic::NotDeferred {
             place: place.to_path_buf(),
-            reason: reason.to_string(),
+            reason,
         };
         self.progress.diagnostics.push(diagnostic, own);
+    }
+
+    fn conflicts(&self, units: &[Unit], kept: &[bool], unit: &Unit) -> Vec<Undeferred> {
+        let later_units = units
+            .iter()
+            .zip(kept)
+            .filter(|(other, kept)| **kept && other.after > unit.after)
+            .flat_map(|(other, _)| other.names.touches());
+        let later_events = self.progress.ledger.events[unit.after..].iter().filter_map(
+            |(touch, key)| match touch {
+                Touch::Queued(compinit) if !kept[*compinit] => None,
+                Touch::Queued(_) => Some((Touch::Define, key)),
+                touch => Some((*touch, key)),
+            },
+        );
+        later_events
+            .chain(later_units)
+            .filter_map(|(touch, key)| unit.names.conflict(touch, key))
+            .collect()
     }
 
     pub(super) fn settle_deferral(&mut self, mut text: String) -> (String, usize) {
@@ -254,30 +271,17 @@ impl Compiler {
         while changed {
             changed = false;
             for (index, unit) in units.iter().enumerate() {
-                if kept[index] {
-                    continue;
-                }
-                let later_units = units
-                    .iter()
-                    .zip(&kept)
-                    .filter(|(other, kept)| **kept && other.after > unit.after)
-                    .flat_map(|(other, _)| other.names.touches());
-                let later_events =
-                    self.progress.ledger.events[unit.after..]
-                        .iter()
-                        .filter_map(|(touch, key)| match touch {
-                            Touch::Queued(compinit) if !kept[*compinit] => None,
-                            Touch::Queued(_) => Some((Touch::Define, key)),
-                            touch => Some((*touch, key)),
-                        });
-                let conflict = later_events
-                    .chain(later_units)
-                    .find_map(|(touch, key)| unit.names.conflict(touch, key));
-                if let Some(reason) = conflict {
-                    self.kept_in_place(&unit.place, &reason);
+                if !kept[index] && !self.conflicts(&units, &kept, unit).is_empty() {
                     kept[index] = true;
                     changed = true;
                 }
+            }
+        }
+        for (unit, _) in units.iter().zip(&kept).filter(|(_, kept)| **kept) {
+            let conflicts = self.conflicts(&units, &kept, unit);
+            let named = conflicts.iter().position(|reason| !unknown_names(reason));
+            if let Some(reason) = conflicts.get(named.unwrap_or(0)) {
+                self.kept_in_place(&unit.place, reason.clone());
             }
         }
         for (unit, kept) in units.iter().zip(&kept) {
@@ -308,15 +312,15 @@ impl Compiler {
         let lists = &script.program.lists;
         let Some(range) = window_lists(lists).filter(|range| calls_compinit(&lists[range.clone()]))
         else {
-            self.kept_in_place(origin, "compinit section not found");
+            self.kept_in_place(origin, Undeferred::NoCompinitSection);
             return None;
         };
         if walk::file_returns(&lists[range.clone()]) != Some(0) {
-            self.kept_in_place(origin, "return in the compinit section");
+            self.kept_in_place(origin, Undeferred::CompinitReturn);
             return None;
         }
         let Some(lines) = owned_lines(script, &range) else {
-            self.kept_in_place(origin, "compinit section shares lines");
+            self.kept_in_place(origin, Undeferred::CompinitSharesLines);
             return None;
         };
         Some(Window {
@@ -339,7 +343,7 @@ impl Compiler {
             Ok(program) => hazard(&program.lists)
                 .or_else(|| names_zero(&text))
                 .or_else(|| scope_hazard(&names, &program.lists)),
-            Err(_) => Some("compiled section does not parse"),
+            Err(_) => Some(Undeferred::SectionUnparsed),
         };
         if let Some(reason) = reason {
             self.kept_in_place(origin, reason);
@@ -352,11 +356,11 @@ impl Compiler {
     }
 }
 
-fn scope_hazard(names: &Names, lists: &[List]) -> Option<&'static str> {
+fn scope_hazard(names: &Names, lists: &[List]) -> Option<Undeferred> {
     if names.defines_var("precmd_functions") {
-        return Some("precmd hook");
+        return Some(Undeferred::PrecmdHook);
     }
-    (names.defines_var("fpath") && calls_compinit(lists)).then_some("fpath set with compinit")
+    (names.defines_var("fpath") && calls_compinit(lists)).then_some(Undeferred::FpathWithCompinit)
 }
 
 fn window_lists(lists: &[List]) -> Option<Range<usize>> {
@@ -364,11 +368,10 @@ fn window_lists(lists: &[List]) -> Option<Range<usize>> {
         matches!(walk::sole(list), Some(Command::Function(node))
             if node.names.iter().any(|name| name.text() == "_omz_source"))
     })?;
-    let start = lists[..end].iter().rposition(|list| {
-        walk::assigned(std::slice::from_ref(list))
-            .iter()
-            .any(|name| name == "ZSH_COMPDUMP")
-    })? + 1;
+    let start = lists[..end]
+        .iter()
+        .rposition(|list| ledger::assigns(std::slice::from_ref(list), "ZSH_COMPDUMP"))?
+        + 1;
     (start < end).then_some(start..end)
 }
 
@@ -394,7 +397,7 @@ fn owned_lines(script: &Script, range: &Range<usize>) -> Option<RangeInclusive<u
     Some(first?..=last?)
 }
 
-fn hazard(lists: &[List]) -> Option<&'static str> {
+fn hazard(lists: &[List]) -> Option<Undeferred> {
     let visits = walk::commands(lists);
     visits.into_iter().find_map(|(depth, visit)| {
         let Command::Simple(simple) = visit else {
@@ -409,27 +412,32 @@ fn hazard(lists: &[List]) -> Option<&'static str> {
             .collect();
         let named = args.iter().any(|arg| !arg.starts_with(['-', '+']));
         match Known::parse(name) {
-            Some(Known::Local) => Some("local outside a function"),
+            Some(Known::Local) => Some(Undeferred::Local),
             Some(
                 Known::Typeset | Known::Declare | Known::Readonly | Known::Integer | Known::Float,
-            ) if named && !flags.contains(['g', 'f', 'p']) => Some("declaration without -g"),
-            Some(Known::Trap) if named => Some("trap"),
-            Some(Known::Emulate) if flags.contains('L') => Some("local options"),
+            ) if named && !flags.contains(['g', 'f', 'p']) => Some(Undeferred::Declaration),
+            Some(Known::Trap) if named => Some(Undeferred::Trap),
+            Some(Known::Emulate) if flags.contains('L') => Some(Undeferred::LocalOptions),
             Some(Known::Setopt | Known::Unsetopt) if args.iter().any(|arg| local_option(arg)) => {
-                Some("local options")
+                Some(Undeferred::LocalOptions)
             }
-            Some(Known::Return) => Some("return"),
-            Some(Known::Break | Known::Continue) if depth == 0 => {
-                Some("loop control outside a loop")
-            }
+            Some(Known::Return) => Some(Undeferred::Return),
+            _ if walk::ends_shell(simple) => Some(Undeferred::EndsShell),
+            Some(Known::Break | Known::Continue) if depth == 0 => Some(Undeferred::LoopControl),
             _ => None,
         }
     })
 }
 
-fn names_zero(text: &str) -> Option<&'static str> {
+fn unknown_names(reason: &Undeferred) -> bool {
+    let any = |name: &str| name.split(' ').all(|part| part == ANY);
+    matches!(reason, Undeferred::ChangedLater { name, .. } if any(name))
+        || matches!(reason, Undeferred::SetAtRuntime { .. })
+}
+
+fn names_zero(text: &str) -> Option<Undeferred> {
     let scan = scan::scan(text);
-    (!scan.zero_refs.is_empty() || !scan.unsupported_zero.is_empty()).then_some("$0 reference")
+    (!scan.zero_refs.is_empty()).then_some(Undeferred::ZeroReference)
 }
 
 fn calls_compinit(lists: &[List]) -> bool {

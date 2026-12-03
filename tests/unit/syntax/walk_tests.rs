@@ -46,18 +46,6 @@ fn fingerprints_ignore_layout_and_comments() {
 }
 
 #[test]
-fn assigned_names_cover_declarations_and_loops() {
-    let names = assigned(
-        &parse("a=1 b+=(x)\nexport C=1 -x\nfor d in x; do typeset -g e; done")
-            .unwrap()
-            .lists,
-    );
-    for name in ["a", "b", "C", "d", "e"] {
-        assert!(names.contains(&name.to_string()), "{name} in {names:?}");
-    }
-}
-
-#[test]
 fn defined_names_skip_nested_and_anonymous_functions() {
     let program = parse("a() { b() { : } }\nif true; then function c { : }; fi\n() { : }").unwrap();
     assert_eq!(
@@ -179,6 +167,34 @@ fn top_level_text_leaves_out_function_bodies() {
 }
 
 #[test]
+fn anonymous_functions_run_where_they_stand() {
+    let text = top_level_text(&parse("() { print $LINENO } $funcstack").unwrap().lists);
+    assert!(text.contains("LINENO"), "{text}");
+    assert!(text.contains("$funcstack"), "{text}");
+    let first = |text: &str| parse(text).unwrap().lists.remove(0);
+    assert!(reads_status(&first("() { print $? }")));
+    assert!(reads_status(&first("() { : } $status")));
+}
+
+#[test]
+fn timed_commands_run_in_the_shell() {
+    let lists = parse("time source x").unwrap().lists;
+    assert!(runs(&lists, &["source"]));
+    assert_eq!(
+        sites("time return 1"),
+        Some(vec![(Some(0), Some("1".into()))])
+    );
+}
+
+#[test]
+fn returns_carry_the_span_a_rewrite_replaces() {
+    let text = "x=1\n[[ a ]] || builtin return 2 # done\n";
+    let found = returns(&parse(text).unwrap().lists).unwrap();
+    let spans: Vec<&str> = found.iter().map(|site| &text[site.range.clone()]).collect();
+    assert_eq!(spans, ["return 2"]);
+}
+
+#[test]
 fn replacements_reach_only_function_bodies() {
     let lists = parse("eval x\nf() { eval x; if true; then eval x; fi }")
         .unwrap()
@@ -212,7 +228,6 @@ fn precommand_modifiers_lead_to_the_command_they_run() {
     assert_eq!(first("command -v ls"), ["command", "-v", "ls"]);
     assert_eq!(first("exec zsh"), ["exec", "zsh"]);
     assert_eq!(first("'nocorrect' ls"), ["nocorrect", "ls"]);
-    assert!(assigned(&lists("noglob read -r line")).contains(&"line".to_string()));
     assert!(sets_options(&lists("builtin noglob setopt extendedglob")));
 }
 

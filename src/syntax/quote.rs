@@ -51,6 +51,30 @@ pub(crate) fn unquoted(word: &str) -> Option<String> {
     Some(out)
 }
 
+// a single-quoted string closed right before another opens: `rc_quotes` reads the pair as a quote
+pub(crate) fn rc_quoted(word: &str) -> bool {
+    let mut chars = word.chars().peekable();
+    let mut double = false;
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => {
+                chars.next();
+            }
+            '"' => double = !double,
+            '\'' if !double => loop {
+                match chars.next() {
+                    None => return false,
+                    Some('\'') if chars.peek() == Some(&'\'') => return true,
+                    Some('\'') => break,
+                    Some(_) => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
 pub(crate) fn is_plain(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'+' | b'@' | b',' | b':')

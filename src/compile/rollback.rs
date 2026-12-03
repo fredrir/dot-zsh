@@ -6,18 +6,19 @@ use super::constants::Constants;
 use super::defer::Queued;
 use super::ledger::{self, Ledger};
 use super::regenerate::Generated;
-use crate::diag::{self, Declined, Diagnostics, Redefinition};
+use crate::diag::{self, Declined, Diagnostics, Redefinition, Unexpanded};
 use crate::eval::alias;
 use crate::eval::state::State;
+use crate::syntax::Word;
 
 pub(super) struct Progress {
     pub state: State,
     pub ledger: Ledger,
     pub alias_exits: Vec<Vec<alias::Table>>,
-    pub alias_bodies: BTreeMap<String, Vec<Vec<String>>>,
+    pub alias_bodies: BTreeMap<String, Vec<Vec<Word>>>,
     pub origins: BTreeMap<String, String>,
     pub completions: Completions,
-    pub alias_notes: BTreeSet<(String, &'static str)>,
+    pub alias_notes: BTreeSet<(String, Unexpanded)>,
     pub constants: Constants,
     pub diagnostics: Diagnostics,
     pub redefined: Vec<Redefinition>,
@@ -35,14 +36,14 @@ pub(super) struct Effects {
     state: State,
     ledger: ledger::Mark,
     alias_exits: usize,
-    alias_bodies: BTreeMap<String, Vec<Vec<String>>>,
+    alias_bodies: BTreeMap<String, Vec<Vec<Word>>>,
     origins: BTreeMap<String, String>,
     completions: Completions,
 }
 
 pub(super) struct Mark {
     effects: Effects,
-    alias_notes: BTreeSet<(String, &'static str)>,
+    alias_notes: BTreeSet<(String, Unexpanded)>,
     constants: usize,
     diagnostics: diag::Mark,
     redefined: usize,
@@ -191,6 +192,9 @@ impl Progress {
 #[derive(Default)]
 pub(super) struct Sticky {
     pub emulation_changed: bool,
+    pub modules: BTreeMap<String, bool>,
+    pub calls: Vec<String>,
+    pub exit_traps: Vec<Vec<String>>,
     pub alias_seen: alias::Seen,
     pub regenerated: BTreeMap<PathBuf, String>,
 }

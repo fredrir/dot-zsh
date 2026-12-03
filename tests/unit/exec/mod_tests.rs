@@ -12,13 +12,14 @@ fn names(dir: &Path) -> Vec<String> {
 #[test]
 fn a_completion_is_staged_under_a_name_compinit_skips() {
     let dir = tempfile::tempdir().unwrap();
-    let staging = dir.path().join(format!("._gen.{}.tmp", std::process::id()));
-    std::fs::create_dir(&staging).unwrap();
-    let error = write_atomic(&dir.path().join("_gen"), "#compdef gen\n").unwrap_err();
+    let staged = staging(&dir.path().join("_gen"), ".tmp").unwrap();
+    let name = staged.path().file_name().unwrap().to_string_lossy();
     assert!(
-        matches!(&error, Error::Io { path, .. } if *path == staging),
-        "{error}"
+        name.starts_with("._gen.") && name.ends_with(".tmp"),
+        "{name}"
     );
+    drop(staged);
+    assert_eq!(names(dir.path()), Vec::<String>::new());
 }
 
 #[test]
@@ -30,4 +31,8 @@ fn a_failed_write_leaves_only_what_was_there() {
     assert_eq!(names(dir.path()), ["_gen"]);
     write_atomic(&dir.path().join("_other"), "#compdef other\n").unwrap();
     assert_eq!(names(dir.path()), ["_gen", "_other"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("_other")).unwrap(),
+        "#compdef other\n"
+    );
 }

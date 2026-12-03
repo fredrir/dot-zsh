@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use super::function_call;
+use super::{function_call, unfollowed};
 use crate::compile::{Compiler, Cx, HELPERS, Mode, Origin, unique};
 use crate::diag::Diagnostic;
 use crate::eval::expand::{self, Env, Var};
-use crate::syntax::script::Script;
-use crate::syntax::{Command, List, quote, walk};
+use crate::syntax::script::{self, Script};
+use crate::syntax::{Command, List, Word, quote, walk};
 
 const OMZ_SOURCE: u64 = 0x6f4a_075e_829d_c6e7;
 
@@ -63,7 +63,7 @@ impl Helper {
         }
     }
 
-    pub(super) fn folds(self) -> bool {
+    pub(in crate::compile) fn folds(self) -> bool {
         match self {
             Self::AddPath
             | Self::AddPluginPath
@@ -170,21 +170,21 @@ fn definitions(lists: &[List]) -> BTreeMap<String, u64> {
 
 pub(in crate::compile) fn cached_eval(
     compiler: &mut Compiler,
-    args: &[String],
+    args: &[Word],
     rewrite: bool,
     cx: &Cx,
 ) -> (Option<String>, bool) {
     if !compiler.helper_ok(Helper::CachedEval) {
-        return (None, false);
+        return unfollowed(compiler);
     }
     let Some(argv) = compiler.static_args(args).filter(|argv| argv.len() >= 2) else {
-        return (None, false);
+        return unfollowed(compiler);
     };
     let (name, command) = (&argv[0], &argv[1..]);
     match compiler.progress.state.command(&command[0]) {
-        Some(Some(_)) => {}
+        Some(Some(_)) if compiler.progress.state.exports_known() => {}
         Some(None) => return (rewrite.then(|| ":\n".to_string()), false),
-        None => return (None, false),
+        _ => return unfollowed(compiler),
     }
     let output = match compiler
         .folder
@@ -192,14 +192,14 @@ pub(in crate::compile) fn cached_eval(
     {
         Ok(Ok(output)) => output,
         Ok(Err(_)) => return (rewrite.then(|| ":\n".to_string()), false),
-        Err(_) => return (None, false),
+        Err(_) => return unfollowed(compiler),
     };
     let Ok(script) = Script::parse(output) else {
         compiler
             .progress
             .diagnostics
             .warn(Diagnostic::CachedEvalUnparsed(command.to_vec()));
-        return (None, false);
+        return unfollowed(compiler);
     };
     if rewrite
         && !cx.analysis
@@ -213,10 +213,14 @@ pub(in crate::compile) fn cached_eval(
     }
     let file = |dir: String| PathBuf::from(dir).join(format!("{name}.zsh"));
     let state = &compiler.progress.state;
-    let origin = expand::scalar(EVAL_CACHE, state).map(file);
-    let reported = origin
-        .clone()
-        .or_else(|| compiler.inputs.resolve(EVAL_CACHE, state).map(file));
+    let cache = script::word(EVAL_CACHE);
+    let origin = expand::arg(&cache, state).map(file);
+    let reported = origin.clone().or_else(|| {
+        compiler
+            .inputs
+            .resolve(&cache, state, expand::arg)
+            .map(file)
+    });
     let place = reported.clone().unwrap_or_else(|| PathBuf::from(name));
     let wanted = compiler.inputs.deferral().eval(name);
     let text = compiler.deferred(wanted, &place, cx, |compiler, cx| {
@@ -241,7 +245,7 @@ pub(in crate::compile) fn cached_eval(
 pub(in crate::compile) fn helper(
     compiler: &mut Compiler,
     helper: Helper,
-    args: &[String],
+    args: &[Word],
     rewrite: bool,
 ) -> (Option<String>, bool) {
     let result = if compiler.helper_ok(helper) {
@@ -310,9 +314,9 @@ fn plugins(compiler: &Compiler, specs: &[String]) -> Option<(Vec<String>, Vec<St
         _ => return None,
     };
     let zsh = match compiler.progress.state.var("ZSH") {
-        Var::Scalar(zsh) => Some(zsh).filter(|zsh| !zsh.is_empty()),
-        Var::Unset => None,
-        _ => return None,
+        Var::Scalar(zsh) => Some(Some(zsh).filter(|zsh| !zsh.is_empty())),
+        Var::Unset => Some(None),
+        _ => None,
     };
     let mut sources = Vec::new();
     let mut plugins = Vec::new();
@@ -336,6 +340,7 @@ fn plugins(compiler: &Compiler, specs: &[String]) -> Option<(Vec<String>, Vec<St
             }
         }
         if zsh
+            .as_ref()?
             .as_ref()
             .is_some_and(|zsh| Path::new(&format!("{zsh}/plugins/{name}")).is_dir())
         {
@@ -347,9 +352,11 @@ fn plugins(compiler: &Compiler, specs: &[String]) -> Option<(Vec<String>, Vec<St
 
 fn append_unique(compiler: &mut Compiler, name: &str, values: &[String]) -> Option<()> {
     let current = match compiler.progress.state.var(name) {
+        _ if values.is_empty() => return Some(()),
         Var::Array(current) => current,
+        Var::Scalar(current) => vec![current],
         Var::Unset => Vec::new(),
-        _ => return None,
+        Var::Unknown => return None,
     };
     let next = unique(current.into_iter().chain(values.iter().cloned()).collect());
     compiler.progress.state.set(name, Var::Array(next));

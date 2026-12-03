@@ -7,15 +7,19 @@ mod omz;
 
 use std::path::{Path, PathBuf};
 
-use crate::syntax::Simple;
+use crate::syntax::{Simple, Word};
 
 use super::{Compiler, Cx, Mode, Origin};
-use crate::diag::Declined;
-use crate::eval::expand::{self, Mode as Expand};
+use crate::diag::{Declined, Unknowable};
+use crate::eval::expand::{self, Env, Var};
+use crate::eval::options::Opt;
+use crate::eval::state::State;
 use crate::syntax::known::Known;
 use crate::syntax::quote;
 use crate::syntax::script::Script;
 use crate::syntax::walk;
+
+const RECURSION: usize = 8;
 
 pub(super) use generic::{Place, discards_stderr, eval, remove, source, substitute};
 pub(super) use helpers::{BUNDLED_DEFER, Helper, bundled_queue, cached_eval, helper};
@@ -46,6 +50,13 @@ impl Compiler {
                 Some(text)
             }
             Ok(_) => None,
+            Err(Declined::RcQuotes) => {
+                self.progress.rewind(mark);
+                self.left_to_runtime(inner.origin, Declined::RcQuotes);
+                self.lose("source", Unknowable::RcQuotes);
+                self.unknown_code();
+                None
+            }
             Err(reason) => {
                 self.progress.rewind(mark);
                 self.left_to_runtime(inner.origin, reason);
@@ -102,16 +113,19 @@ impl Compiler {
         rewrite: bool,
         cx: &Cx,
     ) -> Option<String> {
-        if cx.is_open(path) {
-            if let Ok(script) = self.read_sourced(path) {
-                self.forget(&script.program.lists);
-            }
+        self.ended_shell = false;
+        let opened = cx.opened(path);
+        if opened >= RECURSION {
+            self.lose("source", Unknowable::TooDeep);
+            self.unknown_code();
             return None;
         }
         let script = match self.read_sourced(path) {
             Ok(script) => script,
             Err(reason) => {
                 self.left_to_runtime(Some(path), reason);
+                self.lose("source", Unknowable::Unreadable);
+                self.unknown_code();
                 return None;
             }
         };
@@ -122,7 +136,7 @@ impl Compiler {
             source: path.to_str().map(Origin::File),
             ..cx.in_file(&open)
         };
-        self.inline(&script, file, rewrite, false)
+        self.inline(&script, file, rewrite && opened == 0, false)
     }
 
     fn read_sourced(&self, path: &Path) -> Result<Script, Declined> {
@@ -138,20 +152,90 @@ impl Compiler {
         self.inputs.ships(path) || path.is_file()
     }
 
-    pub(super) fn source_path(&self, word: &str) -> Option<PathBuf> {
+    pub(super) fn source_path(&self, word: &Word) -> Option<PathBuf> {
+        self.located(word, expand::arg)
+    }
+
+    fn located(&self, word: &Word, evaluate: Evaluate) -> Option<PathBuf> {
         let state = &self.progress.state;
-        let path = match expand::scalar(word, state) {
+        let path = match evaluate(word, state) {
             Some(path) => path,
             None => self
                 .inputs
-                .resolve(word, state)
+                .resolve(word, state, evaluate)
                 .filter(|path| self.inputs.ships(Path::new(path)))?,
         };
         path.starts_with('/').then(|| PathBuf::from(path))
     }
 
-    pub(super) fn shipped_test(&self, operator: &str, word: &str) -> Option<bool> {
-        self.source_path(word)
+    pub(super) fn shape_of(&self, word: &Word) -> Option<String> {
+        only_plain_expansions(word.text())
+            .then(|| expand::scalar(word, &Wild(&self.progress.state)))
+            .flatten()
+            .filter(|shape| shape.contains(WILD))
+    }
+
+    pub(super) fn source_any(&mut self, word: &Word, cx: &Cx) {
+        let Some(paths) = self.source_candidates(word) else {
+            self.unknown_code();
+            return;
+        };
+        let start = self.progress.state.clone();
+        let mut joined = start.clone();
+        let notes = self.progress.diagnostics.mark();
+        for path in paths {
+            self.progress.state = start.clone();
+            self.inline_file(&path, Mode::Plain, false, cx);
+            joined.merge(&self.progress.state);
+        }
+        self.progress.diagnostics.truncate(notes);
+        self.progress.state = joined;
+    }
+
+    pub(super) fn source_candidates(&self, word: &Word) -> Option<Vec<PathBuf>> {
+        if !only_plain_expansions(word.text()) {
+            return None;
+        }
+        let path = expand::scalar(word, &Wild(&self.progress.state))?;
+        let components: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
+        let mut dir = PathBuf::from("/");
+        for (index, component) in components.iter().enumerate() {
+            if !component.contains(WILD) {
+                dir.push(component);
+                continue;
+            }
+            let pattern = component
+                .split(WILD)
+                .map(glob::Pattern::escape)
+                .collect::<Vec<_>>()
+                .join("*");
+            let pattern = glob::Pattern::new(&pattern).ok()?;
+            if pattern.matches(".") || pattern.matches("..") {
+                return None;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                return Some(Vec::new());
+            };
+            let mut found = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !pattern.matches(&name.to_string_lossy()) {
+                    continue;
+                }
+                let path = entry.path();
+                if path.is_dir() {
+                    return None;
+                }
+                found.push(path);
+            }
+            let last = index + 1 == components.len();
+            return Some(if last { found } else { Vec::new() });
+        }
+        None
+    }
+
+    pub(super) fn shipped_test(&self, operator: &str, word: &Word) -> Option<bool> {
+        self.located(word, expand::scalar)
             .filter(|path| self.inputs.ships(path))?;
         match operator {
             "-e" | "-a" | "-f" | "-r" | "-w" => Some(true),
@@ -160,12 +244,61 @@ impl Compiler {
         }
     }
 
-    fn static_args(&self, args: &[String]) -> Option<Vec<String>> {
+    pub(super) fn static_args(&self, args: &[Word]) -> Option<Vec<String>> {
         args.iter()
-            .map(|arg| expand::words(arg, &self.progress.state, Expand::Args))
+            .map(|arg| expand::words(arg, &self.progress.state))
             .collect::<Option<Vec<_>>>()
             .map(|values| values.concat())
     }
+}
+
+type Evaluate = fn(&Word, &dyn Env) -> Option<String>;
+
+const WILD: char = '\u{1}';
+
+struct Wild<'a>(&'a State);
+
+impl Env for Wild<'_> {
+    fn var(&self, name: &str) -> Var {
+        match self.0.var(name) {
+            Var::Unknown => Var::Scalar(
+                self.0
+                    .shape(name)
+                    .map_or_else(|| WILD.to_string(), str::to_string),
+            ),
+            known => known,
+        }
+    }
+
+    fn option(&self, option: Opt) -> Option<bool> {
+        self.0.option(option)
+    }
+}
+
+fn only_plain_expansions(word: &str) -> bool {
+    fn named(rest: &str) -> (usize, &str) {
+        let after = rest.trim_start_matches(|c: char| c == '_' || c.is_ascii_alphanumeric());
+        (rest.len() - after.len(), after)
+    }
+    word.match_indices('$').all(|(at, _)| {
+        let rest = &word[at + 1..];
+        match rest.strip_prefix('{') {
+            Some(inner) => {
+                let (length, after) = named(inner);
+                length > 0
+                    && (after.starts_with('}') || after.starts_with(":-") || after.starts_with('-'))
+            }
+            None => {
+                let (length, after) = named(rest);
+                length > 0 && !after.starts_with([':', '['])
+            }
+        }
+    })
+}
+
+fn unfollowed(compiler: &mut Compiler) -> (Option<String>, bool) {
+    compiler.unknown_code();
+    (None, false)
 }
 
 fn function_call(body: &str, args: &[String]) -> String {

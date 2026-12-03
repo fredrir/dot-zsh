@@ -105,6 +105,39 @@ fn a_bundle_that_rewrites_function_bodies_matches_its_sources() {
 }
 
 #[test]
+fn line_hooks_the_startup_defines_run_the_same_through_the_defer_queue() {
+    let root = fixture();
+    append(
+        &root.path().join("zsh/utils.zsh"),
+        "zle-line-init() { : init }\nzle-line-finish() { : finish }\nzle -N zle-line-init\nzle -N zle-line-finish\n",
+    );
+    let built = dot_zsh(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let verified = dot_zsh(root.path(), &["verify"]);
+    assert_eq!(verified.stdout, "bundle matches sources\n", "{verified:?}");
+}
+
+#[test]
+fn a_cache_the_first_shell_fills_is_no_difference() {
+    let root = fixture();
+    append(
+        &root.path().join("zsh/rc.zsh"),
+        "mkdir -p $HOME/state\n\
+         if [[ -e $HOME/state/fore ]]; then alias fore=filled; else : >$HOME/state/fore; fi\n\
+         [[ -e $HOME/state/back ]] && alias back=filled\n\
+         { : >$HOME/state/back } &!\n",
+    );
+    append(
+        &root.path().join("zsh/late.zsh"),
+        "while [[ ! -e $HOME/state/back ]]; do sleep 0.01; done\n",
+    );
+    let built = dot_zsh(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let verified = dot_zsh(root.path(), &["verify"]);
+    assert_eq!(verified.stdout, "bundle matches sources\n", "{verified:?}");
+}
+
+#[test]
 fn an_alias_the_build_expands_in_a_function_matches() {
     let root = fixture();
     let rc = root.path().join("zsh/rc.zsh");
@@ -139,6 +172,33 @@ fn verify_starts_from_a_zdotdir_the_zshenv_sets_without_exporting_it() {
     };
     let built = run(&[]);
     assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let verified = run(&["verify"]);
+    assert!(verified.success(), "{verified:?}");
+    assert_eq!(verified.stdout, "bundle matches sources\n");
+}
+
+#[test]
+fn base_directories_from_the_login_environment_reach_both_shells() {
+    let home = tree_pairs(&[
+        (
+            ".zshrc",
+            "# dot-zsh: omit\nif [[ -z $DOT_ZSH_SKIP && -r ${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/zshrc.zsh ]]; then\n  source ${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/zshrc.zsh\n  return\nfi\nsource ${XDG_DATA_HOME:-$HOME/.local/share}/dot-zsh/helpers.zsh\ngreet() { print -r -- hello }\n",
+        ),
+        ("xdg/", ""),
+    ]);
+    let xdg = home.path().join("xdg");
+    let run = |args: &[&str]| {
+        Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
+            .args(args)
+            .home(home.path())
+            .env("XDG_CACHE_HOME", xdg.join("cache"))
+            .env("XDG_DATA_HOME", xdg.join("data"))
+            .env("PATH", "/usr/bin:/bin")
+            .run()
+    };
+    let built = run(&[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    assert!(xdg.join("cache/dot-zsh/zshrc.zsh").is_file());
     let verified = run(&["verify"]);
     assert!(verified.success(), "{verified:?}");
     assert_eq!(verified.stdout, "bundle matches sources\n");
@@ -362,7 +422,8 @@ fn completion_dumps_stay_in_the_scratch_dir() {
     let root = fixture();
     append(
         &root.path().join("zsh/rc.zsh"),
-        "autoload -Uz compinit\ncompinit\nZSH_COMPDUMP=${ZSH_COMPDUMP:-$HOME/.zcompdump-omz}\ncompinit -d $ZSH_COMPDUMP\n",
+        "autoload -Uz compinit\ncompinit\nZSH_COMPDUMP=${ZSH_COMPDUMP:-$HOME/.zcompdump-omz}\ncompinit -d $ZSH_COMPDUMP\n\
+         compinit -d $HOME/.zcompdump-own-$ZSH_VERSION\ncompinit -i -d $HOME/.zcompdump-own-$ZSH_VERSION\n",
     );
     let built = dot_zsh(root.path(), &[]);
     assert!(built.success(), "{built:?}");

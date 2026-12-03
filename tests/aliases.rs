@@ -189,12 +189,14 @@ fn a_statement_whose_alias_differs_between_paths_is_parsed_when_it_runs_or_repor
         "{built:?}"
     );
     let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
-    for runtime in [
-        "\\builtin eval '{ f_maybe() { maybe }\n} always",
-        "\\builtin eval '{ f_by_arg() { by_arg }\n} always",
-    ] {
-        assert!(bundle.contains(runtime), "{bundle}");
-    }
+    assert!(
+        bundle.contains("\\builtin eval '{ f_maybe() { maybe }\n} always"),
+        "{bundle}"
+    );
+    assert!(
+        bundle.contains("\nf_by_arg() { print -r -- ARG }\n"),
+        "{bundle}"
+    );
     assert!(
         bundle.contains("\nf_zero() { maybe; print -r -- $0 }"),
         "{bundle}"
@@ -382,6 +384,117 @@ fn aliases_set_by_a_function_defined_in_code_that_never_runs_stay_known() {
         assert!(built.success() && built.stderr.is_empty(), "{built:?}");
         let text = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
         assert!(text.contains("\nf_lx() { ls -x }"), "{text}");
+        assert_eq!(
+            shell(root.path(), true, None, DUMP),
+            shell(root.path(), false, None, DUMP)
+        );
+    }
+}
+
+#[test]
+fn code_after_a_file_that_ends_the_shell_never_runs_in_any_file() {
+    for (early, ends) in [
+        ("exit\n", true),
+        ("exec true\n", true),
+        ("exec 3>/dev/null\n", false),
+        ("coproc exit\n", false),
+        ("( exit )\n", false),
+    ] {
+        let root = paths_fixture(
+            "alias late='print -r -- LATE'\n",
+            "alias lx='ls -x'\nsource \"$CONF/nest.zsh\"\nf_lx() { lx }\n",
+        );
+        fs::write(
+            root.path().join("zsh/nest.zsh"),
+            "source \"$CONF/early.zsh\"\nalias lx='ls -1'\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("zsh/early.zsh"), early).unwrap();
+        let built = build(root.path());
+        let kept = built
+            .stderr
+            .lines()
+            .all(|line| line.ends_with("zsh/late.zsh: the shell may end later; not deferred"));
+        assert!(
+            built.success() && (built.stderr.is_empty() || (ends && kept)),
+            "{early}: {built:?}"
+        );
+        let text = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+        assert_eq!(!text.contains("f_lx() { ls -1 }"), ends, "{early}: {text}");
+        assert_eq!(
+            shell(root.path(), true, None, DUMP),
+            shell(root.path(), false, None, DUMP),
+            "{early}"
+        );
+    }
+}
+
+#[test]
+fn a_statement_in_an_unrolled_loop_is_reported_at_its_own_line() {
+    let root = paths_fixture(
+        "alias late='print -r -- LATE'\n",
+        "if (( RANDOM % 2 )); then alias maybe='print -r -- yes'; fi\nfor part in \"$CONF/late.zsh\"; do\n  source $part\n  maybe\ndone\n",
+    );
+    let built = build(root.path());
+    assert!(
+        built
+            .stderr
+            .contains("zsh/use.zsh:4: alias maybe: not known on every path; not expanded"),
+        "{built:?}"
+    );
+}
+
+#[test]
+fn quoted_alias_commands_in_a_function_change_aliases_when_it_is_called() {
+    for unalias in ["'unalias'", "\\unalias", "\"unalias\""] {
+        let use_file = format!(
+            "alias lx='ls -x'\ndrop() {{ alias other=x; {unalias} lx }}\ndrop\nf_lx() {{ lx }}\n"
+        );
+        let root = paths_fixture("alias late='print -r -- LATE'\n", &use_file);
+        let built = build(root.path());
+        assert!(built.success(), "{built:?}");
+        let text = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+        assert!(!text.contains("f_lx() { ls -x }"), "{unalias}: {text}");
+        assert_eq!(
+            shell(root.path(), true, None, DUMP),
+            shell(root.path(), false, None, DUMP)
+        );
+    }
+}
+
+#[test]
+fn an_alias_name_ends_at_the_first_equals_sign_after_quote_removal() {
+    for define in [
+        "alias 'lx=print -r -- a'=b\n",
+        "set_lx() { alias \"$1=print -r -- a\"=b }\nset_lx lx\n",
+        "time alias 'lx=print -r -- a'=b 2>/dev/null\n",
+        "alias \"lx=print -r -- $NOPE\"=b\n",
+    ] {
+        let use_file = format!("alias lx='ls -1'\n{define}f_lx() {{ lx }}\n");
+        let root = paths_fixture("alias late='print -r -- LATE'\n", &use_file);
+        let built = build(root.path());
+        assert!(built.success(), "{built:?}");
+        let text = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+        assert!(!text.contains("f_lx() { ls -1 }"), "{define}: {text}");
+        assert_eq!(
+            shell(root.path(), true, None, DUMP),
+            shell(root.path(), false, None, DUMP),
+            "{define}"
+        );
+    }
+}
+
+#[test]
+fn a_removed_function_no_longer_changes_aliases_when_called() {
+    for removal in ["unfunction drop", "unset -f drop"] {
+        let use_file = format!(
+            "alias lx='ls -x'\ndrop() {{ unalias lx }}\n{removal}\ndrop 2>/dev/null\nf_lx() {{ lx }}\n"
+        );
+        let root = paths_fixture("alias late='print -r -- LATE'\n", &use_file);
+        let built = build(root.path());
+        assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+        let text = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+        assert!(text.contains("\nf_lx() { ls -x }"), "{removal}: {text}");
         assert_eq!(
             shell(root.path(), true, None, DUMP),
             shell(root.path(), false, None, DUMP)
