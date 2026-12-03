@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::build::{self, Environment, Layout};
-use crate::diag::{Error, Result, ZshError};
+use crate::diag::{Action, Error, IoContext, Result, ZshError};
 use crate::emit::{compdump, wordcode};
 use crate::eval::state::State;
 use crate::exec::cache::Cache;
@@ -60,62 +60,124 @@ pub fn verify(config: Option<&Path>, direct: bool) -> Result<Verified> {
         .filter(|built| built.changed)
         .map(|built| built.path)
         .collect();
-    let before = stamps(&bundles);
     let user_dump = compdump::current(&zdotdir);
-    let scratch = tempfile::Builder::new()
-        .prefix("dot-zsh-verify.")
+    let kept = tempfile::Builder::new()
+        .prefix("dot-zsh-verify-kept.")
         .tempdir()
         .map_err(Error::Scratch)?;
-    let launch = Launch {
+    let (bundle_kept, sources_kept) = (kept.path().join("bundle"), kept.path().join("sources"));
+    for dir in [&bundle_kept, &sources_kept] {
+        std::fs::create_dir(dir).context(Action::Create, dir)?;
+        if let Some(user) = &user_dump {
+            shell::seed(user, dir)?;
+        }
+    }
+    let env = shell::environment(environment.vars(), &ambient, &passed);
+    let side = |kept| Launch {
         zsh: &zsh,
         startup_dir: &zdotdir,
         system_dir: &system_dir,
-        env: shell::environment(environment.vars(), &ambient, &passed),
+        env: env.clone(),
         compdump: user_dump.as_deref(),
+        kept: Some(kept),
     };
-    let sourced = bundles.first().filter(|_| direct).map(PathBuf::as_path);
-    let bundled = Startup::Bundle(&completions, sourced);
+    let sides = Sides {
+        bundle: side(&bundle_kept),
+        sources: side(&sources_kept),
+        bundled: Startup::Bundle(
+            &completions,
+            bundles.first().filter(|_| direct).map(PathBuf::as_path),
+        ),
+        scratch: tempfile::Builder::new()
+            .prefix("dot-zsh-verify.")
+            .tempdir()
+            .map_err(Error::Scratch)?,
+    };
     let expected = Expected {
         completions: completions.clone(),
         ignored,
     };
-    let dump = |startup: &Startup| {
-        shell::run(&launch, scratch.path(), startup, HOOK, shell::TIMEOUT).and_then(|dump| {
-            Dump::parse(&dump).map_err(|source| Error::Dump {
-                label: startup.label(),
-                source,
-            })
-        })
-    };
-    let compare = |bundle_first: bool| -> Result<Vec<Difference>> {
-        let (bundle, sources) = match bundle_first {
-            true => (dump(&bundled)?, dump(&Startup::Sources)?),
-            false => {
-                let sources = dump(&Startup::Sources)?;
-                (dump(&bundled)?, sources)
-            }
-        };
-        if stamps(&bundles) != before {
-            return Err(Error::ChangedWhileVerifying);
-        }
-        if !loaded(&bundle) {
-            return Err(Error::BundleNotLoaded);
-        }
-        if loaded(&sources) {
-            return Err(Error::BundleLoadedWhenSkipped);
-        }
-        Ok(compare::differences(&bundle, &sources, &expected))
-    };
-    let mut differences = compare(true)?;
-    if !differences.is_empty() {
-        let again = compare(false)?;
-        differences.retain(|found| {
-            again
-                .iter()
-                .any(|other| other.table == found.table && other.name == found.name)
-        });
-    }
+    let differences = sides.differences(&bundles, &expected)?;
     Ok(Verified { stale, differences })
+}
+
+struct Sides<'a> {
+    bundle: Launch<'a>,
+    sources: Launch<'a>,
+    bundled: Startup<'a>,
+    scratch: tempfile::TempDir,
+}
+
+impl Sides<'_> {
+    fn differences(&self, bundles: &[PathBuf], expected: &Expected) -> Result<Vec<Difference>> {
+        let before = stamps(bundles);
+        let compare = |bundle_first: bool| -> Result<Vec<Difference>> {
+            let (bundle, sources) = match bundle_first {
+                true => (
+                    self.settled(&self.bundle, &self.bundled)?,
+                    self.settled(&self.sources, &Startup::Sources)?,
+                ),
+                false => {
+                    let sources = self.settled(&self.sources, &Startup::Sources)?;
+                    (self.settled(&self.bundle, &self.bundled)?, sources)
+                }
+            };
+            if stamps(bundles) != before {
+                return Err(Error::ChangedWhileVerifying);
+            }
+            if !loaded(&bundle) {
+                return Err(Error::BundleNotLoaded);
+            }
+            if loaded(&sources) {
+                return Err(Error::BundleLoadedWhenSkipped);
+            }
+            Ok(compare::differences(&bundle, &sources, expected))
+        };
+        let mut differences = compare(true)?;
+        if !differences.is_empty() {
+            let again = compare(false)?;
+            differences.retain(|found| {
+                again
+                    .iter()
+                    .any(|other| other.table == found.table && other.name == found.name)
+            });
+        }
+        Ok(differences)
+    }
+
+    fn settled(&self, side: &Launch, startup: &Startup) -> Result<Dump> {
+        let kept = side.kept.map(written).transpose()?;
+        let first = self.dump(side, startup)?;
+        match side.kept.map(written).transpose()? == kept {
+            true => Ok(first),
+            false => self.dump(side, startup),
+        }
+    }
+
+    fn dump(&self, side: &Launch, startup: &Startup) -> Result<Dump> {
+        let dump = shell::run(side, self.scratch.path(), startup, HOOK, shell::TIMEOUT)?;
+        Dump::parse(&dump).map_err(|source| Error::Dump {
+            label: startup.label(),
+            source,
+        })
+    }
+}
+
+type Stamp = Option<(SystemTime, u64)>;
+
+fn stamp(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn written(dir: &Path) -> Result<Vec<(PathBuf, Stamp)>> {
+    Ok(shell::files(dir)?
+        .into_iter()
+        .map(|file| {
+            let stamp = stamp(&file);
+            (file, stamp)
+        })
+        .collect())
 }
 
 fn loaded(dump: &Dump) -> bool {
@@ -127,13 +189,10 @@ pub(crate) fn shell_path(environment: &Environment) -> Result<PathBuf, ZshError>
     probe::shell(environment.shell(), &search).ok_or(ZshError::NotFound)
 }
 
-fn stamps(bundles: &[PathBuf]) -> Vec<Option<(SystemTime, u64)>> {
+fn stamps(bundles: &[PathBuf]) -> Vec<Stamp> {
     bundles
         .iter()
         .flat_map(|bundle| [bundle.clone(), wordcode::path(bundle)])
-        .map(|path| {
-            let meta = std::fs::metadata(path).ok()?;
-            Some((meta.modified().ok()?, meta.len()))
-        })
+        .map(|path| stamp(&path))
         .collect()
 }

@@ -53,6 +53,7 @@ fn binding(
         system_dir: &plan.system_dir,
         env: plan.inherited.command(&plan.state()),
         compdump: None,
+        kept: None,
     };
     let output = &mut compiled.output;
     let code =

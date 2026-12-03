@@ -60,6 +60,7 @@ fn a_shell_blocked_on_its_terminal_is_killed_at_the_timeout() {
         startup_dir: home.path(),
         system_dir: home.path(),
         compdump: None,
+        kept: None,
         env: env(home.path()),
     };
     let error = run(
@@ -94,6 +95,7 @@ fn background_jobs_end_with_their_shell() {
         startup_dir: home.path(),
         system_dir: home.path(),
         compdump: None,
+        kept: None,
         env: env(home.path()),
     };
     let hook = "while [[ ! -s $HOME/job.pid || ! -s $HOME/bg.pid ]]; do sleep 0.05; done\n\
@@ -127,6 +129,7 @@ fn a_daemon_that_leaves_the_session_ends_with_its_shell() {
         startup_dir: home.path(),
         system_dir: home.path(),
         compdump: None,
+        kept: None,
         env: env(home.path()),
     };
     let hook = "while [[ ! -s $HOME/daemon.pid ]]; do sleep 0.05; done\n\
@@ -148,6 +151,7 @@ fn errors_preparing_the_startup_files_name_the_shell() {
         startup_dir: scratch.path(),
         system_dir: scratch.path(),
         compdump: None,
+        kept: None,
         env: Vars::new(),
     };
     let error = run(&launch, scratch.path(), &Startup::Sources, "", TIMEOUT).unwrap_err();
@@ -188,6 +192,7 @@ fn each_startup_file_sees_the_zdotdir_of_a_login_shell() {
         startup_dir: &zdotdir,
         system_dir: &system,
         compdump: None,
+        kept: None,
         env: env(home.path()),
     };
     let log = home.path().join("log");
@@ -243,6 +248,7 @@ fn compinit_dumps_into_scratch_and_keeps_the_dump_path_it_was_given() {
         startup_dir: home.path(),
         system_dir: home.path(),
         compdump: None,
+        kept: None,
         env: env(home.path()),
     };
     let hook = "print -r -- \"$plain $_comp_dumpfile\" >| @DUMP@\nbuiltin kill -KILL $$\n";

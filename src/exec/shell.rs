@@ -31,6 +31,8 @@ const MARKER: &str = "__dzv_session";
 
 const COMPDUMP_COPY: &str = ".zcompdump";
 
+const STARTUP_FILES: [&str; 4] = [".zshenv", ".zprofile", ".zshrc", ".zlogin"];
+
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 const COMPDUMP: &str = "__dzv_compdump() {\n\
@@ -86,6 +88,7 @@ pub(crate) struct Launch<'a> {
     pub system_dir: &'a Path,
     pub env: Vars,
     pub compdump: Option<&'a Path>,
+    pub kept: Option<&'a Path>,
 }
 
 pub(crate) fn run(
@@ -148,6 +151,12 @@ pub(crate) fn run(
     let status = shell
         .end()
         .map_err(|source| Error::Wait { label, source })?;
+    if let Some(kept) = launch.kept {
+        keep(&zdotdir, kept).map_err(|source| Error::Prepare {
+            label,
+            source: Box::new(source),
+        })?;
+    }
     match std::fs::read(scratch.join("dump")) {
         Ok(dump) if !dump.is_empty() => Ok(dump),
         _ => Err(Error::NoDump { label, status }),
@@ -174,8 +183,10 @@ fn prepare(launch: &Launch, scratch: &Path, startup: &Startup, hook_text: &str) 
     }
     std::fs::create_dir_all(&zdotdir).context(Action::Create, &zdotdir)?;
     let copy = zdotdir.join(COMPDUMP_COPY);
-    if let Some(user) = launch.compdump {
-        seed(user, &copy)?;
+    if let Some(kept) = launch.kept {
+        for file in files(kept)? {
+            copy_file(&file, &zdotdir.join(file.file_name().unwrap_or_default()))?;
+        }
     }
     let word = |path: &Path| quote::word(&path.to_string_lossy());
     let completions = match startup {
@@ -202,22 +213,53 @@ fn prepare(launch: &Launch, scratch: &Path, startup: &Startup, hook_text: &str) 
     Ok(zdotdir)
 }
 
-fn seed(dump: &Path, copy: &Path) -> Result<()> {
+pub(crate) fn seed(dump: &Path, kept: &Path) -> Result<()> {
+    let copy = kept.join(COMPDUMP_COPY);
     let pairs = [
-        (dump.to_path_buf(), copy.to_path_buf()),
-        (compdump::stamp(dump), compdump::stamp(copy)),
-        (compdump::wordcode(dump), compdump::wordcode(copy)),
+        (dump.to_path_buf(), copy.clone()),
+        (compdump::stamp(dump), compdump::stamp(&copy)),
+        (compdump::wordcode(dump), compdump::wordcode(&copy)),
     ];
-    for (from, to) in pairs {
-        let Ok(modified) = std::fs::metadata(&from).and_then(|meta| meta.modified()) else {
-            continue;
-        };
-        std::fs::copy(&from, &to).context(Action::Read, &from)?;
-        std::fs::File::open(&to)
-            .and_then(|file| file.set_modified(modified))
-            .context(Action::Touch, &to)?;
+    for (from, to) in pairs.iter().filter(|(from, _)| from.is_file()) {
+        copy_file(from, to)?;
     }
     Ok(())
+}
+
+pub(crate) fn files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .context(Action::Read, dir)?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+fn keep(zdotdir: &Path, kept: &Path) -> Result<()> {
+    for file in files(kept)? {
+        std::fs::remove_file(&file).context(Action::Remove, &file)?;
+    }
+    let written = files(zdotdir)?.into_iter().filter(|file| {
+        !STARTUP_FILES
+            .iter()
+            .any(|name| file.file_name() == Some(OsStr::new(name)))
+    });
+    for file in written {
+        copy_file(&file, &kept.join(file.file_name().unwrap_or_default()))?;
+    }
+    Ok(())
+}
+
+fn copy_file(from: &Path, to: &Path) -> Result<()> {
+    let modified = std::fs::metadata(from)
+        .and_then(|meta| meta.modified())
+        .context(Action::Read, from)?;
+    std::fs::copy(from, to).context(Action::Read, from)?;
+    std::fs::File::open(to)
+        .and_then(|file| file.set_modified(modified))
+        .context(Action::Touch, to)
 }
 
 fn startup_files(

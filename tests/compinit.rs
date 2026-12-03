@@ -116,8 +116,7 @@ fn startup(root: &Path, bundle: bool) -> (String, usize) {
     (ran.stdout.trim().to_string(), audits)
 }
 
-#[test]
-fn verify_starts_from_a_copy_of_the_users_current_dump_and_reports_its_path() {
+fn verifiable(omz_edit: impl Fn(String) -> String) -> tempfile::TempDir {
     let root = fixture();
     let omz = root.path().join("zsh/omz.zsh");
     let text = fs::read_to_string(&omz)
@@ -130,50 +129,58 @@ fn verify_starts_from_a_copy_of_the_users_current_dump_and_reports_its_path() {
             "ZSH_COMPDUMP=\"$HOME/.zcompdump-test\"",
             "[[ -z $ZSH_COMPDUMP ]] && ZSH_COMPDUMP=\"$HOME/.zcompdump-test\"",
         );
-    fs::write(&omz, text).unwrap();
+    fs::write(&omz, omz_edit(text)).unwrap();
     let rc = root.path().join("zsh/rc.zsh");
     let text = fs::read_to_string(&rc)
         .unwrap()
         .replace("[[ -z $NO_BUNDLE &&", "[[ -z $NO_BUNDLE$DOT_ZSH_SKIP &&");
     fs::write(&rc, text).unwrap();
     fs::write(root.path().join(".zshrc"), "source $HOME/zsh/rc.zsh\n").unwrap();
-    let run = |args: &[&str]| {
-        Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
-            .arg("--config")
-            .arg(root.path().join("config.toml"))
-            .args(args)
-            .home(root.path())
-            .env("PATH", "/usr/bin:/bin")
-            .run()
-    };
-    assert!(run(&[]).success());
-    startup(root.path(), true);
-    let files = [
+    root
+}
+
+fn dot_zsh(root: &Path, args: &[&str]) -> Ran {
+    Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
+        .arg("--config")
+        .arg(root.join("config.toml"))
+        .args(args)
+        .home(root)
+        .env("PATH", "/usr/bin:/bin")
+        .run()
+}
+
+fn user_dump(root: &Path) -> [(usize, Option<u8>, std::time::SystemTime); 3] {
+    [
         ".zcompdump-test",
         ".zcompdump-test.fpath",
         ".zcompdump-test.zwc",
-    ];
-    let state = || {
-        files.map(|file| {
-            let path = root.path().join(file);
-            let bytes = fs::read(&path).unwrap();
-            let modified = fs::metadata(&path).unwrap().modified().unwrap();
-            (bytes.len(), bytes.last().copied(), modified)
-        })
-    };
-    let before = state();
-    let verified = run(&["verify", "--json"]);
-    assert_eq!(
-        verified.stdout, "{\"stale\":[],\"differences\":[]}\n",
-        "{verified:?}"
-    );
-    assert_eq!(state(), before);
+    ]
+    .map(|file| {
+        let path = root.join(file);
+        let bytes = fs::read(&path).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        (bytes.len(), bytes.last().copied(), modified)
+    })
+}
 
+const MATCHES: &str = "{\"stale\":[],\"differences\":[]}\n";
+
+#[test]
+fn verify_starts_from_a_copy_of_the_users_current_dump_and_reports_its_path() {
+    let root = verifiable(|text| text);
+    assert!(dot_zsh(root.path(), &[]).success());
+    startup(root.path(), true);
+    let before = user_dump(root.path());
+    let verified = dot_zsh(root.path(), &["verify", "--json"]);
+    assert_eq!(verified.stdout, MATCHES, "{verified:?}");
+    assert_eq!(user_dump(root.path()), before);
+
+    let rc = root.path().join("zsh/rc.zsh");
     let text =
         fs::read_to_string(&rc).unwrap() + "[[ -n $DOT_ZSH_SKIP ]] && ZSH_COMPDUMP+=.sources\n";
     fs::write(&rc, text).unwrap();
-    assert!(run(&[]).success());
-    let verified = run(&["verify", "--json"]);
+    assert!(dot_zsh(root.path(), &[]).success());
+    let verified = dot_zsh(root.path(), &["verify", "--json"]);
     let report: serde_json::Value = serde_json::from_str(&verified.stdout)
         .unwrap_or_else(|error| panic!("{error}: {verified:?}"));
     let difference = &report["differences"][0];
@@ -183,7 +190,54 @@ fn verify_starts_from_a_copy_of_the_users_current_dump_and_reports_its_path() {
         root.path().join(".zcompdump-test").to_str().unwrap(),
         "{report}"
     );
-    assert_eq!(state(), before);
+    assert_eq!(user_dump(root.path()), before);
+}
+
+#[test]
+fn each_side_is_compared_on_the_dump_it_settles_itself() {
+    let root = verifiable(|text| {
+        text.replace(
+            "zcompdump_fpath=",
+            "[[ -z $DOT_ZSH_SKIP ]] && fpath=(\"$HOME/.cache/build/zshrc.completions\" $fpath)\nzcompdump_fpath=",
+        )
+    });
+    assert!(dot_zsh(root.path(), &[]).success());
+    fs::create_dir_all(root.path().join(".cache/build/zshrc.completions")).unwrap();
+    let verified = dot_zsh(root.path(), &["verify", "--json"]);
+    assert_eq!(verified.stdout, MATCHES, "{verified:?}");
+
+    startup(root.path(), true);
+    let before = user_dump(root.path());
+    let verified = dot_zsh(root.path(), &["verify", "--json"]);
+    assert_eq!(verified.stdout, MATCHES, "{verified:?}");
+    assert_eq!(user_dump(root.path()), before);
+}
+
+#[test]
+fn what_only_a_full_compinit_leaves_on_a_settled_dump_is_reported() {
+    let root = verifiable(|text| {
+        text.replace(
+            "autoload -U compaudit compinit zrecompile\n",
+            "autoload -U compaudit compinit zrecompile\nautoload +X compaudit\nfunctions -c compaudit _audit\ncompaudit() { typeset -g audited=1; _audit \"$@\" }\n",
+        )
+    });
+    assert!(dot_zsh(root.path(), &[]).success());
+    let audited = |verified: Ran| {
+        let report: serde_json::Value = serde_json::from_str(&verified.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {verified:?}"));
+        assert_eq!(
+            report["differences"].as_array().unwrap().len(),
+            1,
+            "{report}"
+        );
+        let difference = &report["differences"][0];
+        assert_eq!(difference["name"], "audited", "{report}");
+        assert_eq!(difference["bundle"], serde_json::Value::Null, "{report}");
+        assert_eq!(difference["sources"], "1", "{report}");
+    };
+    audited(dot_zsh(root.path(), &["verify", "--json"]));
+    startup(root.path(), true);
+    audited(dot_zsh(root.path(), &["verify", "--json"]));
 }
 
 #[test]

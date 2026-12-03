@@ -458,14 +458,14 @@ Left to the plugin when:
 
 | Run | Behavior |
 | --- | --- |
-| Shells | `-zsh` on a pty, bundle then sources (`DOT_ZSH_SKIP=1`); when they differ, sources then bundle again, and a difference is reported only when both runs show it. |
+| Shells | `-zsh` on a pty, bundle then sources (`DOT_ZSH_SKIP=1`); when they differ, sources then bundle again, and a difference is reported only when both runs show it. Each side keeps the files its shells write to the scratch `ZDOTDIR`, such as completion dumps, for the whole `verify`; a side whose shell changed them starts once more, so each side is compared as a second start of that side finds them. |
 | `--direct` | The bundle shell sources the first target's bundle in place of `.zshrc`. |
 | `ZDOTDIR`, cwd | Scratch dir whose startup files source `~/.zshenv` if it exists, else `${ZDOTDIR:-$HOME}/.zshenv`, then the global `zprofile`, `zshrc`, `zlogin` from `[system].dir` and `.zprofile`, `.zshrc`, `.zlogin` from `${ZDOTDIR:-$HOME}`, as zsh reads them; the dump hook after `.zshrc`. |
 | `$ZDOTDIR` | What a login shell has while each of those files runs and after: unset at first, unless `ZDOTDIR` names a directory other than `$HOME` and `~/.zshenv` does not exist; then what the files set. The scratch dir only while `/etc/zshenv` runs. |
 | Environment | What build commands see of the caller (see `ambient`), its `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `LC_TERMINAL`, `LC_TERMINAL_VERSION`, session variables (`DISPLAY`, `SSH_*`, ...), and `[verify].env`; `PATH=/usr/bin:/bin:/usr/sbin:/sbin`; `ZSH_COMPDUMP` in the scratch dir. |
 | Dump | At the first prompt once `_defer_queue` and `_dot_zsh_defer_queue` are empty; then `kill -KILL` for the shell, every process left in its session, and every process that carries its `__dzv_session` variable. A process that leaves the session without that variable in an environment dot-zsh can read, as for Apple's own programs on macOS, outlives the shell. |
 | Compared | Options, aliases (all kinds), functions, widgets, key bindings per keymap, keymaps, zstyles, named dirs, modules, disabled names, math functions, traps, global parameters and their types. |
-| Not written | History (`HISTFILE` scratch after `.zshrc`), bundle, wordcode, the completion dump (`compinit` dumps to the scratch dir whatever `-d` names, `_comp_dumpfile` as given; `ZSH_COMPDUMP` starts in the scratch dir, at a copy of the dump the newest `.zcompdump*.fpath` stamp in `$ZDOTDIR` names, and is compared as that dump's path), zoxide data (`_ZO_DATA_DIR` scratch); startup's own cache refreshes still run, and code that writes a dump itself at a path other than `$ZSH_COMPDUMP` writes there. |
+| Not written | History (`HISTFILE` scratch after `.zshrc`), bundle, wordcode, the completion dump (`compinit` dumps to the scratch dir whatever `-d` names, `_comp_dumpfile` as given; `ZSH_COMPDUMP` is in the scratch dir, where each side starts from a copy of the dump the newest `.zcompdump*.fpath` stamp in `$ZDOTDIR` names, and is compared as that dump's path), zoxide data (`_ZO_DATA_DIR` scratch); startup's own cache refreshes still run, and code that writes a dump itself at a path other than `$ZSH_COMPDUMP` writes there. |
 
 Stops and warnings:
 
