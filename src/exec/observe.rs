@@ -8,24 +8,31 @@
 //!
 //! The functions here stand in for the ones in `std::fs` that read; clippy
 //! turns the direct ones away (`clippy.toml`), so nothing is read unrecorded.
+//!
+//! A record is one thread's. A thread the build starts beside it says that
+//! what it reads is its own (`aside`); a read on a thread that neither
+//! records nor said so, while another records, is one no record holds, and
+//! the record being made is volatile for it.
 
 #![allow(
     clippy::disallowed_methods,
     reason = "the one place that asks the file system"
 )]
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
-use glob::{GlobResult, MatchOptions, Pattern, PatternError};
+use glob::Pattern;
 use nix::unistd::AccessFlags;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -45,7 +52,6 @@ pub(crate) enum Question {
     Head(PathBuf, u64),
     Real(PathBuf),
     Names(PathBuf, String),
-    Glob(String, [bool; 3]),
     Cwd,
     Variable(String),
     Login,
@@ -99,39 +105,79 @@ struct Record {
 
 thread_local! {
     static RECORD: RefCell<Option<Record>> = const { RefCell::new(None) };
+    // how deep a thread that makes no record is in reads it said are its own
+    static APART: Cell<usize> = const { Cell::new(0) };
+    // the names in each directory a record has listed since anything could
+    // last change one: a compile asks for one name of a directory many times
+    static LISTED: RefCell<BTreeMap<PathBuf, Rc<Listing>>> = const { RefCell::new(BTreeMap::new()) };
 }
+
+// a directory's names as the file system lists them, and for finding one
+struct Listing {
+    names: Vec<OsString>,
+    named: BTreeSet<OsString>,
+}
+
+// the records being made, on any thread
+static RECORDING: AtomicUsize = AtomicUsize::new(0);
+
+// a thread that neither records nor said its reads are its own read
+// something while a record was being made
+static STRAYED: AtomicBool = AtomicBool::new(false);
 
 // a record begun inside another takes its questions from it
 struct Outer(Option<Record>);
 
 impl Drop for Outer {
     fn drop(&mut self) {
+        RECORDING.fetch_sub(1, Ordering::Relaxed);
         RECORD.set(self.0.take());
         volatile();
     }
 }
 
-struct Aside;
+// whether the reads set aside were a record's, or a thread's that makes none
+struct Aside(bool);
 
 impl Drop for Aside {
     fn drop(&mut self) {
-        with(|record| record.aside = record.aside.saturating_sub(1));
+        match self.0 {
+            true => with(|record| record.aside = record.aside.saturating_sub(1)),
+            false => APART.set(APART.get().saturating_sub(1)),
+        }
+        disturbed();
     }
 }
 
+/// What was read of directories may no longer hold: the build wrote, or a
+/// command it started has run.
+pub(crate) fn disturbed() {
+    LISTED.with_borrow_mut(BTreeMap::clear);
+}
+
 fn with(change: impl FnOnce(&mut Record)) {
-    RECORD.with_borrow_mut(|record| {
-        if let Some(record) = record {
-            change(record);
-        }
+    RECORD.with_borrow_mut(|record| match record {
+        Some(record) => change(record),
+        None => strayed(),
     });
+}
+
+// what a record would have held was done where none is made
+fn strayed() {
+    if APART.get() == 0 && RECORDING.load(Ordering::Relaxed) > 0 {
+        STRAYED.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Runs `run`, and returns with it every question it asked.
 pub(crate) fn record<T>(run: impl FnOnce() -> T) -> (T, Trace) {
     let _outer = Outer(RECORD.replace(Some(Record::default())));
+    RECORDING.fetch_add(1, Ordering::Relaxed);
+    disturbed();
     let value = run();
-    let trace = RECORD.take().map(|record| record.trace).unwrap_or_default();
+    disturbed();
+    let mut trace = RECORD.take().map(|record| record.trace).unwrap_or_default();
+    trace.volatile |= STRAYED.swap(false, Ordering::Relaxed);
     (value, trace)
 }
 
@@ -147,10 +193,20 @@ pub(crate) fn attempt<T>(run: impl FnOnce() -> Option<T>) -> Option<T> {
 }
 
 /// Runs `run` unrecorded: what it reads is its own, as a kept command's
-/// scratch files are, or is about to be written over.
+/// scratch files are, or is about to be written over. A thread started
+/// beside a build runs all it does this way.
 pub(crate) fn aside<T>(run: impl FnOnce() -> T) -> T {
-    with(|record| record.aside += 1);
-    let _aside = Aside;
+    let recorded = RECORD.with_borrow_mut(|record| match record {
+        Some(record) => {
+            record.aside += 1;
+            true
+        }
+        None => {
+            APART.set(APART.get() + 1);
+            false
+        }
+    });
+    let _aside = Aside(recorded);
     run()
 }
 
@@ -165,6 +221,7 @@ pub(crate) fn told(question: Question, digest: u64) {
 
 /// `path` now holds `bytes`, written by the build that asked for its content.
 pub(crate) fn wrote(path: &Path, bytes: &[u8]) {
+    disturbed();
     let digest = content_digest(&Ok(bytes));
     with(|record| {
         record
@@ -200,7 +257,6 @@ fn answer(question: &Question) -> Option<u64> {
         Question::Head(path, limit) => head_seen(path, *limit).1,
         Question::Real(path) => real_seen(path).1,
         Question::Names(dir, pattern) => names_seen(dir, pattern).1,
-        Question::Glob(pattern, options) => glob_seen(pattern, match_options(*options)).1,
         Question::Cwd => cwd_seen().1,
         Question::Variable(_) | Question::Login | Question::Host => return None,
     })
@@ -247,7 +303,8 @@ fn dir_seen(path: &Path) -> (bool, u64) {
     flag(path.is_dir())
 }
 
-/// Whether `path` is a regular file with an execute bit set.
+/// Whether `path` is a regular file this user may run, as zsh asks it of a
+/// command: an execute bit that is another user's does not count.
 pub(crate) fn is_executable(path: &Path) -> bool {
     let (found, digest) = executable_seen(path);
     note(|| Question::Executable(path.to_path_buf()), digest);
@@ -255,10 +312,8 @@ pub(crate) fn is_executable(path: &Path) -> bool {
 }
 
 fn executable_seen(path: &Path) -> (bool, u64) {
-    flag(
-        fs::metadata(path)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0),
-    )
+    let regular = fs::metadata(path).is_ok_and(|meta| meta.is_file());
+    flag(regular && nix::unistd::access(path, AccessFlags::X_OK).is_ok())
 }
 
 /// Whether `path` opens for reading as a regular file.
@@ -498,12 +553,59 @@ pub(crate) fn read_dir_named(dir: &Path, prefix: &str) -> io::Result<Entries> {
 /// The entries of `dir` whose names `pattern` matches, in the order the file
 /// system lists them; the others are no part of the answer.
 pub(crate) fn read_dir_matching(dir: &Path, pattern: &str) -> io::Result<Entries> {
-    let (entries, digest) = names_seen(dir, pattern);
+    let (entries, digest) = names_listed(dir, pattern);
     note(
         || Question::Names(dir.to_path_buf(), pattern.to_string()),
         digest,
     );
     entries.map(Vec::into_iter)
+}
+
+// `names_seen` for a record being made: from the listing it has of `dir`,
+// or from one read whole now and kept
+fn names_listed(dir: &Path, pattern: &str) -> (io::Result<Vec<io::Result<Entry>>>, u64) {
+    let recorded =
+        RECORD.with_borrow(|record| record.as_ref().is_some_and(|record| record.aside == 0));
+    let kept = || LISTED.with_borrow(|listed| listed.get(dir).cloned());
+    let Some(listing) = recorded.then(|| kept().or_else(|| listing(dir))).flatten() else {
+        return names_seen(dir, pattern);
+    };
+    let entry = |name: &OsString| Entry {
+        dir: dir.to_path_buf(),
+        name: name.clone(),
+    };
+    let found: Vec<Entry> = match pattern.contains(['*', '?', '[', ']']) {
+        false => listing
+            .named
+            .get(OsStr::new(pattern))
+            .map(entry)
+            .into_iter()
+            .collect(),
+        true => {
+            let pattern = Pattern::new(pattern).ok();
+            let wanted = |name: &&OsString| {
+                let matches = |pattern: &Pattern| pattern.matches(&name.to_string_lossy());
+                pattern.as_ref().is_none_or(matches)
+            };
+            listing.names.iter().filter(wanted).map(entry).collect()
+        }
+    };
+    let digest = found.iter().fold(Digest::new(b'n'), |digest, entry| {
+        digest.bytes(entry.name.as_bytes())
+    });
+    (Ok(found.into_iter().map(Ok).collect()), digest.finish())
+}
+
+// every name in `dir`, kept for the record being made; none when any of it could not be read
+fn listing(dir: &Path) -> Option<Rc<Listing>> {
+    let names = fs::read_dir(dir)
+        .ok()?
+        .map(|entry| entry.map(|entry| entry.file_name()));
+    let names = names.collect::<io::Result<Vec<OsString>>>().ok()?;
+    let named = names.iter().cloned().collect();
+    let listing = Rc::new(Listing { names, named });
+    LISTED.with_borrow_mut(|listed| listed.insert(dir.to_path_buf(), Rc::clone(&listing)));
+    Some(listing)
 }
 
 fn names_seen(dir: &Path, pattern: &str) -> (io::Result<Vec<io::Result<Entry>>>, u64) {
@@ -535,45 +637,6 @@ fn names_seen(dir: &Path, pattern: &str) -> (io::Result<Vec<io::Result<Entry>>>,
         Err(error) => failure(error),
     };
     (listed, digest)
-}
-
-pub(crate) fn glob_with(
-    pattern: &str,
-    options: MatchOptions,
-) -> Result<std::vec::IntoIter<GlobResult>, PatternError> {
-    let (matches, digest) = glob_seen(pattern, options);
-    let asked = [
-        options.case_sensitive,
-        options.require_literal_separator,
-        options.require_literal_leading_dot,
-    ];
-    note(|| Question::Glob(pattern.to_string(), asked), digest);
-    matches.map(Vec::into_iter)
-}
-
-fn match_options(asked: [bool; 3]) -> MatchOptions {
-    MatchOptions {
-        case_sensitive: asked[0],
-        require_literal_separator: asked[1],
-        require_literal_leading_dot: asked[2],
-    }
-}
-
-fn glob_seen(pattern: &str, options: MatchOptions) -> (Result<Vec<GlobResult>, PatternError>, u64) {
-    let matches = glob::glob_with(pattern, options).map(Iterator::collect::<Vec<_>>);
-    let digest = match &matches {
-        Ok(matches) => matches
-            .iter()
-            .fold(Digest::new(b'g'), |digest, found| match found {
-                Ok(path) => digest.bytes(path.as_os_str().as_bytes()),
-                Err(error) => digest
-                    .bytes(error.path().as_os_str().as_bytes())
-                    .number(failure(error.error())),
-            })
-            .finish(),
-        Err(_) => 0,
-    };
-    (matches, digest)
 }
 
 /// The clock: a build that reads it is not one a later build repeats.

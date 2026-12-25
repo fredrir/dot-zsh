@@ -163,7 +163,7 @@ impl Sides<'_> {
         let writes = self.apart || unseeded;
         std::thread::scope(|scope| {
             if writes {
-                scope.spawn(|| warm(&self.sources, &Startup::Sources));
+                scope.spawn(|| observe::aside(|| warm(&self.sources, &Startup::Sources)));
             }
             self.settled(&self.bundle, &self.bundled)
         })

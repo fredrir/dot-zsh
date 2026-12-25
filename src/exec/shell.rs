@@ -159,6 +159,7 @@ pub(crate) fn run(
     let status = shell
         .end()
         .map_err(|source| Error::Wait { label, source })?;
+    observe::disturbed();
     if let Some(kept) = launch.kept {
         keep(&zdotdir, kept).map_err(|source| Error::Prepare {
             label,

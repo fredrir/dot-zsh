@@ -1,10 +1,16 @@
 use super::*;
 
-// `merge` as it was before tables shared their maps
+// `merge` name by name, with no table sharing its map: a name the sides set
+// otherwise, or one of them not at all, has any text either gave it
 fn merged_one_by_one(
     left: &BTreeMap<String, Entry>,
     right: &BTreeMap<String, Entry>,
 ) -> BTreeMap<String, Entry> {
+    let texts = |entry: Option<&Entry>| match entry {
+        Some(Entry::Known { text, .. }) => Some(vec![text.clone()]),
+        Some(Entry::Unknown { texts, .. }) => texts.clone().map(Vec::from_iter),
+        None => Some(Vec::new()),
+    };
     let mut left = left.clone();
     let names: BTreeSet<String> = left.keys().chain(right.keys()).cloned().collect();
     for name in names {
@@ -12,8 +18,16 @@ fn merged_one_by_one(
         if one == other {
             continue;
         }
-        let entry = merged(one, other);
-        left.insert(name, entry);
+        let global = match (one.map(Entry::global), other.map(Entry::global)) {
+            (None, Some(global)) | (Some(global), None) => global,
+            (Some(one), Some(other)) if one == other => one,
+            _ => None,
+        };
+        let texts = match (texts(one), texts(other)) {
+            (Some(one), Some(other)) => Some(one.into_iter().chain(other).collect()),
+            _ => None,
+        };
+        left.insert(name, Entry::Unknown { global, texts });
     }
     left
 }

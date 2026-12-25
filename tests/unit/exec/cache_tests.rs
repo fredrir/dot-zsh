@@ -242,3 +242,38 @@ fn a_command_sees_only_the_given_environment() {
         "{failed:?}"
     );
 }
+
+#[test]
+fn a_command_ended_by_a_signal_or_by_the_shell_that_could_not_run_it_is_not_kept() {
+    let program = PathBuf::from("/bin/sh");
+    let ran = |script: &str| {
+        let argv = argv(&["sh", "-c", script]);
+        run(&argv, &program, &none(), Duration::from_secs(5))
+    };
+    assert!(matches!(ran("exit 127"), Ok(Err(_))));
+    for unfinished in ["exit 128", "exit 130", "kill -TERM $$", "kill -KILL $$"] {
+        let ended = ran(unfinished).map_err(|error| error.to_string());
+        let named = ended
+            .as_ref()
+            .is_err_and(|error| error.contains(": ended by "));
+        assert!(named, "{unfinished}: {ended:?}");
+    }
+}
+
+#[test]
+fn output_the_build_cannot_hold_is_told_from_a_command_that_failed() {
+    let program = PathBuf::from("/bin/sh");
+    let ran = |script: &str| {
+        let argv = argv(&["sh", "-c", script]);
+        let outcome = run(&argv, &program, &none(), Duration::from_secs(20));
+        outcome.map_err(|error| error.to_string()).unwrap()
+    };
+    let latin = ran(r"printf 'caf\351\n'").unwrap_err();
+    assert_eq!(unheld(&latin), Some("output not UTF-8"), "{latin}");
+    let large = ran("head -c 1048577 /dev/zero | tr '\\0' x").unwrap_err();
+    assert_eq!(unheld(&large), Some("output too large"), "{large}");
+    assert!(ran("head -c 1048576 /dev/zero | tr '\\0' x").is_ok());
+    let failed = ran("echo 'x: output too large'; exit 3").unwrap_err();
+    assert_eq!(unheld(&failed), None, "{failed}");
+    assert_eq!(unheld("output too large"), None);
+}

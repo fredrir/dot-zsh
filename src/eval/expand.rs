@@ -4,6 +4,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use super::options::Opt;
+use crate::exec::filenames::{self, Locale, Piece};
 use crate::syntax::{Brace, BraceKind, Index, Operation, Param, Part, Plain, Subscript, Word};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -819,25 +820,27 @@ impl Eval<'_> {
         {
             return None;
         }
-        let options = glob::MatchOptions {
-            case_sensitive: true,
-            require_literal_separator: true,
-            require_literal_leading_dot: true,
+        let words = filenames::generated(&parts(chars)?, self.locale().as_ref())?;
+        (null || !words.is_empty()).then_some(Generated::Matches(words))
+    }
+
+    // the locale the shell matches and sorts under, when what sets it is known
+    fn locale(&self) -> Option<Locale> {
+        let set = |name: &str| match self.env.var(name) {
+            Var::Scalar(value) => Some(Some(value).filter(|value| !value.is_empty())),
+            Var::Unset => Some(None),
+            Var::Unknown | Var::Array(_) => None,
         };
-        let directories = match chars {
-            [.., before, last] if last.value == '/' => {
-                (before.value != '/').then_some(())?;
-                "/"
-            }
-            _ => "",
+        let all = set("LC_ALL")?;
+        let category = |name: &str| match (&all, set(name)?) {
+            (Some(all), _) => Some(all.clone()),
+            (None, Some(category)) => Some(category),
+            (None, None) => Some(set("LANG")?.unwrap_or_else(|| "C".to_string())),
         };
-        let mut matches = Vec::new();
-        for path in crate::exec::observe::glob_with(&compile(chars, false)?, options).ok()? {
-            matches.push(path.ok()?.into_os_string().into_string().ok()? + directories);
-        }
-        matches.sort();
-        let ordered = matches.windows(2).all(|pair| collates(&pair[0], &pair[1]));
-        (ordered && (null || !matches.is_empty())).then_some(Generated::Matches(matches))
+        Some(Locale {
+            collate: category("LC_COLLATE")?,
+            ctype: category("LC_CTYPE")?,
+        })
     }
 }
 
@@ -910,34 +913,49 @@ fn class(chars: &[Char], mut index: usize, out: &mut String) -> Option<usize> {
     }
 }
 
-// zsh sorts matches by the locale's collation; an order is kept only where C and UTF-8 locales agree
-fn collates(left: &str, right: &str) -> bool {
-    let class = |byte: u8| match byte {
-        b'0'..=b'9' => Some(Collation::Digit),
-        b'a'..=b'z' => Some(Collation::Lower),
-        b'A'..=b'Z' => Some(Collation::Upper),
-        b' '..=b'/' if cfg!(target_os = "macos") => Some(Collation::Punctuation),
-        _ => None,
-    };
-    let differing = left.bytes().zip(right.bytes()).find(|(l, r)| l != r);
-    match differing.map(|(l, r)| (class(l), class(r))) {
-        None => true,
-        Some((Some(l), Some(r))) => !matches!(
-            (l, r),
-            (Collation::Punctuation, Collation::Punctuation)
-                | (Collation::Lower, Collation::Upper)
-                | (Collation::Upper, Collation::Lower)
-        ),
-        Some(_) => false,
+// the pattern as its parts between slashes, each wildcard as zsh is to read it
+fn parts(chars: &[Char]) -> Option<Vec<Vec<Piece>>> {
+    let mut parts = vec![Vec::new()];
+    let mut index = 0;
+    while let Some(c) = chars.get(index) {
+        let doubled = is_active('*')(c) && chars.get(index + 1).is_some_and(is_active('*'));
+        let part = parts.last_mut()?;
+        match (c.active, c.value) {
+            _ if doubled => return None,
+            (_, '/') => parts.push(Vec::new()),
+            (true, '*' | '?') => part.push(Piece::Wild(c.value.to_string())),
+            (true, '[') => {
+                let mut ignored = String::new();
+                let end = class(chars, index + 1, &mut ignored)?;
+                part.push(Piece::Wild(class_source(&chars[index + 1..end - 1])?));
+                index = end;
+                continue;
+            }
+            _ => match part.last_mut() {
+                Some(Piece::Text(text)) => text.push(c.value),
+                _ => part.push(Piece::Text(c.value.to_string())),
+            },
+        }
+        index += 1;
     }
+    Some(parts)
 }
 
-#[derive(Clone, Copy)]
-enum Collation {
-    Digit,
-    Lower,
-    Upper,
-    Punctuation,
+// a class `class` accepted, respelled for zsh with all but letters, digits and `-` quoted
+fn class_source(members: &[Char]) -> Option<String> {
+    let negated = members
+        .first()
+        .is_some_and(|c| matches!(c.value, '!' | '^'));
+    let mut out = String::from(if negated { "[^" } else { "[" });
+    for member in &members[usize::from(negated)..] {
+        match member.value {
+            '/' => return None,
+            value if value.is_alphanumeric() || value == '-' => out.push(value),
+            value => out.extend(['\\', value]),
+        }
+    }
+    out.push(']');
+    Some(out)
 }
 
 fn is_active(wanted: char) -> impl Fn(&Char) -> bool {

@@ -69,6 +69,18 @@ pub enum Error {
     ZcompileFailed { path: PathBuf, stderr: String },
     #[error("zcompile {}: {status}", .path.display())]
     ZcompileExited { path: PathBuf, status: ExitStatus },
+    #[error(
+        "{}:{line}: zsh cannot parse the bundle {near}: {statement}{}",
+        .path.display(),
+        if *.written { "" } else { "; not written, the bundle there is as it was" }
+    )]
+    BundleUnparsed {
+        path: PathBuf,
+        line: usize,
+        near: String,
+        statement: String,
+        written: bool,
+    },
     #[error("{}: no mtime", .0.display())]
     NoMtime(PathBuf),
     #[error("{}: not built", .0.display())]
@@ -436,6 +448,11 @@ pub enum Diagnostic {
     },
     FoldFailed(String),
     CachedEvalUnparsed(Vec<String>),
+    LocaleOrders(String),
+    CachedEvalUnheld {
+        command: Vec<String>,
+        reason: &'static str,
+    },
     DeferUnrecognized(u64),
     DumpChecksKept {
         place: Option<PathBuf>,
@@ -493,6 +510,18 @@ impl fmt::Display for Diagnostic {
                 "cached_eval {}: output does not parse",
                 command.join(" ")
             ),
+            Self::LocaleOrders(pattern) => write!(
+                formatter,
+                "{pattern}: the order of these files is the locale's; left to zsh unless \
+                 LANG, LC_ALL, LC_COLLATE and LC_CTYPE are in ambient"
+            ),
+            Self::CachedEvalUnheld { command, reason } => {
+                write!(
+                    formatter,
+                    "cached_eval {}: {reason}; left to run",
+                    command.join(" ")
+                )
+            }
             Self::DeferUnrecognized(fingerprint) => write!(
                 formatter,
                 "defer: unrecognized definition {fingerprint:#018x}; [defer] code runs in place"

@@ -19,12 +19,10 @@ enum Entry {
         text: String,
         global: bool,
     },
-    // `returning`: a text the alias may have could run `return`
-    // `words`: the words of the texts it may have, `None` when one of them is not known
+    // `texts`: every text the alias may have, where the build saw each
     Unknown {
         global: Option<bool>,
-        returning: bool,
-        words: Option<BTreeSet<String>>,
+        texts: Option<BTreeSet<String>>,
     },
 }
 
@@ -36,18 +34,18 @@ impl Entry {
         }
     }
 
-    fn returning(&self) -> bool {
+    fn texts(&self) -> Option<BTreeSet<String>> {
         match self {
-            Entry::Known { text, .. } => returns(text),
-            Entry::Unknown { returning, .. } => *returning,
+            Entry::Known { text, .. } => Some(BTreeSet::from([text.clone()])),
+            Entry::Unknown { texts, .. } => texts.clone(),
         }
     }
 
+    // the words of the texts the alias may have, each of which zsh may read as an alias in turn
     fn words(&self) -> Option<BTreeSet<String>> {
-        match self {
-            Entry::Known { text, .. } => Some(words(text).map(str::to_string).collect()),
-            Entry::Unknown { words, .. } => words.clone(),
-        }
+        let texts = self.texts()?;
+        let named = texts.iter().flat_map(|text| words(text));
+        Some(named.map(str::to_string).collect())
     }
 }
 
@@ -120,8 +118,7 @@ impl Table {
         let entry = text.map_or(
             Entry::Unknown {
                 global: Some(global),
-                returning: true,
-                words: None,
+                texts: None,
             },
             |text| Entry::Known { text, global },
         );
@@ -152,24 +149,16 @@ impl Table {
 
     pub(crate) fn maybe_remove(&mut self, suffix: bool, name: &str) {
         let table = self.entries(suffix);
-        let known = table
-            .get(name)
-            .map(|entry| (entry.global(), entry.returning(), entry.words()));
-        if let Some((global, returning, words)) = known {
-            let unknown = Entry::Unknown {
-                global,
-                returning,
-                words,
-            };
-            put(table, name, unknown);
+        let known = table.get(name).map(|entry| (entry.global(), entry.texts()));
+        if let Some((global, texts)) = known {
+            put(table, name, Entry::Unknown { global, texts });
         }
     }
 
     pub(crate) fn forget(&mut self, name: &str) {
         let unknown = Entry::Unknown {
             global: None,
-            returning: true,
-            words: None,
+            texts: None,
         };
         put(&mut self.names, name, unknown.clone());
         put(&mut self.suffixes, name, unknown);
@@ -192,16 +181,13 @@ impl Table {
             .rsplit_once('.')
             .and_then(|(_, suffix)| self.suffixes.get(suffix));
         let mut entries = self.names.get(word).into_iter().chain(suffix);
-        entries.any(|entry| match entry {
-            Entry::Known { text, .. } => {
-                depth == 0
-                    || entry.returning()
-                    || text
-                        .split(COMMAND_ENDS)
-                        .flat_map(str::split_whitespace)
-                        .any(|word| self.returns_within(word, depth - 1))
-            }
-            Entry::Unknown { returning, .. } => *returning,
+        let text_returns = |text: &String| {
+            let mut words = text.split(COMMAND_ENDS).flat_map(str::split_whitespace);
+            depth == 0 || returns(text) || words.any(|word| self.returns_within(word, depth - 1))
+        };
+        entries.any(|entry| match entry.texts() {
+            Some(texts) => texts.iter().any(text_returns),
+            None => true,
         })
     }
 
@@ -362,27 +348,20 @@ fn merge_entries(left: &mut Entries, right: &Entries) {
     }
 }
 
-/// What is known of a name whose entries differ: at most which kind it is.
+/// What is known of a name whose entries differ: at most which kind it is,
+/// and the texts it has where it is set.
 fn merged(one: Option<&Entry>, other: Option<&Entry>) -> Entry {
     let global = match (one.map(Entry::global), other.map(Entry::global)) {
         (None, Some(global)) | (Some(global), None) => global,
         (Some(one), Some(other)) if one == other => one,
         _ => None,
     };
-    let returning = one.is_some_and(Entry::returning) || other.is_some_and(Entry::returning);
-    let words = match (one, other) {
-        (Some(one), Some(other)) => one.words().zip(other.words()).map(|(mut one, other)| {
-            one.extend(other);
-            one
-        }),
-        (Some(entry), None) | (None, Some(entry)) => entry.words(),
-        (None, None) => None,
-    };
-    Entry::Unknown {
-        global,
-        returning,
-        words,
-    }
+    let texts = |entry: Option<&Entry>| entry.map_or_else(|| Some(BTreeSet::new()), Entry::texts);
+    let texts = texts(one).zip(texts(other)).map(|(mut one, other)| {
+        one.extend(other);
+        one
+    });
+    Entry::Unknown { global, texts }
 }
 
 fn apply_entries(target: &mut Entries, before: &Entries, after: &Entries) {

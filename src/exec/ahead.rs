@@ -51,7 +51,7 @@ impl Ahead {
     ) -> bool {
         self.taken.set(true);
         if !self.broken && !self.jobs.contains_key(key) {
-            match thread::Builder::new().spawn(job) {
+            match thread::Builder::new().spawn(|| observe::aside(job)) {
                 Ok(job) => drop(self.jobs.insert(key.clone(), job)),
                 Err(_) => self.broken = true,
             }
