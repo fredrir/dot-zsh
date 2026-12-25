@@ -148,9 +148,9 @@ fn a_known_section_asks_once_and_keeps_its_own_lines_for_the_full_path() {
     assert_eq!(
         guard,
         "if if [[ \"$ZSH_DISABLE_COMPFIX\" != true ]]; then\n\
-         _dot_zsh_dump_current \"$zcompdump_revision $zcompdump_fpath\" '' -i -d \"$ZSH_COMPDUMP\"\n\
+         _dot_zsh_dump_current \"$zcompdump_revision\"$'\\n'\"$zcompdump_fpath\" '' -i -d \"$ZSH_COMPDUMP\"\n\
          else\n\
-         _dot_zsh_dump_current \"$zcompdump_revision $zcompdump_fpath\" '' -u -d \"$ZSH_COMPDUMP\"\n"
+         _dot_zsh_dump_current \"$zcompdump_revision\"$'\\n'\"$zcompdump_fpath\" '' -u -d \"$ZSH_COMPDUMP\"\n"
     );
     let (loaded, full) = rest.split_once("else\nzcompdump_refresh=0\n").unwrap();
     assert!(!loaded.contains("_omz_compdump_has_metadata;"), "{loaded}");
@@ -170,9 +170,7 @@ fn a_known_section_asks_once_and_keeps_its_own_lines_for_the_full_path() {
     let (own, unsets) = own.split_once("unset zcompdump_revision").unwrap();
     assert_eq!(
         full,
-        format!(
-            "{own}_omz_compdump_has_metadata\n_dot_zsh_dump_stamp\nunset zcompdump_revision{unsets}fi\n"
-        )
+        format!("{own}_dot_zsh_dump_stamp\nunset zcompdump_revision{unsets}fi\n")
     );
 }
 

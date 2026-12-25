@@ -20,7 +20,7 @@ fn setup(files: &[&str]) -> (tempfile::TempDir, PathBuf) {
     fs::write(
         root.path().join(".zcompdump-host-5.9.fpath"),
         format!(
-            "1\n5.9 use 501 501 20 me\n'' 0\n{}\n\n/missing\n\n\n\n\n\n{}\n\nend\n",
+            "1\n5.9 use 501 501 20 me host\n'' 0\n{}\n\n/missing\n\n\n\n\n\n{}\n\n\n\n1-1\n\nend\n",
             completions.display(),
             files.len()
         ),

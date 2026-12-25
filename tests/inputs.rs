@@ -281,7 +281,7 @@ fn dump(home: &Path, functions: &[&str]) -> (PathBuf, PathBuf) {
     );
     fs::write(&dump, text).unwrap();
     let text = format!(
-        "1\n5.9 ask 501 501 20 me\n'' 0\n{}\n\n\n\n\n\n\n\n{}\n\nend\n",
+        "1\n5.9 ask 501 501 20 me host\n'' 0\n{}\n\n\n\n\n\n\n\n{}\n\n\n\n1-1\n\nend\n",
         searched.display(),
         functions.len()
     );

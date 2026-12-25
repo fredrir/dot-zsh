@@ -190,8 +190,15 @@ fn startup(root: &Path, bundle: bool) -> (String, bool) {
 }
 
 fn started(root: &Path, bundle: bool, env: &[(&str, &str)]) -> (String, bool) {
-    let script = "zmodload zsh/zprof; source zsh/rc.zsh; print -r -- ${_comps[fixturecmd]}:${_comps[newcmd]}; [[ \"$(zprof)\" != *compaudit* ]] || print audited";
-    let ran = shell(root, bundle, env, script);
+    started_after(root, bundle, env, "")
+}
+
+// a start with `first` run before the config is read
+fn started_after(root: &Path, bundle: bool, env: &[(&str, &str)], first: &str) -> (String, bool) {
+    let script = format!(
+        "{first}zmodload zsh/zprof; source zsh/rc.zsh; print -r -- ${{_comps[fixturecmd]}}:${{_comps[newcmd]}}; [[ \"$(zprof)\" != *compaudit* ]] || print audited"
+    );
+    let ran = shell(root, bundle, env, &script);
     let (comps, audited) = ran.stdout.split_once('\n').unwrap();
     (comps.to_string(), audited.trim() == "audited")
 }
@@ -405,6 +412,35 @@ fn verify_matches_a_call_on_its_own_with_wordcode_and_without() {
     let verified = dot_zsh(root.path(), &["verify", "--json"]);
     assert_eq!(verified.stdout, MATCHES, "{verified:?}");
     assert_eq!(startup(root.path(), true).1, LOADED);
+}
+
+// `verify` on a config whose shell has started twice, so a stamp stands beside its dump
+fn verified_after_two_starts(config: &str) {
+    let root = with_omz(config);
+    read_at_login(root.path());
+    assert!(dot_zsh(root.path(), &[]).success(), "{config}");
+    startup(root.path(), true);
+    assert_eq!(startup(root.path(), true).1, LOADED, "{config}");
+    let verified = dot_zsh(root.path(), &["verify", "--json"]);
+    assert_eq!(verified.stdout, MATCHES, "{config}: {verified:?}");
+    assert_eq!(startup(root.path(), true).1, LOADED, "{config}");
+}
+
+#[test]
+fn verify_matches_a_call_with_options_and_one_in_an_arm_or_a_function() {
+    verified_after_two_starts(&plain(COMPLETIONS, "compinit -i -d \"$HOME/dump\""));
+    verified_after_two_starts(&plain(
+        COMPLETIONS,
+        "if [[ -n $HOME ]]; then\n  compinit -u\nfi",
+    ));
+    verified_after_two_starts(&plain(COMPLETIONS, "() {\n  compinit\n}"));
+}
+
+#[test]
+fn verify_matches_a_call_that_ends_a_chain_or_shares_its_line() {
+    verified_after_two_starts(&behind_autoload(" && compinit"));
+    verified_after_two_starts(&behind_autoload("; compinit -u"));
+    verified_after_two_starts(&behind_autoload(" && compinit -u # once"));
 }
 
 #[test]
@@ -1057,6 +1093,187 @@ fn wordcode_is_left_alone_while_an_alias_could_change_what_the_dump_text_runs() 
     }
 }
 
+// another shell's dump, written before `written` and moved into place now
+fn moved_into_place(dump: &Path, text: &str, written: SystemTime) {
+    let staged = dump.with_extension("staged");
+    fs::write(&staged, text).unwrap();
+    let file = fs::File::options().write(true).open(&staged).unwrap();
+    file.set_modified(written).unwrap();
+    fs::rename(&staged, dump).unwrap();
+}
+
+const BETWEEN: &str = "source zsh/rc.zsh
+zmodload -F zsh/files b:zf_mv b:zf_rm
+zf_rm -f $HOME/.zcompdump.fpath*(N)
+_dot_zsh_dump_current '' ''
+print -r -- guard=$?
+compinit
+zf_mv -f $HOME/other.dump $HOME/.zcompdump
+_dot_zsh_dump_stamp
+left=($HOME/.zcompdump.fpath*(N))
+print -r -- stamps=$#left
+";
+
+#[test]
+fn a_dump_another_shell_moves_into_place_before_the_stamp_is_not_stamped() {
+    let root = with_omz(&plain(COMPLETIONS, "compinit"));
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    let dump = root.path().join(".zcompdump");
+    let text = fs::read_to_string(&dump).unwrap();
+    let (count, rest) = text.split_once('\t').unwrap();
+    fs::write(root.path().join("other.dump"), format!("{count}0\t{rest}")).unwrap();
+    let ran = shell(root.path(), true, &[], BETWEEN);
+    assert_eq!(ran.stdout, "guard=1\nstamps=0\n", "{ran:?}");
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    settle();
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+}
+
+#[test]
+fn a_dump_another_shell_moves_into_place_after_the_stamp_is_not_loaded() {
+    let root = with_omz(&plain(COMPLETIONS, "compinit"));
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    assert_eq!(startup(root.path(), true).1, LOADED);
+    let dump = root.path().join(".zcompdump");
+    let written = fs::metadata(&dump).unwrap().modified().unwrap();
+    let text = fs::read_to_string(&dump).unwrap();
+    moved_into_place(
+        &dump,
+        &format!("{text}_comps[markedcmd]=_marked\n"),
+        written,
+    );
+    assert_eq!(startup(root.path(), true).1, FULL);
+    settle();
+    assert_eq!(startup(root.path(), true).1, LOADED);
+    assert_same(
+        &state(root.path(), true, &[]),
+        &state(root.path(), false, &[]),
+    );
+}
+
+#[test]
+fn a_dump_moved_into_place_with_the_same_text_stays_loaded() {
+    let root = with_omz(&plain(COMPLETIONS, "compinit"));
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    let dump = root.path().join(".zcompdump");
+    let text = fs::read_to_string(&dump).unwrap();
+    moved_into_place(&dump, &text, SystemTime::now());
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+    assert_same(
+        &state(root.path(), true, &[]),
+        &state(root.path(), false, &[]),
+    );
+}
+
+#[test]
+fn a_dump_without_the_lines_oh_my_zsh_looks_for_is_not_loaded() {
+    let root = fixture();
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    assert_eq!(startup(root.path(), true).1, LOADED);
+    let dump = root.path().join(".zcompdump-test");
+    let written = fs::metadata(&dump).unwrap().modified().unwrap();
+    let text = fs::read_to_string(&dump).unwrap();
+    let other = text.replace("#omz revision: test", "#omz revision: other");
+    assert_ne!(other, text);
+    moved_into_place(&dump, &other, written);
+    assert_eq!(startup(root.path(), true).1, FULL);
+    let text = fs::read_to_string(&dump).unwrap();
+    assert!(text.contains("#omz revision: test\n"), "{text}");
+    assert!(!text.contains("#omz revision: other\n"), "{text}");
+    assert_eq!(startup(root.path(), true).1, LOADED);
+}
+
+// the full path of oh-my-zsh's section in steps, with `@BETWEEN@` run before the stamp
+const HELD: &str = "source zsh/rc.zsh
+zmodload -F zsh/files b:zf_mv b:zf_rm
+zf_rm -f $ZSH_COMPDUMP.fpath*(N)
+lines=\"#omz revision: test\"$'\\n'\"#omz fpath: $fpath\"
+_dot_zsh_dump_current $lines '' -u -d $ZSH_COMPDUMP
+print -r -- guard=$?
+compinit -u -d $ZSH_COMPDUMP
+@BETWEEN@
+_dot_zsh_dump_stamp
+left=($ZSH_COMPDUMP.fpath*(N))
+print -r -- stamps=$#left
+";
+
+#[test]
+fn a_dump_without_the_lines_asked_for_is_not_stamped() {
+    let root = fixture();
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    let dump = root.path().join(".zcompdump-test");
+    let text = fs::read_to_string(&dump).unwrap();
+    assert!(
+        text.contains("\n#omz revision: test\n#omz fpath: "),
+        "{text}"
+    );
+    let kept = shell(root.path(), true, &[], &HELD.replace("@BETWEEN@", ":"));
+    assert_eq!(kept.stdout, "guard=1\nstamps=2\n", "{kept:?}");
+    let without = text.replace("#omz revision: test", "#omz revision: gone");
+    fs::write(root.path().join("other.dump"), without).unwrap();
+    let moved = "zf_mv -f $HOME/other.dump $ZSH_COMPDUMP";
+    let ran = shell(root.path(), true, &[], &HELD.replace("@BETWEEN@", moved));
+    assert_eq!(ran.stdout, "guard=1\nstamps=0\n", "{ran:?}");
+}
+
+#[test]
+fn a_directory_replaced_by_a_link_to_one_long_unchanged_takes_the_full_path() {
+    let root = with_omz(&plain(COMPLETIONS, "compinit"));
+    let other = root.path().join("other");
+    fs::create_dir(&other).unwrap();
+    settle();
+    settle();
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+    let completions = root.path().join("completions");
+    fs::rename(&completions, root.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(&other, &completions).unwrap();
+    assert_eq!(startup(root.path(), true), comps(":", FULL));
+    assert_eq!(startup(root.path(), true), comps(":", LOADED));
+    fs::remove_file(&completions).unwrap();
+    fs::rename(root.path().join("moved"), &completions).unwrap();
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+}
+
+#[test]
+fn a_stamp_written_on_another_host_takes_the_full_path() {
+    let root = with_omz(&plain(COMPLETIONS, "compinit"));
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    assert_eq!(startup(root.path(), true).1, LOADED);
+    let elsewhere = "HOST=elsewhere; ";
+    assert_eq!(started_after(root.path(), true, &[], elsewhere).1, FULL);
+    assert_eq!(started_after(root.path(), true, &[], elsewhere).1, LOADED);
+    assert_eq!(startup(root.path(), true).1, FULL);
+}
+
+#[test]
+fn a_dump_kept_under_zdotdir_is_guarded_like_one_under_home() {
+    let root = with_omz(&plain(COMPLETIONS, "compinit"));
+    let zdotdir = root.path().join("zdot");
+    fs::create_dir(&zdotdir).unwrap();
+    let zdot = zdotdir.to_string_lossy().into_owned();
+    let env = &[("ZDOTDIR", zdot.as_str())][..];
+    assert!(build(root.path()).success());
+    assert_eq!(started(root.path(), true, env), comps("_fixturecmd:", FULL));
+    assert!(zdotdir.join(".zcompdump.fpath").is_file());
+    assert!(!root.path().join(".zcompdump").exists());
+    assert_eq!(
+        started(root.path(), true, env),
+        comps("_fixturecmd:", LOADED)
+    );
+    assert_same(
+        &state(root.path(), true, env),
+        &state(root.path(), false, env),
+    );
+}
+
 #[test]
 fn wordcode_of_a_dump_that_was_replaced_is_not_run() {
     let root = with_omz(&plain(COMPLETIONS, "compinit"));
@@ -1077,7 +1294,7 @@ fn wordcode_of_a_dump_that_was_replaced_is_not_run() {
     );
 }
 
-const COMPILE: &str = "source zsh/rc.zsh >/dev/null 2>&1; _dot_zsh_dump_compile $HOME/.zcompdump 1-1 2>/dev/null; print -r -- $?";
+const COMPILE: &str = "source zsh/rc.zsh >/dev/null 2>&1; _dot_zsh_dump_compile $HOME/.zcompdump own 2>/dev/null; print -r -- $?";
 
 #[test]
 fn a_dump_that_holds_more_than_compdump_writes_gets_no_wordcode() {
@@ -1086,7 +1303,8 @@ fn a_dump_that_holds_more_than_compdump_writes_gets_no_wordcode() {
     startup(root.path(), true);
     let dump = root.path().join(".zcompdump");
     let written = fs::read_to_string(&dump).unwrap();
-    let code = root.path().join(".zcompdump.fpath.1-1.zwc");
+    fs::hard_link(&dump, root.path().join(".zcompdump.fpath.own")).unwrap();
+    let code = root.path().join(".zcompdump.fpath.own.zwc");
     settle();
     assert_eq!(shell(root.path(), true, &[], COMPILE).stdout, "0\n");
     assert!(code.is_file());
@@ -1105,7 +1323,6 @@ fn a_dump_that_holds_more_than_compdump_writes_gets_no_wordcode() {
             "{line}"
         );
         assert!(!code.exists(), "{line}");
-        assert!(!code.with_extension("").exists(), "{line}");
         fs::write(&code, "").unwrap();
     }
 }

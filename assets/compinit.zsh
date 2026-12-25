@@ -31,13 +31,19 @@ _dot_zsh_dump_current() {
   _dot_zsh_dump "${@:3}" || return
   typeset -ga _dot_zsh_dump_began
   _dot_zsh_dump_began=($now $mode "$REPLY" "$1" $+builtins[zstat] $+functions[getent] "${functions[getent]-}" "$2")
-  [[ -f $REPLY && -r $REPLY.fpath && ! $REPLY -nt $REPLY.fpath ]] || return
+  [[ -f $REPLY && -r $REPLY.fpath ]] || return
   text=$(<$REPLY.fpath)
   parts=("${(@ps:\n\n:)text}")
   head=$parts[1]
-  [[ $#parts -eq 7 && $parts[7] == end && ${head%%$'\n'*} == <-> ]] || return
-  [[ ${head#*$'\n'} == "$ZSH_VERSION $mode $UID $EUID $EGID ${LOGNAME-}"$'\n'"${(q)1} ${(q)2}"$'\n'"${(F)fpath}" ]] || return
-  (( (age = now - ${head%%$'\n'*}) >= 0 )) || return
+  [[ $#parts -eq 8 && $parts[8] == end && $parts[7] == <->-<-> && ${head%%$'\n'*} == <-> ]] || return
+  [[ ${head#*$'\n'} == "$ZSH_VERSION $mode $UID $EUID $EGID ${LOGNAME-} ${(q)HOST}"$'\n'"${(q)1} ${(q)2}"$'\n'"${(F)fpath}" ]] || return
+  (( (age = now - ${head%%$'\n'*} + 1) > 0 )) || return
+  dir=$REPLY.fpath.$parts[7]
+  if [[ $dir -ef $REPLY ]]; then
+    [[ ! $REPLY -nt $REPLY.fpath ]] || return
+  else
+    [[ -f $dir && "$(<$REPLY)" == "$(<$dir)" ]] || return
+  fi
   missing=(${(f)parts[2]})
   missing=($^missing(N-/))
   (( ! $#missing )) || return
@@ -61,6 +67,8 @@ _dot_zsh_dump_current() {
   for from to in ${(f)parts[3]}; do
     [[ $from -ef $to ]] || return
   done
+  files=($^fpath(N@))
+  [[ "${(F)files}" == "$parts[6]" ]] || return
   if [[ $mode != use ]]; then
     loose=(${(f)parts[4]})
     missing=($fpath ${(u)fpath:h})
@@ -71,11 +79,11 @@ _dot_zsh_dump_current() {
       [[ $#missing -eq $#settled && ! /etc/group -nt $REPLY.fpath ]] || return
     fi
   fi
-  [[ ${(%)clock} == $now ]] || return
+  (( ${(%)clock} - now <= 1 )) || return
   typeset -ga _dot_zsh_dump_code
   _dot_zsh_dump_code=()
-  dir=$REPLY.fpath.$parts[6]
-  if [[ $parts[6] == <->-<-> && ! -e $REPLY.zwc && $dir -ef $REPLY && $dir -ot $dir.zwc ]]; then
+  dir=$REPLY.fpath.$parts[7]
+  if [[ ! -e $REPLY.zwc && $dir -ot $dir.zwc ]]; then
     files=(${(Mk)galiases:#(_*|[-+]*|(.|)[a-z][a-z-]#|zsh/complist)} ${(Mk)aliases:#(zle|bindkey|autoload|typeset|zmodload)})
     (( $#files )) || _dot_zsh_dump_code=(-d $dir)
   fi
@@ -86,12 +94,13 @@ _dot_zsh_dump_stamp() {
   local code=$?
   emulate -L zsh
   setopt extendedglob
-  local dir id
-  local -a began dirs links loose files line counts
+  local dir id text
+  local -a began dirs links loose files counts
   began=("${(@)_dot_zsh_dump_began}")
   unset _dot_zsh_dump_began
   (( code == 0 && $#began == 8 && ! $+_comp_secure )) || return code
   [[ $_comp_dumpfile == $began[3] && -f $began[3] && -w ${began[3]:h} ]] || return code
+  [[ -z ${_dot_zsh_dump_root-} || $began[3] == $_dot_zsh_dump_root/* ]] || return code
   files=("${(@M)fpath:#(|[^/]*|*[]$'\n'\\*?[()<>|#^~]*)}")
   (( ! $#files )) || return code
   [[ -n ${functions_source[compinit]-} && ${functions_source[compinit]:h} == ${functions_source[compaudit]:h} ]] || return code
@@ -102,28 +111,46 @@ _dot_zsh_dump_stamp() {
     counts+=($#files)
     [[ $dir:A == $dir ]] || links+=($dir $dir:A)
   done
-  IFS=$' \t' read -rA line < $began[3]
-  [[ $line[2] == $(( ${(j:+:)counts:-0} )) && $line[4] == $ZSH_VERSION ]] || return code
   if [[ $began[2] != use ]]; then
     loose=($fpath ${(u)fpath:h})
     loose=($^loose(N-f:g+w:,-f:o+w:,-^u0u$EUID))
   fi
-  [[ -n $began[4] || -e $began[3].zwc ]] || id=$began[1]-$$
-  print -r -- "$began[1]"$'\n'"$ZSH_VERSION $began[2] $UID $EUID $EGID ${LOGNAME-}"$'\n'"${(q)began[4]} ${(q)began[8]}"$'\n'"${(F)fpath}"$'\n\n'"${(F)${(@)fpath:|dirs}}"$'\n\n'"${(F)links}"$'\n\n'"${(F)loose}"$'\n\n'"${(F)counts}"$'\n\n'"$id"$'\n\n'end 2>/dev/null >| $began[3].fpath
-  [[ -z $id ]] || { _dot_zsh_dump_compile $began[3] $id &! } >/dev/null 2>&1
+  files=($^fpath(N@))
+  id=$began[1]-$$
+  text="$began[1]"$'\n'"$ZSH_VERSION $began[2] $UID $EUID $EGID ${LOGNAME-} ${(q)HOST}"$'\n'"${(q)began[4]} ${(q)began[8]}"$'\n'"${(F)fpath}"$'\n\n'"${(F)${(@)fpath:|dirs}}"$'\n\n'"${(F)links}"$'\n\n'"${(F)loose}"$'\n\n'"${(F)counts}"$'\n\n'"${(F)files}"$'\n\n'"$id"$'\n\n'end
+  _dot_zsh_dump_bind $began[3] $id $(( ${(j:+:)counts:-0} )) "$began[4]" "$text" 2>/dev/null || return code
+  [[ -n $began[4] || -e $began[3].zwc ]] || { _dot_zsh_dump_compile $began[3] $id &! } >/dev/null 2>&1
   return code
 }
+
+_dot_zsh_dump_bind() (
+  emulate -L zsh
+  setopt extendedglob
+  local code=$1.fpath.$2 line
+  local -a old first lines
+  zmodload -F zsh/files b:zf_ln b:zf_rm || exit
+  old=($1.fpath.<->-<->(|.zwc|.at|.new.zwc)(N))
+  (( ! $#old )) || zf_rm -f -- $old
+  zf_ln -- $1 $code || exit
+  IFS=$' \t' read -rA first < $code
+  if [[ $first[2] == $3 && $first[4] == $ZSH_VERSION ]]; then
+    [[ -z $4 ]] || lines=("${(@f)$(<$code)}")
+    for line in ${(f)4}; do
+      (( ${lines[(Ie)$line]} )) || break
+      line=
+    done
+    [[ -n $line ]] || { print -r -- $5 >| $1.fpath && exit 0 }
+  fi
+  zf_rm -f -- $code
+  exit 1
+)
 
 _dot_zsh_dump_compile() {
   emulate -L zsh
   setopt extendedglob
-  local dump=$1 code=$1.fpath.$2 text word last=';'
+  local code=$1.fpath.$2 text word last=';'
   local -a words
-  zmodload -F zsh/files b:zf_ln b:zf_mv b:zf_rm || return
-  words=($dump.fpath.<->-<->(|.zwc|.at|.new.zwc)(N))
-  words=(${words:#$code(|.*)})
-  (( ! $#words )) || zf_rm -f -- $words
-  zf_ln -- $dump $code || return
+  zmodload -F zsh/files b:zf_mv b:zf_rm || return
   {
     : >| $code.at
     [[ $code -ot $code.at ]] || return
@@ -137,11 +164,10 @@ _dot_zsh_dump_compile() {
     [[ -z ${words:#(_*|[-+]*|(.|)[a-z][a-z-]#|zsh/complist)} ]] || return
     zcompile -U $code.new.zwc $code || return
     command sync $code.new.zwc
-    [[ $code -ef $dump && $code -ot $code.at ]] || return
+    [[ $code -ot $code.at ]] || return
     zf_mv -f -- $code.new.zwc $code.zwc
   } always {
     zf_rm -f -- $code.at $code.new.zwc
-    [[ -e $code.zwc ]] || zf_rm -f -- $code
   }
 }
 

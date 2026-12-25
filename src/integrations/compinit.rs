@@ -24,7 +24,8 @@ const CODE: &str = "_dot_zsh_dump_code";
 
 const METADATA: &str = "_omz_compdump_has_metadata";
 
-const READ: &str = "\"$zcompdump_revision $zcompdump_fpath\"";
+// the lines oh-my-zsh looks for in the dump; the stamp is written only for a dump that holds them
+const READ: &str = "\"$zcompdump_revision\"$'\\n'\"$zcompdump_fpath\"";
 
 // from the metadata function to its `unset -f`, before and since ohmyzsh/ohmyzsh#14328
 const SECTIONS: [u64; 2] = [0x2fbd_9997_223f_7e8a, 0x00e9_1225_5fa1_f6e6];
@@ -75,7 +76,6 @@ impl Section {
              {flag}{}{fast}{}{tail}{}\
              else\n\
              {flag}{}{rest}{}\
-             {METADATA}\n\
              {STAMP}\n\
              {tail}{}\
              fi\n",
