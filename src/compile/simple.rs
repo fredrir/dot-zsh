@@ -46,9 +46,13 @@ impl Compiler {
                 (name, value)
             })
             .collect();
+        let began = (!simple.assigns.is_empty()).then(|| self.progress.ledger.begin());
         for assign in &simple.assigns {
             self.assignment_may_stop(assign);
             self.assign(assign, false);
+        }
+        if let Some(began) = began {
+            self.progress.ledger.forget_since(began);
         }
         let result = self.run(simple, rewrite, cx);
         for (name, value) in saved {
@@ -588,6 +592,7 @@ impl Compiler {
             let Some(Declared { name, value }) = declared else {
                 self.record_assign(ANY, local);
                 self.progress.state.forget_vars();
+                self.declare_unknown(local);
                 continue;
             };
             let value = match value {
@@ -608,7 +613,7 @@ impl Compiler {
                 Some(value) => {
                     self.record_assign(name, local);
                     if local {
-                        self.progress.state.declare_local(name);
+                        self.declare_local(name);
                     }
                     match searched {
                         Some(search) => self.progress.state.set_search(name, search),
@@ -616,7 +621,7 @@ impl Compiler {
                     }
                 }
                 None if local => {
-                    self.progress.state.declare_local(name);
+                    self.declare_local(name);
                     self.progress.state.set(name, empty.clone());
                 }
                 None if flags.contains('p') => {}
@@ -753,7 +758,7 @@ impl Compiler {
         };
         let held = self.held(assign);
         if local {
-            self.progress.state.declare_local(name);
+            self.declare_local(name);
         }
         let touches = self.record_assignment(assign, local);
         self.apply(&touches);

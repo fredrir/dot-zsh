@@ -594,13 +594,38 @@ fn normalized(name: &str) -> String {
 
 const LOCAL_OPTIONS: &[&str] = &["localoptions", "localpatterns", "localtraps"];
 
+// the names zsh takes for another option, and whether they turn it on
+const OPTION_ALIASES: &[(&str, &str, bool)] = &[
+    ("braceexpand", "ignorebraces", false),
+    ("dotglob", "globdots", true),
+    ("hashall", "hashcmds", true),
+    ("histappend", "appendhistory", true),
+    ("histexpand", "banghist", true),
+    ("log", "histnofunctions", false),
+    ("mailwarn", "mailwarning", true),
+    ("onecmd", "singlecommand", true),
+    ("physical", "chaselinks", true),
+    ("promptvars", "promptsubst", true),
+    ("stdin", "shinstdin", true),
+    ("trackall", "hashcmds", true),
+];
+
+// the option a word names whatever its case, underscores, `no` or alias, and whether it means on
+pub(crate) fn option_sense(word: &str) -> (String, bool) {
+    let name = normalized(word);
+    let (name, on) = match name.strip_prefix("no") {
+        Some(rest) if !matches!(name.as_str(), "nomatch" | "notify") => (rest.to_string(), false),
+        _ => (name, true),
+    };
+    match OPTION_ALIASES.iter().find(|(alias, _, _)| *alias == name) {
+        Some((_, option, same)) => ((*option).to_string(), on == *same),
+        None => (name, on),
+    }
+}
+
 // `nomatch` and `notify` are names of their own, not `match` and `tify` turned off
 pub(crate) fn option_name(name: &str) -> String {
-    let name = normalized(name);
-    match name.strip_prefix("no") {
-        Some(rest) if !matches!(name.as_str(), "nomatch" | "notify") => rest.to_string(),
-        _ => name,
-    }
+    option_sense(name).0
 }
 
 pub(crate) fn local_option(arg: &str) -> bool {
@@ -620,6 +645,27 @@ pub(crate) fn forked(lists: &[List]) -> Vec<&[List]> {
         );
     });
     out
+}
+
+/// The words outside function bodies that run code of their own: one holding a substitution,
+/// and one that begins `=(`, which the parser leaves a word.
+pub(crate) fn forking(lists: &[List]) -> Vec<&Word> {
+    let mut out = Vec::new();
+    super::tree::words_outside_functions(lists, &mut |word| {
+        let expansions = word.expansions();
+        let forks = !expansions.substitutions.is_empty() || !expansions.processes.is_empty();
+        if forks || word.text().starts_with("=(") {
+            out.push(word);
+        }
+    });
+    out
+}
+
+/// How many words, those of function bodies among them, are written as `text`.
+pub(crate) fn written(lists: &[List], text: &str) -> usize {
+    let mut count = 0;
+    super::tree::all_words(lists, &mut |word| count += usize::from(word.text() == text));
+    count
 }
 
 pub(crate) fn any_word(lists: &[List], test: &dyn Fn(&str) -> bool) -> bool {

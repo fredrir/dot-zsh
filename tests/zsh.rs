@@ -2503,6 +2503,25 @@ fn tests_of_modules_functions_and_chains_are_decided_where_the_build_knows_them(
 }
 
 #[test]
+fn tests_of_what_zsh_sets_as_it_starts_are_decided_until_startup_changes_it() {
+    known_after(&[
+        "f() { d=$CONF/b; [ -n \"$ZSH_VERSION\" ] || { d=$CONF/a; return 1 } }\nf",
+        "f() { d=$CONF/b; [[ -n $ZSH_VERSION ]] || { d=$CONF/a; return 1 } }\nf",
+        "d=$CONF/b\n[[ -z \"${ZSH_VERSION}\" ]] && d=$CONF/a",
+        "d=$CONF/b\n[[ \"$(emulate)\" = zsh ]] || d=$CONF/a",
+        "x=1\nd=$CONF/b\n[ -z \"$x\" ] && d=$CONF/a",
+    ]);
+    picks(&[
+        "ZSH_VERSION=\n[ -n \"$ZSH_VERSION\" ] || d=$CONF/b",
+        "unset ZSH_VERSION\n[[ -n $ZSH_VERSION ]] || d=$CONF/b",
+        "eval \"${NOPE:-ZSH_NAME=}\"\n[[ -n $ZSH_NAME ]] || d=$CONF/b",
+        "f() { local ZSH_VERSION; [[ -n $ZSH_VERSION ]] || d=$CONF/b }\nf",
+        "f() { emulate -L sh; [[ \"$(emulate)\" = zsh ]] || d=$CONF/b }\nf",
+        "x=\n[ -n $x ] && d=$CONF/b",
+    ]);
+}
+
+#[test]
 fn values_the_build_computes_decide_the_tests_that_read_them() {
     let otherwise = "then\n  d=$CONF/b\nelse\n  eval \"$NOPE\"\nfi";
     known_after(&[
@@ -2683,8 +2702,12 @@ fn statements_after_a_return_on_its_line_do_not_run() {
             "e=$CONF/b; [[ -n $HOME ]] && return; e=$CONF/a\n",
         ),
         (
+            "parts/51-unsure.zsh",
+            "g=$CONF/b; [[ -d $PWD ]] && return; g=$CONF/a\n",
+        ),
+        (
             "parts/52-after.zsh",
-            "source $d/x.zsh\nfirst=$picked\nsource $e/x.zsh\n",
+            "source $d/x.zsh\nfirst=$picked\nsource $e/x.zsh\nsecond=$picked\nsource $g/x.zsh\n",
         ),
     ] {
         let path = root.path().join("zsh").join(name);
@@ -2693,8 +2716,21 @@ fn statements_after_a_return_on_its_line_do_not_run() {
     }
     let built = build(root.path(), &[]);
     assert!(built.success(), "{built:?}");
-    let report = same(root.path(), r#"print -r -- "$first $picked""#);
-    assert_eq!(report, "b b\n");
+    let report = same(root.path(), r#"print -r -- "$first $second $picked""#);
+    assert_eq!(report, "b b b\n");
+}
+
+#[test]
+fn a_return_the_build_cannot_decide_keeps_what_was_set_before_it() {
+    picks(&[
+        "f() { [[ -d $PWD ]] && { d=$CONF/b; return 0 }; d=$CONF/a }\nf",
+        "f() { d=$CONF/b; [[ -d $PWD ]] && return; d=$CONF/a }\nf",
+        "f() { d=$CONF/b; [[ -f $PWD ]] || return 1; d=$CONF/a }\nf",
+        "f() {\n  if [[ -d $PWD ]]; then\n    d=$CONF/b\n    return\n  fi\n  d=$CONF/a\n}\nf",
+        "f() { d=$CONF/b; for x in 1 2; do [[ -d $PWD ]] && return; done; d=$CONF/a }\nf",
+        "g() { [[ -d $PWD ]] && { REPLY=b; return 0 }; return 1 }\nf() { g && d=$CONF/$REPLY }\nf",
+        "() { d=$CONF/b; [[ -d $PWD ]] && return; d=$CONF/a }",
+    ]);
 }
 
 #[test]
@@ -3374,6 +3410,35 @@ fn an_option_whose_name_begins_with_no_is_known_by_that_name() {
 }
 
 #[test]
+fn an_anonymous_function_right_after_then_else_or_do_is_compiled() {
+    for (text, expected) in [
+        (
+            "if false; then seen=then; else () { seen=anon }; seen+=after; fi\n",
+            "anonafter",
+        ),
+        ("if true; then () { seen=anon }; fi\n", "anon"),
+        (
+            "while [[ -z ${seen-} ]]; do () { seen=loop }; done\n",
+            "loop",
+        ),
+    ] {
+        let root = fixture();
+        fs::write(root.path().join("zsh/parts/50-anon.zsh"), text).unwrap();
+        let built = build(root.path(), &[]);
+        assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+        assert!(bundle_text(root.path()).contains("seen="), "{text}");
+        let report = "print -r -- ${seen-unset}";
+        let bundle = shell(root.path(), true, report, &[]);
+        assert_eq!(bundle.stdout, format!("{expected}\n"), "{text}");
+        assert_eq!(
+            bundle.stdout,
+            shell(root.path(), false, report, &[]).stdout,
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn a_file_that_asks_for_its_frames_or_line_stays_a_source() {
     for (asks, report) in [
         ("top=${funcstack[1]:t}\n", "print -r -- $top"),
@@ -3382,10 +3447,6 @@ fn a_file_that_asks_for_its_frames_or_line_stays_a_source() {
             "print -r -- $line $where",
         ),
         ("print x*(\nafter=1\n", "print -r -- ${after-unset}"),
-        (
-            "if false; then seen=then; else () { seen=anon }; seen+=after; fi\n",
-            "print -r -- $seen",
-        ),
     ] {
         let root = fixture();
         let part = root.path().join("zsh/parts/50-asks.zsh");

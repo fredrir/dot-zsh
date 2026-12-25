@@ -2,7 +2,9 @@
 //! rewrites what that state decides: sources, helpers and folded commands.
 
 mod aliases;
+mod ambient;
 mod arguments;
+mod barrier;
 mod bindkey;
 mod branches;
 mod changes;
@@ -18,6 +20,7 @@ mod ledger;
 mod listings;
 mod lookups;
 mod loops;
+mod modules;
 mod refusals;
 pub(crate) mod regenerate;
 mod returns;
@@ -125,6 +128,9 @@ pub(crate) struct Compiler {
     place: Option<String>,
     dead: bool,
     loops: Vec<loops::Frame>,
+    drains: Vec<Option<usize>>,
+    scopes: Vec<barrier::Scoped>,
+    parts: Option<defer::Parts>,
     lookups: Vec<(Range<usize>, String)>,
     returns: returns::Hidden,
     stops: bool,
@@ -149,6 +155,9 @@ impl Compiler {
             place: None,
             dead: false,
             loops: Vec::new(),
+            drains: Vec::new(),
+            scopes: Vec::new(),
+            parts: None,
             lookups: Vec::new(),
             returns: returns::Hidden::default(),
             stops: false,
@@ -185,20 +194,45 @@ impl Compiler {
             ..Cx::top(&parse)
         };
         let file = cx.open_file(path);
+        self.compile(&script, &cx.in_file(&file), false)
+            .map(|text| self.compile_queued(text, &cx))
+            .map_err(|reason| Error::Script {
+                path: path.to_path_buf(),
+                reason,
+            })
+    }
+
+    /// Runs `pass` over the target, global startup files included, until a pass
+    /// leaves no unit to compile in place and no completion file to read anew.
+    /// `pass` gives the text of the whole target beside what it made.
+    ///
+    /// A pass is run again only for a place it was the first to record: a unit
+    /// to keep in place, a compinit section to cut short, a completion file.
+    /// A place is recorded once and a recorded place is never a unit again, so
+    /// there is at most one more pass than there are places. A pass that asks
+    /// for another and recorded none is an error and not another pass.
+    pub(crate) fn passes<T>(
+        &mut self,
+        mut pass: impl FnMut(&mut Self) -> Result<(T, String)>,
+    ) -> Result<(T, String)> {
         loop {
             let mark = self.progress.mark();
-            let text = self
-                .compile(&script, &cx.in_file(&file), false)
-                .map(|text| self.compile_queued(text, &cx));
-            let again = text.is_ok() && (self.overlay_regenerated() | self.units_refused());
+            let recorded = self.sticky.recorded();
+            let emulation_changed = self.sticky.emulation_changed;
+            let done = pass(self);
+            let again = match &done {
+                Ok((_, text)) => self.overlay_regenerated() | self.units_refused(text),
+                Err(_) => false,
+            };
             if !again {
                 self.note_refused();
-                return text.map_err(|reason| Error::Script {
-                    path: path.to_path_buf(),
-                    reason,
-                });
+                return done;
+            }
+            if self.sticky.recorded() <= recorded {
+                return Err(Error::Unsettled);
             }
             self.progress.rewind(mark);
+            self.sticky.emulation_changed = emulation_changed;
         }
     }
 
@@ -276,6 +310,7 @@ impl Compiler {
                 .state
                 .set_zero(Some(path.display().to_string()))
         });
+        let barriers = self.progress.ledger.barriers.len();
         let outer = self.returns.enter();
         let (ended, left) = self.sourcing(|this| {
             this.without_loop_control(|this| match whole {
@@ -287,6 +322,7 @@ impl Compiler {
                 false => this.body(|this| this.compile_lists(script, &mut edits, cx, true)),
             })
         });
+        self.place_barriers(script, barriers, &mut edits);
         let hidden = self.returns.leave(outer);
         self.ended_shell = ended && !left;
         if let Some(zero) = zero {

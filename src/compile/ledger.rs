@@ -12,13 +12,16 @@ use crate::syntax::{
 };
 
 use super::arguments::{Arguments, runs_command};
+use super::barrier::Barrier;
 use super::changes::{
-    ASKED, asks, builtin_touches, declare_touches, expression_assigned, for_touches, named_reads,
-    node_touches, redirect_touches, table_touches, text_touches, unknown,
+    ASKED, asks, builtin_touches, declare_touches, expression_assigned, for_touches, let_touches,
+    named_directories, named_reads, node_touches, redirect_touches, table_touches, text_touches,
+    unknown,
 };
 use super::rules::Helper;
-use super::{Compiler, Cx, bindkey};
+use super::{Compiler, Cx, bindkey, modules};
 use crate::diag::Undeferred;
+use crate::eval::alias;
 use crate::eval::expand::{self, Env, Opaque, Var};
 use crate::eval::options::Opt;
 use crate::eval::state::Function;
@@ -33,7 +36,23 @@ pub(super) const ANY: &str = "*";
 const MATCHING: char = '\u{2}';
 const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
+// parameters every statement may go by without naming them
+const AMBIENT: &[&str] = &[
+    "IFS",
+    "LANG",
+    "LC_ALL",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "PWD",
+    "TZ",
+];
+
 pub(super) const COMPS: &str = "_comps";
+pub(super) const COMPDEF: &str = "compdef";
 // a statement that names the table compinit fills, whatever it does with it
 const NAMED: &str = "_comps[]";
 
@@ -44,21 +63,25 @@ pub(super) enum Namespace {
     Completion,
     Exported,
     Function,
+    Module,
     Option,
+    Setting,
     Var,
     Widget,
     Zstyle,
 }
 
 impl Namespace {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Namespace::Alias => "alias",
             Namespace::Bindkey => "bindkey",
             Namespace::Completion => "completion",
             Namespace::Exported => "exported variable",
             Namespace::Function => "function",
+            Namespace::Module => "module",
             Namespace::Option => "option",
+            Namespace::Setting => "setting",
             Namespace::Var => "var",
             Namespace::Widget => "widget",
             Namespace::Zstyle => "zstyle",
@@ -93,6 +116,8 @@ pub(super) enum Touch {
     Code(usize),
     Undone,
     Ends,
+    Drain(usize),
+    Rejoin(usize),
 }
 
 pub(super) type Key = (Namespace, String);
@@ -104,20 +129,31 @@ pub(super) struct Names {
 }
 
 impl Names {
-    pub(super) fn conflict(&self, touch: Touch, (kind, name): &Key) -> Option<Undeferred> {
+    // A plain name meets its own key or one that stands for many, and those sort first: the
+    // rest of a unit's names, thousands for a completion section, are not walked for it.
+    pub(super) fn conflict(&self, touch: Touch, key: &Key) -> Option<Undeferred> {
         if touch == Touch::Ends {
             return Some(Undeferred::EndsLater);
         }
+        let (kind, name) = key;
+        let plain = !wild(name) && !matches!(kind, Namespace::Zstyle | Namespace::Bindkey);
         let found = |set: &BTreeSet<Key>, covers: &dyn Fn(&str) -> bool| {
-            set.iter()
-                .find(|own| own.0 == *kind && covers(&own.1))
-                .map(|own| {
-                    let (kind, name) = (kind.name(), shown(name));
-                    match own.1 == ANY {
-                        true => Undeferred::SetAtRuntime { kind, name },
-                        false => Undeferred::ChangedLater { kind, name },
-                    }
-                })
+            let of_kind = set
+                .range((*kind, String::new())..)
+                .take_while(|own| own.0 == *kind);
+            let mut early = of_kind.clone().take_while(|own| own.1.as_str() <= ANY);
+            let own = match plain {
+                true => early.find(|own| covers(&own.1)).or_else(|| set.get(key)),
+                false => of_kind.clone().find(|own| covers(&own.1)),
+            };
+            own.map(|own| {
+                let ambient = own.0 == Namespace::Setting;
+                let (kind, name) = (kind.name(), shown(name));
+                match own.1 == ANY && !ambient {
+                    true => Undeferred::SetAtRuntime { kind, name },
+                    false => Undeferred::ChangedLater { kind, name },
+                }
+            })
         };
         let styles = *kind == Namespace::Zstyle;
         let defined = |own: &str| match styles && touch == Touch::Call {
@@ -147,12 +183,64 @@ impl Names {
         defined.chain(self.called.iter().map(|key| (Touch::Call, key)))
     }
 
+    // whether the code reads or sets a parameter that may be one of these, local where it would run
+    pub(super) fn shadowed_by(&self, locals: &BTreeSet<String>) -> bool {
+        let named = |key: &Key| {
+            let shadowed = |local: &String| key.1 == ANY || local.eq_ignore_ascii_case(&key.1);
+            key.0 == Namespace::Var && locals.iter().any(shadowed)
+        };
+        self.defined.iter().chain(&self.called).any(named)
+    }
+
+    // the names that are not among those the code had touched earlier
+    pub(super) fn since(&self, before: &Names) -> Names {
+        Names {
+            defined: self.defined.difference(&before.defined).cloned().collect(),
+            called: self.called.difference(&before.called).cloned().collect(),
+        }
+    }
+
     pub(super) fn defines_var(&self, name: &str) -> bool {
         self.defined.contains(&(Namespace::Var, name.to_string()))
     }
 
     pub(super) fn forget_read(&mut self, name: &str) {
         self.called.remove(&(Namespace::Var, name.to_string()));
+    }
+
+    // What any code may go by without naming it: how words split and sort, the time zone, the
+    // directory it runs in, the settings the build keeps no account of, and whether warnings
+    // of new globals are on. Queued code also goes by `zle`, which runs the queue.
+    pub(super) fn go_by_ambient(&mut self) {
+        let vars = AMBIENT
+            .iter()
+            .map(|name| (Namespace::Var, (*name).to_string()));
+        let options = ["zle", "warncreateglobal", "warnnestedvar"];
+        let options = options.map(|name| (Namespace::Option, name.to_string()));
+        self.called.extend(vars.chain(options));
+        self.called.insert((Namespace::Setting, ANY.to_string()));
+    }
+
+    // what the code sets that all later code may go by
+    pub(super) fn sets_ambient(&self) -> Option<&Key> {
+        self.defined.iter().find(|(kind, name)| match kind {
+            Namespace::Setting => name != ANY,
+            Namespace::Var => AMBIENT.contains(&name.as_str()),
+            _ => false,
+        })
+    }
+
+    pub(super) fn options_set(&self) -> impl Iterator<Item = &str> {
+        let options = self.defined.iter().filter(|key| key.0 == Namespace::Option);
+        options.map(|key| key.1.as_str())
+    }
+
+    pub(super) fn defines(&self, kind: Namespace, name: &str) -> bool {
+        self.defined.contains(&(kind, name.to_string()))
+    }
+
+    pub(super) fn reads(&self, kind: Namespace, name: &str) -> bool {
+        self.called.contains(&(kind, name.to_string()))
     }
 }
 
@@ -182,6 +270,9 @@ pub(super) struct Unit {
     pub window: bool,
     pub names: Names,
     pub after: usize,
+    pub parts: Vec<(usize, Names)>,
+    pub compinit: bool,
+    pub compdefs: bool,
 }
 
 #[derive(Debug, Default)]
@@ -196,6 +287,9 @@ pub(super) struct Ledger {
     pub compinit: Option<usize>,
     pub spoiled: Option<Undeferred>,
     code: Vec<Code>,
+    pub barriers: Vec<Barrier>,
+    pub drains: usize,
+    pub senses: BTreeMap<usize, bool>,
 }
 
 // code the startup files queue with `defer`, which runs once startup is over
@@ -209,6 +303,7 @@ enum Code {
 pub(super) struct Mark {
     len: (usize, usize, usize),
     collecting: Option<Names>,
+    barriers: usize,
 }
 
 // what a stretch of code recorded, and where it began
@@ -237,12 +332,14 @@ impl Ledger {
         Mark {
             len: self.len(),
             collecting: self.collecting.clone(),
+            barriers: self.barriers.len(),
         }
     }
 
     pub(super) fn reset(&mut self, mark: Mark) {
         self.truncate(mark.len);
         self.collecting = mark.collecting;
+        self.barriers.truncate(mark.barriers);
     }
 
     pub(super) fn collecting(&self) -> Option<&Names> {
@@ -278,9 +375,19 @@ impl Ledger {
         }
     }
 
+    // an assignment in front of a command holds for the command only: no later code meets it
+    pub(super) fn forget_since(&mut self, began: Began) {
+        self.events.truncate(began.events);
+        self.senses.split_off(&began.events);
+        if let (Some(names), Some(before)) = (&mut self.collecting, began.names) {
+            *names = before;
+        }
+    }
+
     // what ran since `began` is known more closely than it was recorded
     pub(super) fn record_instead(&mut self, began: Began, recorded: Recorded) {
         self.events.truncate(began.events);
+        self.senses.split_off(&began.events);
         self.events.extend(recorded.events);
         self.snapshots.retain(|_, mark| mark.events <= began.events);
         if let (Some(names), Some(before)) = (&mut self.collecting, began.names) {
@@ -334,6 +441,7 @@ impl Ledger {
 
     pub(super) fn truncate(&mut self, (events, units, replaced): (usize, usize, usize)) {
         self.events.truncate(events);
+        self.senses.split_off(&events);
         self.units.truncate(units);
         self.snapshots.retain(|_, mark| mark.events <= events);
         self.compinit = self.compinit.filter(|unit| *unit < units);
@@ -357,7 +465,10 @@ impl Ledger {
     }
 
     pub(super) fn defined(&self) -> impl Iterator<Item = &Key> {
-        let reads = |touch: &Touch| matches!(touch, Touch::Call | Touch::Asked(_));
+        let reads = |touch: &Touch| {
+            let marks = matches!(touch, Touch::Drain(_) | Touch::Rejoin(_));
+            marks || matches!(touch, Touch::Call | Touch::Asked(_))
+        };
         let events = self.events.iter().filter(move |(touch, _)| !reads(touch));
         events.map(|(_, key)| key)
     }
@@ -373,9 +484,28 @@ impl Ledger {
         }
     }
 
+    // where a deferred compinit stood, the bundle reads `fpath` for it and defines a `compdef`
+    // that queues: code queued before that place would meet both where the sources have neither
+    // whether `warn_create_global` may be on where the next unit stands: set, or set by a name
+    // the build cannot tell, and not put back off since
+    pub(super) fn warns_of_globals(&self) -> bool {
+        let named = |name: &str| name == "warncreateglobal" || name == ANY;
+        let sets = |(_, (touch, (kind, name))): &(usize, &(Touch, Key))| {
+            *touch == Touch::Define && *kind == Namespace::Option && named(name)
+        };
+        let last = self.events.iter().enumerate().rev().find(sets);
+        last.is_some_and(|(at, (_, (_, name)))| name == ANY || self.senses.get(&at) != Some(&false))
+    }
+
+    pub(super) fn stand_in(&mut self) {
+        let read = (Touch::Call, (Namespace::Var, "fpath".to_string()));
+        let stub = (Touch::Define, (Namespace::Function, COMPDEF.to_string()));
+        self.events.extend([read, stub]);
+    }
+
     // a deferred completion setup leaves a compdef that queues in its place, so the name is defined either way
     fn stands_in(&mut self, key: &Key) -> bool {
-        let stand_in = *key == (Namespace::Function, "compdef".to_string());
+        let stand_in = *key == (Namespace::Function, COMPDEF.to_string());
         match self
             .compinit
             .filter(|_| stand_in && self.collecting.is_none())
@@ -404,7 +534,11 @@ impl Ledger {
         let touched = |(touch, key): (Touch, &Key)| match touch {
             Touch::Queued(_) => binds.conflict(Touch::Define, key).is_some(),
             Touch::Define | Touch::Call | Touch::Ends => binds.conflict(touch, key).is_some(),
-            Touch::Asked(_) | Touch::Code(_) | Touch::Undone => false,
+            Touch::Asked(_)
+            | Touch::Code(_)
+            | Touch::Undone
+            | Touch::Drain(_)
+            | Touch::Rejoin(_) => false,
         };
         let since = self.events[unit.after.min(self.events.len())..]
             .iter()
@@ -469,7 +603,11 @@ impl Ledger {
                     (Touch::Call, (Namespace::Function, callee)) => {
                         let nested = defined.get(callee.as_str()).copied();
                         let called = nested.or_else(|| self.bodies.get(callee));
-                        if nested.is_none() && (callee == ANY || opaque(callee, called.is_some())) {
+                        let shipped = called.is_none() && SHIPPED.contains(&callee.as_str());
+                        if shipped {
+                        } else if nested.is_none()
+                            && (callee == ANY || opaque(callee, called.is_some()))
+                        {
                             touches.extend(unknown());
                         } else if let Some(called) = called {
                             if seen.insert((callee, inner.clone(), forked)) {
@@ -585,6 +723,7 @@ impl Compiler {
                     Some(body) if !opaque(name, true) => {
                         self.progress.ledger.running(body, Scope::Called, &opaque)
                     }
+                    None if SHIPPED.contains(&name.as_str()) => (Vec::new(), BTreeMap::new()),
                     called if opaque(name, called.is_some()) => (unknown(), BTreeMap::new()),
                     _ => (started(name), BTreeMap::new()),
                 }
@@ -681,6 +820,12 @@ impl Compiler {
     // the names a touch is recorded under, its own last
     fn keys(&self, touch: Touch, key: Key) -> Vec<Key> {
         let state = &self.progress.state;
+        if (touch, key.0) == (Touch::Call, Namespace::Alias) {
+            let turn = state.alias_table.named_in_turn(&key.1);
+            let turn = turn.unwrap_or_else(|| vec![ANY.to_string()]);
+            let turn = turn.into_iter().map(|name| (Namespace::Alias, name));
+            return turn.chain([key]).collect();
+        }
         if key.0 != Namespace::Var {
             return vec![key];
         }
@@ -698,8 +843,16 @@ impl Compiler {
         let name = tied(&key.1).unwrap_or(&key.1).to_string();
         let exported = touch == Touch::Define && self.may_export(&name);
         let exported = exported.then(|| (Namespace::Exported, name.clone()));
+        let described: &[&str] = match name.as_str() {
+            "TERM" => &["terminfo", "termcap"],
+            _ => &[],
+        };
+        let described = described
+            .iter()
+            .map(|table| (Namespace::Var, (*table).to_string()));
         exported
             .into_iter()
+            .chain(described)
             .chain([(Namespace::Var, name)])
             .collect()
     }
@@ -796,7 +949,9 @@ impl Compiler {
     }
 
     pub(super) fn record_call(&mut self, name: &str) -> Vec<(Touch, Key)> {
-        let touches = vec![(Touch::Call, (Namespace::Function, name.to_string()))];
+        let mut touches = vec![(Touch::Call, (Namespace::Function, name.to_string()))];
+        let helper = Helper::parse(name).filter(|helper| self.helper_matches(*helper));
+        touches.extend(helper.into_iter().flat_map(helper_touches));
         self.record(touches.clone());
         touches
     }
@@ -832,8 +987,21 @@ impl Compiler {
     fn record_substituted(&mut self, word: &Word) {
         let expansions = word.expansions();
         let substituted = expansions.substitutions.iter().map(|found| &found.body);
+        let mut forked = false;
         for program in substituted.chain(&expansions.processes) {
             self.record_reads(&program.lists);
+            forked = true;
+        }
+        match written_process(word) {
+            Some(Ok(program)) => {
+                self.record_reads(&program.lists);
+                forked = true;
+            }
+            Some(Err(())) => drop(self.record_unknown()),
+            None => {}
+        }
+        if forked {
+            self.record(alias_reads(word.text()));
         }
     }
 
@@ -859,9 +1027,7 @@ impl Compiler {
         aliases_applied: bool,
     ) -> Vec<(Touch, Key)> {
         if let Some(helper) = Helper::parse(name).filter(|helper| self.helper_matches(*helper)) {
-            for var in helper.assigns() {
-                self.record_assign(var, false);
-            }
+            self.record(helper_touches(helper));
             return Vec::new();
         }
         if options_hidden(name, args, &self.progress.state) {
@@ -886,7 +1052,10 @@ impl Compiler {
                 return Vec::new();
             }
             Some(Known::Trap) if self.exit_trap(args) => return Vec::new(),
-            Some(Known::Trap | Known::Emulate) => {
+            Some(command @ (Known::Trap | Known::Emulate)) => {
+                if command == Known::Trap {
+                    self.record(table_touches(command, &values, ""));
+                }
                 let in_function = self.progress.state.in_function();
                 code_run_in_shell(
                     name,
@@ -902,10 +1071,12 @@ impl Compiler {
             Some(ShellCode::Read(body)) => self.record_body(&body, Scope::Called),
             Some(ShellCode::Unknown) => self.record_unknown(),
             None => {
+                let began = self.progress.ledger.events.len();
                 let mut out = Vec::new();
                 for (touch, key) in command_touches(name, &values) {
                     out.extend(self.touch_with(touch, key, aliases_applied));
                 }
+                self.options_sensed(name, args, began);
                 out
             }
         }
@@ -1053,7 +1224,10 @@ fn changes(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
         Some(Known::Print) => option_arguments(values, "CfuvxX", 'v')
             .map(assign)
             .collect(),
-        Some(Known::Printf) => option_arguments(values, "v", 'v').map(assign).collect(),
+        Some(Known::Printf) => option_arguments(values, "v", 'v')
+            .map(assign)
+            .chain(printf_reads(values))
+            .collect(),
         Some(Known::Getopts) => values
             .get(1)
             .map(String::as_str)
@@ -1061,11 +1235,7 @@ fn changes(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
             .chain(["OPTARG", "OPTIND"])
             .map(assign)
             .collect(),
-        Some(Known::Let) => values
-            .iter()
-            .flat_map(|value| expression_assigned(value))
-            .map(|name| assign(&name))
-            .collect(),
+        Some(Known::Let) => values.iter().flat_map(|value| let_touches(value)).collect(),
         Some(Known::Zparseopts) => zparseopts_targets(values)
             .iter()
             .map(|name| assign(name))
@@ -1087,17 +1257,7 @@ fn changes(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
         ) => table_touches(command, values, &flags),
         Some(command) if command.declares() => declare_touches(values),
         Some(Known::Zstyle) => zstyle_touches(values),
-        Some(Known::Zle) => {
-            let widget = match values.first().map(String::as_str) {
-                Some("-N" | "-C" | "-D") => values.get(1),
-                Some("-A") => values.get(2),
-                _ => None,
-            };
-            widget
-                .map(|widget| define(Namespace::Widget, widget))
-                .into_iter()
-                .collect()
-        }
+        Some(Known::Zle) => zle_touches(values),
         Some(Known::Compdef) if !flags.contains(['k', 'K', 'p', 'P', 'e']) => values
             .iter()
             .filter(|value| !value.starts_with('-'))
@@ -1111,7 +1271,14 @@ fn changes(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
             .collect(),
         Some(Known::AddZshHook) => operands
             .take(1)
-            .map(|hook| define(Namespace::Var, &format!("{hook}_functions")))
+            .flat_map(|hook| {
+                let hooks = format!("{hook}_functions");
+                [
+                    (Touch::Call, (Namespace::Var, static_name(&hooks))),
+                    define(Namespace::Var, &hooks),
+                ]
+            })
+            .chain([shipped_call(name)])
             .collect(),
         Some(Known::Bindkey) => bindkey::touches(values),
         _ if static_name(name) == ANY => unknown(),
@@ -1120,12 +1287,50 @@ fn changes(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
     }
 }
 
+// a call of a function zsh ships needs the function there, as an `autoload` leaves it
+fn shipped_call(name: &str) -> (Touch, Key) {
+    (Touch::Call, (Namespace::Function, name.to_string()))
+}
+
+// `zle -N`, `-C` and `-D` set a widget; `-A OLD NEW` reads one and sets the other
+fn zle_touches(values: &[String]) -> Vec<(Touch, Key)> {
+    let widget = |touch, name: &String| (touch, (Namespace::Widget, static_name(name)));
+    match (
+        values.first().map(String::as_str),
+        values.get(1),
+        values.get(2),
+    ) {
+        (Some("-N" | "-C" | "-D"), Some(new), _) => vec![widget(Touch::Define, new)],
+        (Some("-A"), Some(old), Some(new)) => {
+            vec![widget(Touch::Call, old), widget(Touch::Define, new)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+// what a call of one of the build's helpers reads and sets: the lists they add to, and the
+// search path a command is looked up on
+fn helper_touches(helper: Helper) -> Vec<(Touch, Key)> {
+    let var = |name: &str| (Namespace::Var, name.to_string());
+    let lists = helper.assigns().iter();
+    let mut out: Vec<(Touch, Key)> = lists
+        .flat_map(|name| [(Touch::Call, var(name)), (Touch::Define, var(name))])
+        .collect();
+    if matches!(
+        helper,
+        Helper::HasCmd | Helper::CachedEval | Helper::AddPlugins
+    ) {
+        out.push((Touch::Call, var("path")));
+    }
+    out
+}
+
 fn zstyle_touches(values: &[String]) -> Vec<(Touch, Key)> {
     let style = |touch, pair: &[String]| (touch, (Namespace::Zstyle, static_name(&pair.join(" "))));
     let any = |touch| (touch, (Namespace::Zstyle, ANY.to_string()));
     let set = |name: &String| (Touch::Define, assigned(name));
     let Some((option, rest)) = values.split_first() else {
-        return Vec::new();
+        return vec![any(Touch::Call)];
     };
     let pair = rest.get(..2);
     match option.as_str() {
@@ -1154,6 +1359,7 @@ fn zstyle_touches(values: &[String]) -> Vec<(Touch, Key)> {
                 .collect(),
             _ => vec![any(Touch::Define)],
         },
+        "-L" => vec![any(Touch::Call)],
         option if option.starts_with('-') => Vec::new(),
         _ => values
             .get(..2)
@@ -1161,6 +1367,42 @@ fn zstyle_touches(values: &[String]) -> Vec<(Touch, Key)> {
             .into_iter()
             .collect(),
     }
+}
+
+// the words `printf` formats, after its options and the format
+fn printf_reads(values: &[String]) -> Vec<(Touch, Key)> {
+    let (_, rest) = options(values, "v", "");
+    let words = rest.iter().skip(1);
+    words.filter_map(|word| numbers_read(word)).collect()
+}
+
+// zsh reads the text of a substitution when it runs it, with the aliases there are then: each
+// plain word of it may be one, or end in the suffix of one, which the build does not expand there
+fn alias_reads(text: &str) -> Vec<(Touch, Key)> {
+    let named = alias::words(text).flat_map(|word| {
+        let suffix = word.rsplit_once('.').map(|(_, suffix)| suffix);
+        std::iter::once(word).chain(suffix)
+    });
+    named
+        .map(|word| (Touch::Call, (Namespace::Alias, word.to_string())))
+        .collect()
+}
+
+// `=(list)` at the start of a word runs the list as any process substitution does; with more
+// behind it the build does not say where the list ends
+fn written_process(word: &Word) -> Option<std::result::Result<crate::syntax::Program, ()>> {
+    let rest = word.text().strip_prefix("=(")?;
+    let list = rest.strip_suffix(')').ok_or(());
+    Some(list.and_then(|list| script::parse(list).map_err(drop)))
+}
+
+// `printf` reads the word for a number as arithmetic: a bare name is a parameter
+fn numbers_read(operand: &str) -> Option<(Touch, Key)> {
+    let named = operand.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+        && operand
+            .chars()
+            .all(|c| c == '_' || c.is_ascii_alphanumeric());
+    named.then(|| (Touch::Call, (Namespace::Var, operand.to_string())))
 }
 
 fn style_applies(define: &str, read: &str) -> bool {
@@ -1340,11 +1582,13 @@ pub(super) fn expansion_touches(simple: &Simple, read: Read) -> Vec<(Touch, Key)
     }
     for (word, scalar) in expanded(simple) {
         let read = read(word, scalar);
+        let named = named_directories(word.text());
         let unread = |(touch, key): &(Touch, Key)| {
             let name = key.1.trim_start_matches(ASKED);
             let name = name.split_once('[').map_or(name, |(base, _)| base);
             (*touch, key.0) == (Touch::Call, Namespace::Var)
                 && key.1 != ANY
+                && !named.iter().any(|directory| directory == name)
                 && read.as_ref().is_some_and(|read| !read.contains(name))
         };
         touches.extend(
@@ -1352,6 +1596,7 @@ pub(super) fn expansion_touches(simple: &Simple, read: Read) -> Vec<(Touch, Key)
                 .into_iter()
                 .filter(|touch| !unread(touch)),
         );
+        touches.extend(numbers_read(word.text()).filter(|_| scalar));
     }
     touches.extend(redirect_touches(&simple.redirects));
     touches
@@ -1440,8 +1685,8 @@ fn code_run_in_shell(
             let (code, signals) = args.split_first()?;
             let runs = |signal: &Word| match expand::arg(signal, env).as_deref() {
                 None | Some("DEBUG" | "ZERR" | "ERR") => Some(false),
-                Some("EXIT" | "0") if in_function => Some(true),
-                Some(_) => None,
+                Some("EXIT" | "0") if !in_function => None,
+                Some(_) => Some(true),
             };
             let code = expand::arg(code, env);
             return match signals.iter().filter_map(runs).collect::<Vec<_>>() {
@@ -1607,6 +1852,8 @@ fn read(name: &str, env: &dyn Env) -> Key {
             (kind, name) => (kind, option_name(&name)),
         },
         "keymaps" => (Namespace::Bindkey, format!("{ANY} {ANY}")),
+        "builtins" | "dis_builtins" => (Namespace::Module, ANY.to_string()),
+        "modules" => entry(Namespace::Module),
         "commands" => (Namespace::Var, "path".to_string()),
         base => (Namespace::Var, tied(base).unwrap_or(base).to_string()),
     }
@@ -1614,10 +1861,22 @@ fn read(name: &str, env: &dyn Env) -> Key {
 
 // a command zsh has to start is looked up on the path and handed the exported variables
 fn started(name: &str) -> Vec<(Touch, Key)> {
-    if BUILTINS.contains(&name) {
-        return Vec::new();
+    match () {
+        () if HARMLESS.contains(&name) || SHIPPED.contains(&name) => Vec::new(),
+        () if BUILTINS.contains(&name) => unmodelled(name),
+        () if modules::of_builtin(name).is_some() => {
+            modules::builtin_reads(name).into_iter().collect()
+        }
+        () => external(name),
     }
-    external(name)
+}
+
+// a builtin the build keeps no account of may set what any later statement goes by
+fn unmodelled(name: &str) -> Vec<(Touch, Key)> {
+    let setting = (Touch::Define, (Namespace::Setting, name.to_string()));
+    std::iter::once(setting)
+        .chain(modules::builtin_reads(name))
+        .collect()
 }
 
 fn external(name: &str) -> Vec<(Touch, Key)> {
@@ -1633,6 +1892,68 @@ fn external(name: &str) -> Vec<(Touch, Key)> {
 // what these do to files is the same wherever they are found and whatever is exported
 const FILE_UTILITIES: &[&str] = &[
     "cat", "chmod", "cp", "ln", "mkdir", "mv", "rm", "rmdir", "tee", "touch",
+];
+
+// builtins that change nothing a later statement could tell, beyond what their words name
+const HARMLESS: &[&str] = &[
+    "-",
+    ".",
+    ":",
+    "[",
+    "bg",
+    "break",
+    "builtin",
+    "bye",
+    "command",
+    "compadd",
+    "comparguments",
+    "compcall",
+    "compdescribe",
+    "compfiles",
+    "compgroups",
+    "compquote",
+    "compset",
+    "comptags",
+    "comptry",
+    "compvalues",
+    "continue",
+    "disown",
+    "echo",
+    "exec",
+    "exit",
+    "false",
+    "fg",
+    "jobs",
+    "log",
+    "logout",
+    "nocorrect",
+    "noglob",
+    "pwd",
+    "return",
+    "suspend",
+    "test",
+    "times",
+    "true",
+    "type",
+    "wait",
+    "whence",
+    "where",
+    "which",
+    "zcompile",
+];
+
+// functions zsh ships that the build has an account of
+const SHIPPED: &[&str] = &[
+    "add-zle-hook-widget",
+    "add-zsh-hook",
+    "bashcompinit",
+    "colors",
+    "compaudit",
+    "compinit",
+    "is-at-least",
+    "regexp-replace",
+    "select-word-style",
+    "zrecompile",
 ];
 
 const BUILTINS: &[&str] = &[
@@ -1815,10 +2136,7 @@ fn read_body_in(lists: &[List], in_function: bool, open: &mut Vec<PathBuf>) -> B
     let mut anonymous = Vec::new();
     let mut functions = BTreeMap::new();
     let mut touches: Vec<(Touch, Key)> = Vec::new();
-    let mut subshells: Vec<Body> = walk::forked(lists)
-        .into_iter()
-        .map(|forked| read_body_in(forked, in_function, open))
-        .collect();
+    let mut subshells = forked_bodies(lists, in_function, open, &mut touches);
     for (_, command) in &commands {
         match command {
             Command::Subshell(body) => {
@@ -1894,6 +2212,28 @@ fn read_body_in(lists: &[List], in_function: bool, open: &mut Vec<PathBuf>) -> B
         functions,
         lists: Rc::default(),
     }
+}
+
+// the code the words of a body run in a shell of their own, and the aliases zsh reads it with
+fn forked_bodies(
+    lists: &[List],
+    in_function: bool,
+    open: &mut Vec<PathBuf>,
+    touches: &mut Vec<(Touch, Key)>,
+) -> Vec<Body> {
+    let mut bodies: Vec<Body> = walk::forked(lists)
+        .into_iter()
+        .map(|forked| read_body_in(forked, in_function, open))
+        .collect();
+    for word in walk::forking(lists) {
+        touches.extend(alias_reads(word.text()));
+        match written_process(word) {
+            Some(Ok(program)) => bodies.push(read_body_in(&program.lists, in_function, open)),
+            Some(Err(())) => touches.extend(unknown()),
+            None => {}
+        }
+    }
+    bodies
 }
 
 // the names a declaration in a function makes local: none with `-g`, `export`, or options the build cannot read

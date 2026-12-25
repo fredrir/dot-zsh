@@ -160,3 +160,24 @@ fn an_alias_that_names_a_returning_alias_on_one_path_may_return() {
     removed.maybe_remove(false, "maybe");
     assert!(removed.may_return("maybe"), "{removed:?}");
 }
+
+#[test]
+fn an_alias_names_in_turn_the_aliases_its_texts_may_name() {
+    let mut table = Table::default();
+    table.define(Kind::Regular, "ll", Some("ls -l".to_string()));
+    table.define(Kind::Regular, "ls", Some("ls --color".to_string()));
+    table.define(Kind::Regular, "lt", Some("ll -t".to_string()));
+    table.define(Kind::Regular, "run", None);
+    let named = |table: &Table, word: &str| table.named_in_turn(word);
+    assert_eq!(named(&table, "lt"), Some(vec!["ll".into(), "ls".into()]));
+    assert_eq!(named(&table, "other"), Some(Vec::new()));
+    assert_eq!(named(&table, "run"), None);
+    let mut one_path = table.clone();
+    one_path.remove(false, "lt");
+    one_path.merge(&table);
+    assert_eq!(named(&one_path, "lt"), Some(vec!["ll".into(), "ls".into()]));
+    table.maybe_remove(false, "lt");
+    assert_eq!(named(&table, "lt"), Some(vec!["ll".into(), "ls".into()]));
+    table.forget("ll");
+    assert_eq!(named(&table, "lt"), None);
+}

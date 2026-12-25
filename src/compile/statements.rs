@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::syntax::{Command, List, Pipe, Simple, Word};
 
 use super::branches::dropped_returns;
+use super::defer::Parts;
 use super::{Compiler, Cx};
 use crate::diag::Diagnostic;
 use crate::eval::alias;
@@ -30,10 +31,12 @@ impl Compiler {
                 let before = &lists[..window.lists.start];
                 let ended = self.file_lists(script, before, events, edits, cx);
                 let inside = &lists[window.lists.clone()];
+                self.parts = Some(Parts::default());
                 let (_, names) = self.collect_unit(cx, |this, cx| {
                     this.file_lists(script, inside, events, edits, cx)
                 });
-                self.wrap_window(script, &window, edits, origin, names);
+                let parts = self.parts.take().unwrap_or_default().upto_compinit(inside);
+                self.wrap_window(script, &window, edits, origin, names, parts);
                 let rest = &lists[window.lists.end..];
                 self.file_lists(script, rest, events, edits, cx) || ended
             }
@@ -105,6 +108,7 @@ impl Compiler {
         edits.replace_lines(section.lines.clone(), section.text(getent));
     }
 
+    // one barrier may stand in a list, and what it runs ahead of ends where the list does;
     // the lookups answered for a statement hold for its own text only
     fn walk_lists(
         &mut self,
@@ -115,9 +119,14 @@ impl Compiler {
         edits: &mut Edits,
         cx: &Cx,
     ) -> bool {
+        self.drains.push(None);
+        self.nest_parts(true);
         let outer = std::mem::take(&mut self.lookups);
         let ended = self.walk_segments(script, lists, segments, events, edits, cx);
         self.lookups = outer;
+        self.nest_parts(false);
+        let drain = self.drains.pop().flatten();
+        self.rejoin(drain);
         ended
     }
 
@@ -145,10 +154,11 @@ impl Compiler {
             let start = segment
                 .as_ref()
                 .map_or(index, |segment| segment.lists.start);
-            units = self.status_read(units, lists.get(start));
             let in_section = section
                 .as_ref()
                 .filter(|section| section.segments.contains(&position));
+            let guarded = in_section.is_some_and(|section| position != section.segments.start);
+            units = self.segment_begins(units, lists, start, !guarded);
             if events && in_section.is_none() {
                 parse = Some(self.progress.state.alias_table.clone());
             }
@@ -242,6 +252,8 @@ impl Compiler {
         let place = std::mem::replace(&mut self.place, cx.location());
         let dead = self.dead;
         self.dead |= cx.scope.dead;
+        let free = self.drains.last().is_some_and(Option::is_none);
+        let opened = free.then(|| self.open_barrier(script, list, None, cx));
         let watch = self.watch(list);
         let scanned = self.progress.state.options.get(Opt::HashListAll);
         let result = self.watched(script, list, lines, edits, cx);
@@ -251,6 +263,11 @@ impl Compiler {
         }
         self.names_directories();
         self.noticed(watch);
+        if let (Some(drain), Some(slot)) =
+            (self.close_barrier(opened.flatten()), self.drains.last_mut())
+        {
+            *slot = Some(drain);
+        }
         self.place = place;
         self.dead = dead;
         result
@@ -289,7 +306,7 @@ impl Compiler {
             return (None, false);
         }
         if list.sublist.pipe.next.is_some() {
-            return self.command(script, &stage.command, None, edits, cx);
+            return self.command(script, &stage.command, None, edits, &cx.redirected());
         }
         self.command(script, &list.sublist.pipe.command, lines, edits, cx)
     }
@@ -399,7 +416,7 @@ impl Compiler {
                 let targets: Vec<&Word> = redirects.iter().map(|to| &to.target).collect();
                 self.targets_may_stop(&targets);
                 self.forget_node(cmd);
-                self.command(script, inner, None, edits, cx)
+                self.command(script, inner, None, edits, &cx.redirected())
             }
             Command::Time(Some(timed)) => {
                 let list = List {

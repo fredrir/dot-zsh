@@ -363,10 +363,12 @@ impl Compiler {
         cx: &Cx,
     ) -> Option<String> {
         let mut text = String::new();
+        let mut units = self.progress.ledger.units.len();
         for value in values {
             self.progress.state.set(var, Var::Scalar(value.clone()));
             text.push_str(&format!("{var}={}\n", quote::word(value)));
             for (simple, line) in simples {
+                units = self.statement_begins(units, simple);
                 let cx = &cx.at_line(*line);
                 let file = self.sources(simple);
                 let (replacement, ends) = self.simple(simple, true, cx);

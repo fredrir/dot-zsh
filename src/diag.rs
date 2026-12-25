@@ -42,6 +42,8 @@ pub enum Error {
     Script { path: PathBuf, reason: Declined },
     #[error("{}", lines(.0))]
     Redefined(Vec<Redefinition>),
+    #[error("deferred code did not settle: a pass asked for another and recorded no place")]
+    Unsettled,
     #[error("{}: unsupported characters in output path", .0.display())]
     OutputPath(PathBuf),
     #[error("{}: not UTF-8", .0.display())]
@@ -251,6 +253,8 @@ pub enum Undeferred {
     PrecmdHook,
     #[error("aliases: {0}")]
     Aliases(Unexpanded),
+    #[error("aliases unknown after code the build cannot read")]
+    Unread,
     #[error("its status is read")]
     StatusRead,
     #[error("fpath set with compinit")]
@@ -263,6 +267,20 @@ pub enum Undeferred {
     CompinitReturn,
     #[error("compinit section shares lines")]
     CompinitSharesLines,
+    #[error("changes {0}")]
+    Changes(String),
+    #[error("runs {0}, which the build keeps no account of")]
+    Unaccounted(String),
+    #[error("reads {0}")]
+    Reads(String),
+    #[error("uses the terminal")]
+    Terminal,
+    #[error("sets the positional parameters")]
+    Positional,
+    #[error("TRAPEXIT")]
+    ExitTrap,
+    #[error("warn_create_global may be set")]
+    WarnsOfGlobals,
     #[error("{kind} {name} changed later")]
     ChangedLater { kind: &'static str, name: String },
     #[error("{kind} names set at runtime, {kind} {name} changed later")]
@@ -444,6 +462,14 @@ pub enum Diagnostic {
         place: PathBuf,
         reason: Undeferred,
     },
+    RunsDeferred {
+        place: String,
+    },
+    DeferredFrom {
+        place: PathBuf,
+        reason: Undeferred,
+        line: usize,
+    },
     AliasNotExpanded {
         place: String,
         alias: Option<String>,
@@ -512,6 +538,20 @@ impl fmt::Display for Diagnostic {
             }
             Self::NotDeferred { place, reason } => {
                 write!(formatter, "{}: {reason}; not deferred", place.display())
+            }
+            Self::RunsDeferred { place } => {
+                write!(
+                    formatter,
+                    "{place}: runs what is deferred before it when reached"
+                )
+            }
+            Self::DeferredFrom {
+                place,
+                reason,
+                line,
+            } => {
+                let place = place.display();
+                write!(formatter, "{place}: {reason}; deferred from line {line}")
             }
             Self::AliasNotExpanded {
                 place,

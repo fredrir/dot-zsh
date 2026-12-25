@@ -41,6 +41,16 @@ pub(super) struct Scope<'a> {
     pub dead: bool,
     pub deferral_suspended: bool,
     pub startup: bool,
+    pub reach: Reach,
+}
+
+// whether every path runs the code, and whether its input and output are the shell's own
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Reach {
+    #[default]
+    Always,
+    Sometimes,
+    Redirected,
 }
 
 #[derive(Clone, Copy)]
@@ -94,6 +104,26 @@ impl<'a> Cx<'a> {
     pub(super) fn in_dead_code(&self) -> Self {
         let scope = Scope {
             dead: true,
+            ..self.scope
+        };
+        Self { scope, ..*self }
+    }
+
+    pub(super) fn on_some_paths(&self) -> Self {
+        let reach = match self.scope.reach {
+            Reach::Redirected => Reach::Redirected,
+            Reach::Always | Reach::Sometimes => Reach::Sometimes,
+        };
+        let scope = Scope {
+            reach,
+            ..self.scope
+        };
+        Self { scope, ..*self }
+    }
+
+    pub(super) fn redirected(&self) -> Self {
+        let scope = Scope {
+            reach: Reach::Redirected,
             ..self.scope
         };
         Self { scope, ..*self }
