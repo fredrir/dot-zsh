@@ -5,6 +5,10 @@
 //! test. A command behind tests the build decides is the first as well: such
 //! a test changes nothing. Only the lookup is answered: what the expansion
 //! does with the path stays in the text.
+//!
+//! A lookup the build answers leaves zsh's table of commands unfilled where
+//! the sources fill it. Code that shows the difference, `unhash`, `hash`, or
+//! `hash_list_all` turned off, has every lookup of its target left to zsh.
 
 use std::ops::Range;
 
@@ -29,7 +33,8 @@ impl Compiler {
     ) -> Vec<(Range<usize>, String)> {
         let known = self.progress.state.options.get(Opt::KshArrays) == Some(false);
         let reads = |list: &&List| script.text[list.span.clone()].contains(TABLE);
-        let Some(list) = list.filter(reads).filter(|_| known && !cx.analysis) else {
+        let answered = known && !cx.analysis && !self.sticky.table_shown;
+        let Some(list) = list.filter(reads).filter(|_| answered) else {
             return Vec::new();
         };
         let mut answers = Vec::new();
@@ -44,6 +49,26 @@ impl Compiler {
                 .map(|(_, next)| &**next);
         }
         answers
+    }
+
+    /// Notes that compiled code shows what zsh's table of commands holds; the
+    /// target is compiled again with its lookups left to zsh.
+    pub(super) fn table_shown(&mut self) {
+        if !self.dead && !self.sticky.table_shown {
+            self.sticky.table_shown = true;
+            self.sticky.recompile = true;
+        }
+    }
+
+    /// The same for `hash` and `unhash` of commands, by their arguments.
+    pub(super) fn table_command(&mut self, name: &str, args: &[crate::syntax::Word]) {
+        let other = |arg: &crate::syntax::Word| {
+            let text = arg.text();
+            text.starts_with('-') && text.contains(['d', 'f', 'a', 's'])
+        };
+        if matches!(name, "hash" | "unhash") && !args.iter().any(other) {
+            self.table_shown();
+        }
     }
 
     fn answers(&self, text: &str, command: &Command) -> Vec<(Range<usize>, String)> {

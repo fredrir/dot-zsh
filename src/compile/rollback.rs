@@ -199,6 +199,7 @@ pub(super) struct Sticky {
     pub regenerated: BTreeMap<PathBuf, String>,
     pub in_place: BTreeMap<(PathBuf, bool), Kept>,
     pub recompile: bool,
+    pub table_shown: bool,
     pub dumps: BTreeSet<crate::emit::compdump::Place>,
 }
 

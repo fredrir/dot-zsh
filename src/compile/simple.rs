@@ -66,6 +66,9 @@ impl Compiler {
         let aliases_applied = invoked.len() == simple.words.len() && self.alias_call(&name, args);
         let callable = self.callable(&name);
         let builtin = callable.is_none() && !self.progress.state.opaque(&name, false);
+        if builtin {
+            self.table_command(&name, args);
+        }
         if builtin && matches!(name.as_str(), "cd" | "chdir" | "pushd" | "popd") {
             self.change_directory(args, cx);
             return (None, false);
@@ -237,7 +240,7 @@ impl Compiler {
         rewrite: bool,
         cx: &Cx,
     ) -> (Option<String>, bool) {
-        match helper {
+        let (text, ended) = match helper {
             Helper::CachedEval => rules::cached_eval(self, args, rewrite, cx),
             Helper::AddPath | Helper::AddPluginPath | Helper::AddPlugins | Helper::AddFpath => {
                 rules::helper(self, helper, args, rewrite)
@@ -248,7 +251,15 @@ impl Compiler {
                 (self.queue_source(args, code, rewrite, cx), false)
             }
             Helper::HasCmd => (None, false),
-        }
+        };
+        // the helper's own lookup filled zsh's table of commands
+        let asked = matches!(helper, Helper::CachedEval | Helper::AddPlugins);
+        let filled = self.sticky.table_shown && asked;
+        let text = text.map(|text| match filled {
+            true => format!(": ${{+commands[:]}}\n{text}"),
+            false => text,
+        });
+        (text, ended)
     }
 
     fn track_aliases(&mut self, command: Known, args: &[Word]) {

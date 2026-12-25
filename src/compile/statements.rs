@@ -8,6 +8,7 @@ use super::branches::dropped_returns;
 use super::{Compiler, Cx};
 use crate::diag::Diagnostic;
 use crate::eval::alias;
+use crate::eval::options::Opt;
 use crate::integrations::compinit;
 use crate::syntax::edits::Edits;
 use crate::syntax::script::{Script, Segment};
@@ -226,7 +227,12 @@ impl Compiler {
         let dead = self.dead;
         self.dead |= cx.scope.dead;
         let watch = self.watch(list);
+        let scanned = self.progress.state.options.get(Opt::HashListAll);
         let result = self.watched(script, list, lines, edits, cx);
+        let scans = self.progress.state.options.get(Opt::HashListAll);
+        if scanned == Some(true) && scans == Some(false) {
+            self.table_shown();
+        }
         self.noticed(watch);
         self.place = place;
         self.dead = dead;

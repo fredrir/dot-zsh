@@ -5,6 +5,7 @@ use crate::syntax::{Command, Cond, List, Logic, Operation, Part, Program, Simple
 use super::Compiler;
 use super::rules::{self, Helper};
 use crate::eval::expand::{self, Env, Opaque, Var};
+use crate::eval::options::Opt;
 use crate::exec::observe;
 use crate::exec::probe;
 use crate::syntax::known::Known;
@@ -62,7 +63,7 @@ impl Compiler {
                             && self.helper_matches(Helper::HasCmd) =>
                     {
                         let name = expand::arg(name, self.env(decide))?;
-                        Some(self.progress.state.lists(&name)?)
+                        self.is_command(&name, decide)
                     }
                     [test, operator, operand, close]
                         if test.text() == "["
@@ -257,13 +258,22 @@ impl Compiler {
         }
         if let Some(name) = command_test_expansion(expr) {
             let name = expand::scalar(&script::word(name), self.env(decide))?;
-            return self.progress.state.lists(&name);
+            return self.is_command(&name, decide);
         }
         if let Some(number) = self.number(expr, decide) {
             return Some(number);
         }
         let (name, negated) = walk::command_test(expr)?;
-        Some(self.progress.state.lists(name)? != negated)
+        Some(self.is_command(name, decide)? != negated)
+    }
+
+    // `$+commands[name]` is not a subscript with `ksh_arrays` on, and arithmetic refuses it
+    // and a test that is cut out no longer fills the table of commands
+    fn is_command(&self, name: &str, decide: Decide) -> Option<bool> {
+        let state = &self.progress.state;
+        let subscripts = state.options.get(Opt::KshArrays) == Some(false);
+        let cut = decide == Decide::Commands && self.sticky.table_shown;
+        state.lists(name).filter(|_| subscripts && !cut)
     }
 
     // one `${...}` expansion whose value is a decimal number: no name to assign, no operator to apply

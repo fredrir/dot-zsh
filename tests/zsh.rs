@@ -1015,22 +1015,32 @@ fn a_name_zsh_lists_but_would_not_run_is_left_to_zsh() {
         "path+=(\"$HOME/more\" \"$HOME/bin/../other\")\n",
     )
     .unwrap();
-    fs::write(root.path().join("zsh/parts/50-listed.zsh"), LISTED).unwrap();
-    let built = build(root.path(), &[]);
-    assert!(built.success(), "{built:?}");
+    let part = root.path().join("zsh/parts/50-listed.zsh");
+    let (listed, _) = LISTED.split_once("look() {").unwrap();
+    fs::write(&part, listed).unwrap();
+    assert!(build(root.path(), &[]).success());
     let bundle = bundle_text(root.path());
     for kept in [
         "has_cmd plain && plain=1\n",
         "(( $+commands[folder] )) && folder=1\n",
         "has_cmd behind && behind=1\n",
         "has_cmd dotted && dotted=1\n",
+    ] {
+        assert!(bundle.contains(kept), "{kept}: {bundle}");
+    }
+    assert!(bundle.contains("\nfound=1\n"), "{bundle}");
+    fs::write(&part, LISTED).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    for kept in [
+        "has_cmd probe && found=1\n",
         "has_cmd tool && unhashed=1\n",
         "has_cmd made && made=1\n",
         "has_cmd probe && unscanned=1\n",
     ] {
         assert!(bundle.contains(kept), "{kept}: {bundle}");
     }
-    assert!(bundle.contains("\nfound=1\n"), "{bundle}");
     let report = same(
         root.path(),
         r#"print -r -- "plain=$plain folder=$folder behind=$behind dotted=${dotted-no} miscased=${miscased-no} found=$found unhashed=${unhashed-no} made=$made unscanned=${unscanned-no}""#,
@@ -2787,6 +2797,38 @@ fn a_test_of_where_a_directory_is_on_the_search_path_keeps_the_path_known() {
             place.display()
         )
     );
+}
+
+#[test]
+fn code_that_shows_the_command_table_has_every_lookup_left_to_zsh() {
+    let report = r#"print -r -- "$seen|$found|${first:t}|${second-unset}""#;
+    for (shown, expected) in [
+        (
+            "has_cmd probe && seen=${commands[probe]:t}\nsetopt no_hash_list_all\ncheck() { (( $+commands[tool] )) && found=yes || found=no }\ncheck\n",
+            "probe|yes||unset\n",
+        ),
+        (
+            "first=$commands[probe]\nunhash probe\nsecond=$commands[probe]\n",
+            "||probe|\n",
+        ),
+        (
+            "first=$commands[probe]\nhash probe=/nonexistent/probe\nsecond=${commands[probe]:h:t}\n",
+            "||probe|nonexistent\n",
+        ),
+    ] {
+        let root = fixture();
+        fs::write(root.path().join("zsh/parts/50-table.zsh"), shown).unwrap();
+        let built = build(root.path(), &[]);
+        assert!(built.success(), "{built:?}");
+        let bundle = bundle_text(root.path());
+        assert!(bundle.contains(shown.lines().next().unwrap()), "{bundle}");
+        assert!(
+            bundle.contains("\n: ${+commands[:]}\n")
+                && bundle.contains("has_cmd probe && has_probe=yes"),
+            "{bundle}"
+        );
+        assert_eq!(same(root.path(), report), expected, "{shown}");
+    }
 }
 
 // Each printable character but the four a double-quoted word reads otherwise,
