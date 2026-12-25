@@ -31,6 +31,8 @@ pub(super) const ANY: &str = "*";
 const MATCHING: char = '\u{2}';
 
 pub(super) const COMPS: &str = "_comps";
+// a statement that names the table compinit fills, whatever it does with it
+const NAMED: &str = "_comps[]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Namespace {
@@ -383,6 +385,42 @@ impl Ledger {
         }
     }
 
+    // moves what a completion script sets to the compinit unit, unless code
+    // since that unit set, called, or read one of the names
+    pub(super) fn bind_at_compinit(&mut self, keys: BTreeSet<Key>) -> bool {
+        let Some((index, unit)) = self
+            .compinit
+            .and_then(|index| Some((index, self.units.get(index)?)))
+        else {
+            return false;
+        };
+        let binds = Names {
+            defined: keys,
+            called: BTreeSet::new(),
+        };
+        let touched = |(touch, key): (Touch, &Key)| match touch {
+            Touch::Queued(_) => binds.conflict(Touch::Define, key).is_some(),
+            Touch::Define | Touch::Call | Touch::Ends => binds.conflict(touch, key).is_some(),
+            Touch::Asked(_) | Touch::Code(_) | Touch::Undone => false,
+        };
+        let since = self.events[unit.after.min(self.events.len())..]
+            .iter()
+            .map(|(touch, key)| (*touch, key));
+        let later = self.units[index + 1..]
+            .iter()
+            .flat_map(|unit| unit.names.touches());
+        let collecting = self.collecting.iter().flat_map(Names::touches);
+        let own = binds
+            .defined
+            .iter()
+            .any(|key| unit.names.defined.contains(key));
+        if own || since.chain(later).chain(collecting).any(touched) {
+            return false;
+        }
+        self.units[index].names.defined.extend(binds.defined);
+        true
+    }
+
     fn event(&mut self, touch: Touch, key: Key) {
         let touch = match (touch, key.0, self.compinit) {
             (Touch::Define, Namespace::Completion, Some(unit)) => Touch::Queued(unit),
@@ -508,7 +546,15 @@ impl Compiler {
         let opaque = |name: &str, read: bool| state.opaque(name, read);
         match self.progress.ledger.code.get(index) {
             None | Some(Code::Unread) => unknown(),
-            Some(Code::Read(body)) => self.progress.ledger.running(body, Scope::Called, &opaque).0,
+            Some(Code::Read(body)) => {
+                let touches = self.progress.ledger.running(body, Scope::Called, &opaque).0;
+                let keyed = |(touch, key)| {
+                    self.keys(touch, key)
+                        .into_iter()
+                        .map(move |key| (touch, key))
+                };
+                touches.into_iter().flat_map(keyed).collect()
+            }
             Some(Code::Compiled(names)) => names
                 .touches()
                 .map(|(touch, key)| (touch, key.clone()))
@@ -610,36 +656,49 @@ impl Compiler {
 
     fn record(&mut self, touches: Vec<(Touch, Key)>) {
         for (touch, key) in touches {
-            if key.0 == Namespace::Var && key.1.starts_with('$') {
-                continue;
-            }
-            if key.0 == Namespace::Var && self.progress.state.is_local(&key.1) {
-                continue;
-            }
-            if key.0 == Namespace::Var && key.1 == "0" && self.zero_is_scoped() {
-                continue;
-            }
             let asked = touch == Touch::Call && key.0 == Namespace::Var && key.1.starts_with(ASKED);
-            let key = match (touch, key.0) {
-                (Touch::Call, Namespace::Var) => {
-                    read(key.1.trim_start_matches(ASKED), &self.progress.state)
-                }
-                (_, Namespace::Var) => (Namespace::Var, tied(&key.1).unwrap_or(&key.1).to_string()),
-                _ => key,
+            let keys = self.keys(touch, key);
+            let Some(key) = keys.last() else {
+                continue;
             };
-            if asked && self.progress.ledger.stands_in(&key) {
+            if asked && self.progress.ledger.stands_in(key) {
                 continue;
             }
             if (touch, key.0) == (Touch::Define, Namespace::Function)
                 && self.progress.ledger.bodies.contains_key(&key.1)
             {
-                self.progress.ledger.set_body(&key.1, None);
+                self.progress.ledger.set_body(&key.1.clone(), None);
             }
-            if (touch, key.0) == (Touch::Define, Namespace::Var) && self.may_export(&key.1) {
-                self.note(touch, (Namespace::Exported, key.1.clone()));
+            for key in keys {
+                self.note(touch, key);
             }
-            self.note(touch, key);
         }
+    }
+
+    // the names a touch is recorded under, its own last
+    fn keys(&self, touch: Touch, key: Key) -> Vec<Key> {
+        let state = &self.progress.state;
+        if key.0 != Namespace::Var {
+            return vec![key];
+        }
+        if key.1.starts_with('$')
+            || state.is_local(&key.1)
+            || (key.1 == "0" && self.zero_is_scoped())
+        {
+            return Vec::new();
+        }
+        if touch == Touch::Call {
+            let name = key.1.trim_start_matches(ASKED);
+            let bound = bound_read(name, state);
+            return bound.into_iter().chain([read(name, state)]).collect();
+        }
+        let name = tied(&key.1).unwrap_or(&key.1).to_string();
+        let exported = touch == Touch::Define && self.may_export(&name);
+        let exported = exported.then(|| (Namespace::Exported, name.clone()));
+        exported
+            .into_iter()
+            .chain([(Namespace::Var, name)])
+            .collect()
     }
 
     fn note(&mut self, touch: Touch, key: Key) {
@@ -1266,14 +1325,16 @@ pub(super) fn expansion_touches(simple: &Simple, read: Read) -> Vec<(Touch, Key)
         .map(|key| (Touch::Call, key))
         .collect();
     if walk::mentions(simple, COMPS) {
-        touches.push((Touch::Call, (Namespace::Var, COMPS.to_string())));
+        touches.push((Touch::Call, (Namespace::Var, NAMED.to_string())));
     }
     for (word, scalar) in expanded(simple) {
         let read = read(word, scalar);
         let unread = |(touch, key): &(Touch, Key)| {
+            let name = key.1.trim_start_matches(ASKED);
+            let name = name.split_once('[').map_or(name, |(base, _)| base);
             (*touch, key.0) == (Touch::Call, Namespace::Var)
                 && key.1 != ANY
-                && read.as_ref().is_some_and(|read| !read.contains(&key.1))
+                && read.as_ref().is_some_and(|read| !read.contains(name))
         };
         touches.extend(
             text_touches(word)
@@ -1488,6 +1549,18 @@ fn assigned_in(name: &str, env: &dyn Env) -> Key {
         COMPS => entry(Namespace::Completion),
         base => (Namespace::Var, tied(base).unwrap_or(base).to_string()),
     }
+}
+
+// reading the table compinit fills also reads the completion of the command named
+fn bound_read(name: &str, env: &dyn Env) -> Option<Key> {
+    let (base, subscript) = name.split_once('[').unwrap_or((name, ""));
+    if base != COMPS || name == NAMED {
+        return None;
+    }
+    let subscript = subscript.strip_suffix(']');
+    let entry = subscript.and_then(|entry| expand::scalar(&script::word(entry), env));
+    let entry = entry.map_or_else(|| ANY.to_string(), |entry| static_name(&entry));
+    Some((Namespace::Completion, entry))
 }
 
 // reading one of zsh's tables reads what it lists

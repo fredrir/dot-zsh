@@ -371,7 +371,7 @@ Aliases set by the global files:
 | `compdef` before a deferred `compinit` | Queued in order with the deferred code. |
 | `defer source FILE` | `FILE` is compiled with the state startup leaves, as a function `defer` queues in its place; left as written when it does not compile. Top level only. |
 | Deferred `compinit` | Sees `fpath` as of its original place, `zshrc.completions/` first. |
-| `cached_eval` of a `#compdef` script | File in `zshrc.completions/`; inlined without a deferred `compinit`. |
+| `cached_eval` of a `#compdef` script | File in `zshrc.completions/`, bound and autoloaded where the deferred `compinit` runs. Inlined without a deferred `compinit`, and when code between the `compinit` section and the `cached_eval` sets, calls, or reads a function the script defines or the completion of a command it names. |
 
 A unit selected for deferral stays in place when:
 
@@ -386,7 +386,7 @@ A unit selected for deferral stays in place when:
 | Aliases | A statement in it uses an alias whose value the build does not know on every path. |
 | Any unit | Adds a precmd hook; or `defer` is unrecognized. If `defer` is unrecognized, no `[defer]` code is deferred. |
 
-A unit that stays in place is compiled as code `[defer]` never selected: the bundle is the one a config without that entry builds.
+A unit that stays in place is compiled as code `[defer]` never selected: the bundle is the one a config without that entry builds. What a script in `zshrc.completions/` sets counts as set by the `compinit` section, so startup code that uses one of its functions after the `cached_eval` keeps the section in place, and the script is inlined.
 
 What counts as later code reading a name:
 
@@ -394,6 +394,7 @@ What counts as later code reading a name:
 | --- | --- |
 | An expansion, an arithmetic expression, `[[ -v NAME ]]`, `integer x=NAME` | The variable. `$0` inside a sourced file or a function is that file's own while `function_argzero` is on. |
 | `$functions[NAME]`, `$aliases[NAME]`, `$widgets[NAME]`, `$parameters[NAME]`, `$options[NAME]`, `[[ -o NAME ]]` | The function, alias, widget, variable or option; every one of them when the subscript is not known. |
+| `$_comps[NAME]` | The completion of the command, and `_comps`; every completion when the subscript is not known. |
 | `whence`, `type`, `which`, `where`, `command -v`, `functions`, `alias`, `typeset -p`, `typeset -f` with names | What they name; without names, everything of that kind. `set`, `setopt` and `unsetopt` without arguments read every variable or option. |
 | `$commands[NAME]`, a command zsh has to start | `path`, and for a started command every exported variable. `cat`, `chmod`, `cp`, `ln`, `mkdir`, `mv`, `rm`, `rmdir`, `tee` and `touch` are taken to do the same wherever they are found and whatever is exported. |
 | A subshell, a pipeline stage, a background list, a command or process substitution | What its code reads; what it sets stays in it. |
@@ -402,7 +403,7 @@ What counts as later code reading a name:
 
 What does not count as later code changing a name: an option a function sets under `local_options`, or that a saved `$options` restores; `unset -m`, `unfunction -m` and `unalias -m` with a pattern that matches none of the unit's names.
 
-Code that runs for the first prompt is not startup code: precmd hooks, the substitutions in the prompt, and `zle-line-init` run before deferred code, and the build does not read them. Neither does it check a later startup file of the shell, such as `.zlogin`, against the units of this target. A unit whose names they use is yours to keep out of `[defer]`. Nor does the build know which statements an option changes the meaning of: a unit that sets `extended_glob` is kept in place by later code that tests or sets the option, not by later code that uses such a pattern; and later code that sets an option does not keep in place an earlier unit whose statements the option reads differently.
+Code that runs for the first prompt is not startup code: precmd hooks, the substitutions in the prompt, and `zle-line-init` run before deferred code, and the build does not read them. Neither does it check a later startup file of the shell, such as `.zlogin`, against the units of this target. A unit whose names they use is yours to keep out of `[defer]`. A deferred unit that runs after a script in `zshrc.completions/` finds its function waiting to be autoloaded: the function's text and the other functions the script defines are there after the first completion, not before. Nor does the build know which statements an option changes the meaning of: a unit that sets `extended_glob` is kept in place by later code that tests or sets the option, not by later code that uses such a pattern; and later code that sets an option does not keep in place an earlier unit whose statements the option reads differently.
 
 ### Aliases
 

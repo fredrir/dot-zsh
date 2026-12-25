@@ -326,7 +326,7 @@ fn assignments_to_table_entries_define_what_they_name() {
     ] {
         assert!(names.defined.contains(&(key.0, key.1.into())), "{key:?}");
     }
-    assert!(names.called.contains(&(Namespace::Var, COMPS.into())));
+    assert!(names.called.contains(&(Namespace::Var, NAMED.into())));
     let runtime = body("aliases[$name]=x\n_comps=()");
     assert!(runtime.defined.contains(&(Namespace::Alias, "*".into())));
     assert!(

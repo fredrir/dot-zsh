@@ -3,7 +3,7 @@
 use crate::syntax::{Command, Cond, For, ForList, Plain, Redirect, Word};
 
 use super::ledger::{
-    ANY, Key, Namespace, Touch, assigned, expansion_assigned, loop_assigned, matching,
+    ANY, COMPS, Key, Namespace, Touch, assigned, expansion_assigned, loop_assigned, matching,
     option_arguments, options, static_name,
 };
 use crate::eval::options::letter_option;
@@ -487,7 +487,8 @@ pub(super) fn parameter_reads(text: &str, arithmetic: bool) -> Vec<(Touch, Key)>
         };
         let name = &marked[..name_end(marked)];
         if name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) {
-            let entry = subscript(&marked[name.len()..]).filter(|_| TABLES.contains(&name));
+            let listed = TABLES.contains(&name) || name == COMPS;
+            let entry = subscript(&marked[name.len()..]).filter(|_| listed);
             names.push(entry.map_or_else(
                 || name.to_string(),
                 |entry| format!("{asked}{name}[{entry}]"),

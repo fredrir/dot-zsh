@@ -326,6 +326,22 @@ impl Compiler {
         (completions + &head, tail)
     }
 
+    // a completion script left to compinit is set where the compinit section runs
+    pub(super) fn bound_by_compinit(&mut self, script: &Script) -> bool {
+        let Some((commands, functions)) = self.progress.completions.binds(script) else {
+            return false;
+        };
+        let completions = commands
+            .into_iter()
+            .map(|command| (Namespace::Completion, command));
+        let functions = functions
+            .into_iter()
+            .map(|function| (Namespace::Function, function));
+        self.progress
+            .ledger
+            .bind_at_compinit(completions.chain(functions).collect())
+    }
+
     fn kept_in_place(&mut self, place: &Path, reason: Undeferred) {
         if unknown_names(&reason) && self.progress.diagnostics.unknown_after() > 0 {
             return;
