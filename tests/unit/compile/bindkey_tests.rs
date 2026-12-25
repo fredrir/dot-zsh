@@ -57,7 +57,7 @@ fn bindings_name_their_keymap_and_keys() {
 fn a_key_alone_reads_its_binding() {
     assert_eq!(names(&["^I"]), [read("main ^I")]);
     assert_eq!(names(&["-M", "vicmd"]), [read("vicmd *")]);
-    assert!(names(&["-l"]).is_empty());
+    assert_eq!(names(&["-l"]), [read("* *")]);
 }
 
 #[test]

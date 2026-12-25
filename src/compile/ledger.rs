@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::syntax::{
-    Assign, Assigned, Command, For, ForList, List, Simple, Value, Word, fingerprint,
+    Assign, Assigned, Command, For, ForList, List, Plain, Simple, Value, Word, fingerprint,
 };
 
 use super::arguments::{Arguments, runs_command};
 use super::barrier::Barrier;
 use super::changes::{
-    ASKED, asks, builtin_touches, declare_touches, expression_assigned, for_touches,
+    ASKED, asks, builtin_touches, declare_touches, expression_assigned, for_touches, let_touches,
     named_directories, named_reads, node_touches, redirect_touches, table_touches, text_touches,
     unknown,
 };
@@ -216,6 +216,11 @@ impl Names {
             Namespace::Var => AMBIENT.contains(&name.as_str()),
             _ => false,
         })
+    }
+
+    pub(super) fn sets_option(&self) -> Option<&str> {
+        let mut options = self.defined.iter().filter(|key| key.0 == Namespace::Option);
+        options.next().map(|key| key.1.as_str())
     }
 
     pub(super) fn defines(&self, kind: Namespace, name: &str) -> bool {
@@ -807,8 +812,16 @@ impl Compiler {
         let name = tied(&key.1).unwrap_or(&key.1).to_string();
         let exported = touch == Touch::Define && self.may_export(&name);
         let exported = exported.then(|| (Namespace::Exported, name.clone()));
+        let described: &[&str] = match name.as_str() {
+            "TERM" => &["terminfo", "termcap"],
+            _ => &[],
+        };
+        let described = described
+            .iter()
+            .map(|table| (Namespace::Var, (*table).to_string()));
         exported
             .into_iter()
+            .chain(described)
             .chain([(Namespace::Var, name)])
             .collect()
     }
@@ -945,6 +958,7 @@ impl Compiler {
         let substituted = expansions.substitutions.iter().map(|found| &found.body);
         for program in substituted.chain(&expansions.processes) {
             self.record_reads(&program.lists);
+            self.record(alias_reads(&program.lists));
         }
     }
 
@@ -995,7 +1009,10 @@ impl Compiler {
                 return Vec::new();
             }
             Some(Known::Trap) if self.exit_trap(args) => return Vec::new(),
-            Some(Known::Trap | Known::Emulate) => {
+            Some(command @ (Known::Trap | Known::Emulate)) => {
+                if command == Known::Trap {
+                    self.record(table_touches(command, &values, ""));
+                }
                 let in_function = self.progress.state.in_function();
                 code_run_in_shell(
                     name,
@@ -1164,7 +1181,10 @@ fn changes(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
         Some(Known::Print) => option_arguments(values, "CfuvxX", 'v')
             .map(assign)
             .collect(),
-        Some(Known::Printf) => option_arguments(values, "v", 'v').map(assign).collect(),
+        Some(Known::Printf) => option_arguments(values, "v", 'v')
+            .map(assign)
+            .chain(printf_reads(values))
+            .collect(),
         Some(Known::Getopts) => values
             .get(1)
             .map(String::as_str)
@@ -1172,11 +1192,7 @@ fn changes(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
             .chain(["OPTARG", "OPTIND"])
             .map(assign)
             .collect(),
-        Some(Known::Let) => values
-            .iter()
-            .flat_map(|value| expression_assigned(value))
-            .map(|name| assign(&name))
-            .collect(),
+        Some(Known::Let) => values.iter().flat_map(|value| let_touches(value)).collect(),
         Some(Known::Zparseopts) => zparseopts_targets(values)
             .iter()
             .map(|name| assign(name))
@@ -1271,7 +1287,7 @@ fn zstyle_touches(values: &[String]) -> Vec<(Touch, Key)> {
     let any = |touch| (touch, (Namespace::Zstyle, ANY.to_string()));
     let set = |name: &String| (Touch::Define, assigned(name));
     let Some((option, rest)) = values.split_first() else {
-        return Vec::new();
+        return vec![any(Touch::Call)];
     };
     let pair = rest.get(..2);
     match option.as_str() {
@@ -1300,6 +1316,7 @@ fn zstyle_touches(values: &[String]) -> Vec<(Touch, Key)> {
                 .collect(),
             _ => vec![any(Touch::Define)],
         },
+        "-L" => vec![any(Touch::Call)],
         option if option.starts_with('-') => Vec::new(),
         _ => values
             .get(..2)
@@ -1307,6 +1324,40 @@ fn zstyle_touches(values: &[String]) -> Vec<(Touch, Key)> {
             .into_iter()
             .collect(),
     }
+}
+
+// the words `printf` formats, after its options and the format
+fn printf_reads(values: &[String]) -> Vec<(Touch, Key)> {
+    let (_, rest) = options(values, "v", "");
+    let words = rest.iter().skip(1);
+    words.filter_map(|word| numbers_read(word)).collect()
+}
+
+// zsh reads the text of a substitution when it runs it, with the aliases there are then: each
+// plain word may be one, which the build does not expand there
+fn alias_reads(lists: &[List]) -> Vec<(Touch, Key)> {
+    let commands = walk::commands(lists).into_iter();
+    let simples = commands.filter_map(|(_, command)| match command {
+        Command::Simple(simple) => Some(simple),
+        _ => None,
+    });
+    let words = simples.flat_map(|simple| &simple.words);
+    let plain = words.filter_map(|word| match word.plain() {
+        Some(Plain::Literal(text)) => Some(text.to_string()),
+        _ => None,
+    });
+    plain
+        .map(|word| (Touch::Call, (Namespace::Alias, word)))
+        .collect()
+}
+
+// `printf` reads the word for a number as arithmetic: a bare name is a parameter
+fn numbers_read(operand: &str) -> Option<(Touch, Key)> {
+    let named = operand.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+        && operand
+            .chars()
+            .all(|c| c == '_' || c.is_ascii_alphanumeric());
+    named.then(|| (Touch::Call, (Namespace::Var, operand.to_string())))
 }
 
 fn style_applies(define: &str, read: &str) -> bool {
@@ -1500,6 +1551,7 @@ pub(super) fn expansion_touches(simple: &Simple, read: Read) -> Vec<(Touch, Key)
                 .into_iter()
                 .filter(|touch| !unread(touch)),
         );
+        touches.extend(numbers_read(word.text()).filter(|_| scalar));
     }
     touches.extend(redirect_touches(&simple.redirects));
     touches
@@ -1755,6 +1807,8 @@ fn read(name: &str, env: &dyn Env) -> Key {
             (kind, name) => (kind, option_name(&name)),
         },
         "keymaps" => (Namespace::Bindkey, format!("{ANY} {ANY}")),
+        "builtins" | "dis_builtins" => (Namespace::Module, ANY.to_string()),
+        "modules" => entry(Namespace::Module),
         "commands" => (Namespace::Var, "path".to_string()),
         base => (Namespace::Var, tied(base).unwrap_or(base).to_string()),
     }

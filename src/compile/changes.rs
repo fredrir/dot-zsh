@@ -200,13 +200,17 @@ fn settings(name: &str, values: &[String], flags: &str) -> Option<Vec<(Touch, Ke
         "umask" => vec![(Touch::Define, setting("umask"))],
         "limit" | "ulimit" | "unlimit" => vec![(Touch::Define, setting("limits"))],
         "kill" => vec![(Touch::Call, (Namespace::Function, matching("TRAP*")))],
-        "let" => values.iter().flat_map(|value| let_touches(value)).collect(),
         "echoti" => vec![read("terminfo")],
         "echotc" => vec![read("termcap")],
         "history" => vec![read("history")],
-        "fc" if flags.contains('R') => vec![set("history")],
-        "fc" if flags.contains(['W', 'A', 'l']) => vec![read("history")],
-        "sched" => vec![set("zsh_scheduled_events")],
+        "fc" if flags.contains(['R', 'W', 'A']) => {
+            let file = ["HISTFILE", "HISTSIZE", "SAVEHIST", "history"].map(read);
+            let loaded = flags.contains('R').then(|| set("history"));
+            file.into_iter().chain(loaded).collect()
+        }
+        "fc" if flags.contains('l') => vec![read("history")],
+        "sched" if bare => vec![read("zsh_scheduled_events")],
+        "sched" => vec![read("zsh_scheduled_events"), set("zsh_scheduled_events")],
         "compctl" => vec![(Touch::Define, (Namespace::Completion, ANY.to_string()))],
         "zmodload" => modules::zmodload(values, flags),
         _ => return None,
@@ -226,6 +230,9 @@ fn hashed(name: &str, operands: &[&str], flags: &str) -> Option<Vec<(Touch, Key)
             .collect::<Vec<_>>()
     };
     Some(match name {
+        "hash" if flags.contains('d') && operands.is_empty() && !flags.contains('r') => {
+            vec![read("nameddirs")]
+        }
         "hash" | "unhash" if flags.contains('d') => named(&["nameddirs"]),
         "hash" if flags.contains('f') => vec![define(Namespace::Function, ANY)],
         "hash" | "rehash" if operands.is_empty() || flags.contains('r') => {
@@ -243,14 +250,14 @@ fn hashed(name: &str, operands: &[&str], flags: &str) -> Option<Vec<(Touch, Key)
             copied.chain(copies).collect()
         }
         "functions" if flags.contains(['u', 'U']) => defines(Namespace::Function, operands),
-        "functions" if flags.contains('M') => vec![define(Namespace::Setting, "math functions")],
+        "functions" if flags.contains('M') => named(operands.get(..1).unwrap_or_default()),
 
         _ => return None,
     })
 }
 
 // `let` reads each word as arithmetic, which may assign
-fn let_touches(expression: &str) -> Vec<(Touch, Key)> {
+pub(super) fn let_touches(expression: &str) -> Vec<(Touch, Key)> {
     let assigned = expression_assigned(expression);
     let mut out = parameter_reads(expression, true);
     out.extend(value_touches(expression));
@@ -720,7 +727,7 @@ fn index_names(subscript: &str) -> Vec<String> {
 const NAMED_DIRS: &str = "nameddirs";
 
 // `~name` at the start of a word, or after `:` or `=` in one, is a named directory or the
-// directory a parameter holds
+// directory a parameter holds; `=name` at the start of one is a command on the search path
 pub(super) fn named_directories(text: &str) -> Vec<String> {
     let mut names = Vec::new();
     for (at, _) in text.match_indices('~') {
@@ -730,6 +737,10 @@ pub(super) fn named_directories(text: &str) -> Vec<String> {
         if begins && name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) {
             names.extend([NAMED_DIRS.to_string(), name.to_string()]);
         }
+    }
+    let command = text.strip_prefix('=').map(name_of);
+    if command.is_some_and(|name| !name.is_empty()) {
+        names.push("path".to_string());
     }
     names
 }
@@ -1011,9 +1022,16 @@ fn cond_touches(cond: &Cond) -> Vec<(Touch, Key)> {
             out.extend(arithmetic_operand_touches(right));
             out
         }
-        Cond::Binary(left, _, right) => {
+        Cond::Binary(left, operator, right) => {
+            let module = match operator.text() {
+                "-regex-match" => Some("zsh/regex"),
+                "-pcre-match" => Some("zsh/pcre"),
+                _ => None,
+            };
+            let module = module.map(|name| (Touch::Call, (Namespace::Module, name.to_string())));
             let mut out = text_touches(left);
             out.extend(text_touches(right));
+            out.extend(module);
             out
         }
         Cond::Regex(left, right) => {

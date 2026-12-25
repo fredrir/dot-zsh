@@ -366,7 +366,10 @@ fn builtins_that_assign_define_their_targets() {
     assert_eq!(vars("read", &["-k1"]), ["var REPLY"]);
     assert_eq!(vars("read", &["answer?Continue? "]), ["var answer"]);
     assert_eq!(vars("print", &["-f", "%s", "-v", "out", "x"]), ["var out"]);
-    assert_eq!(vars("printf", &["-v", "out", "%s", "x"]), ["var out"]);
+    assert_eq!(
+        vars("printf", &["-v", "out", "%d", "count"]),
+        ["var out", "var count"]
+    );
     assert_eq!(
         vars("getopts", &["ab:", "opt"]),
         ["var opt", "var OPTARG", "var OPTIND"]

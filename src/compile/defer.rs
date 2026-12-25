@@ -14,7 +14,7 @@ use super::barrier::Cover;
 use super::ledger::{self, ANY, COMPDEF, COMPS, Key, Names, Namespace, Touch, Unit};
 use super::rollback::{Kept, Trim};
 use super::rules::{BUNDLED_DEFER, Helper, bundled_queue};
-use super::{Compiler, Cx, Mode};
+use super::{Compiler, Cx, Mode, ambient};
 use crate::config;
 use crate::diag::{Diagnostic, Error, Result, Undeferred};
 use crate::integrations::autosuggest;
@@ -322,27 +322,10 @@ impl Compiler {
 
     // the units that stay in place, and what each barrier a queued unit relies on has to run
     fn settled(&self, units: &[Unit], text: &str) -> (Vec<bool>, Drained, Cover) {
-        let mut cover = self.cover(text);
-        loop {
-            let kept = self.kept(units, &cover, &[]);
-            let drained = self.drained(units, &kept, &cover);
-            let first = |set: &BTreeSet<usize>| set.iter().map(|unit| units[*unit].after).min();
-            let stands = |(drain, set): &(&usize, &BTreeSet<usize>)| {
-                let floor = cover.reach(**drain).map(|(floor, _)| floor);
-                first(set)
-                    .zip(floor)
-                    .is_some_and(|(queued, floor)| floor <= queued)
-            };
-            let broken: BTreeSet<usize> = drained
-                .iter()
-                .filter(|entry| !stands(entry))
-                .map(|(drain, _)| *drain)
-                .collect();
-            if broken.is_empty() {
-                return (kept, drained, cover);
-            }
-            cover.without(&broken);
-        }
+        let cover = self.cover(text);
+        let kept = self.kept(units, &cover, &[]);
+        let drained = self.drained(units, &kept, &cover);
+        (kept, drained, cover)
     }
 
     // a barrier runs the units that rely on it, and each unit queued before one of them that
@@ -356,7 +339,7 @@ impl Compiler {
             }
         }
         for (drain, set) in &mut drained {
-            let Some((_, start)) = cover.reach(*drain) else {
+            let Some(start) = cover.start(*drain) else {
                 continue;
             };
             while let Some(index) = self.overtaken(units, kept, set, start) {
@@ -612,7 +595,15 @@ impl Compiler {
             };
             let defined = touch == Touch::Define && *key == compdef;
             let met = || (unit.compdefs && defined).then(stood_in);
-            if let Some(reason) = unit.names.conflict(touch, key).or_else(met) {
+            let ran_by = || {
+                let changed = self.progress.ledger.changes_how_code_runs(at);
+                changed.then(|| Undeferred::ChangedLater {
+                    kind: key.0.name(),
+                    name: key.1.clone(),
+                })
+            };
+            let conflict = unit.names.conflict(touch, key);
+            if let Some(reason) = conflict.or_else(met).or_else(ran_by) {
                 clashes.push((reason, cover.before(queued, at)));
             }
         }
@@ -776,16 +767,19 @@ impl Compiler {
                 }
                 (_, name) => Undeferred::Changes(name.to_string()),
             });
+        let option = names.sets_option().filter(|name| ambient::runs_by(name));
+        let option = option.map(|name| Undeferred::Changes(format!("option {name}")));
         let told = |name: &&str| *name != "funcstack" || !only_caller_tests(text);
         let read = WRAPPED.iter().filter(|name| told(name));
         let read = read.clone().find(|name| names.reads(Namespace::Var, name));
         let read = read.map(|name| Undeferred::Reads((*name).to_string()));
-        let monitor = names.reads(Namespace::Option, "monitor");
+        let monitor = names.reads(Namespace::Option, "monitor") || reads_flags(text);
         let terminal = names_word(text, "tty")
             || names_word(text, "stty")
             || TERMINAL_TESTS.iter().any(|test| text.contains(test));
         let warns = self.progress.ledger.warns_of_globals();
         ambient
+            .or(option)
             .or(read)
             .or_else(|| monitor.then(|| Undeferred::Reads("option monitor".to_string())))
             .or_else(|| {
@@ -915,6 +909,7 @@ fn hazard(lists: &[List]) -> Option<Undeferred> {
                 Some(Undeferred::LocalOptions)
             }
             Some(Known::Return) => Some(Undeferred::Return),
+            Some(Known::Zle) if args.is_empty() => Some(Undeferred::Reads("zle".to_string())),
             Some(Known::Set) if args.iter().any(|arg| arg == "--") || positional(args) => {
                 Some(Undeferred::Positional)
             }
@@ -947,6 +942,16 @@ fn only_caller_tests(text: &str) -> bool {
         let compared = matches!(words.next(), Some("=" | "==" | "!="));
         asked && compared && words.next().is_some_and(plain)
     })
+}
+
+// `$-` holds the letters of the options that are on, `monitor` among them, which is off while
+// the queue runs
+fn reads_flags(text: &str) -> bool {
+    let named = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices("$-").any(|(at, flags)| {
+        let after = text[at + flags.len()..].chars().next();
+        !after.is_some_and(named)
+    }) || text.contains("${-")
 }
 
 // `set WORD...` with no option before the words sets the positional parameters

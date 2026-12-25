@@ -641,10 +641,9 @@ fn the_queue_runs_before_a_statement_in_text_the_bundle_runs_once_as_written() {
         "() { [[ -n $GO ]] && late_fn() { : } }",
         "() { local other=1; [[ -n $GO ]] && late_fn() { : } }",
         "() { [[ -n $GO ]] && late_fn() { : }; local late_var=2 }",
-        "setopt ksh_arrays\n[[ -n $GO ]] && late_fn() { : }",
-        "setopt auto_cd\n[[ -n $GO ]] && late_fn() { : }\nsetopt AUTOCD",
-        "unsetopt auto_cd\n[[ -n $GO ]] && late_fn() { : }\nsetopt no_auto_cd",
+        "setopt auto_list\n[[ -n $GO ]] && late_fn() { : }\nunsetopt auto_list",
         "setopt prompt_subst\n[[ -n $GO ]] && late_fn() { : }\nsetopt promptvars",
+        "setopt multios\n[[ -n $GO ]] && late_fn() { : }",
         "[[ -n $STOP ]] && return\nlate_fn() { : }",
     ] {
         let root = fixture();
@@ -668,12 +667,10 @@ fn a_unit_stays_in_place_where_running_the_queue_early_would_not_be_what_the_sou
         "() { local late_var=2; [[ -n $GO ]] && late_fn() { : } }",
         "() { setopt local_options; [[ -n $GO ]] && late_fn() { : } }",
         "() { emulate -L zsh; [[ -n $GO ]] && late_fn() { : } }",
-        "setopt ksh_arrays\n[[ -n $GO ]] && late_fn() { : }\nunsetopt ksh_arrays",
-        "setopt auto_cd\n[[ -n $GO ]] && late_fn() { : }\nsetopt no_auto_cd",
-        "setopt auto_cd\n[[ -n $GO ]] && late_fn() { : }\nsetopt $MORE",
-        "setopt prompt_subst\n[[ -n $GO ]] && late_fn() { : }\nunsetopt promptvars",
+        "setopt ksh_arrays\n[[ -n $GO ]] && late_fn() { : }",
+        "setopt auto_list\n[[ -n $GO ]] && late_fn() { : }\nsetopt $MORE",
         "setopt nomatch\n[[ -n $GO ]] && late_fn() { : }\nsetopt nonomatch",
-        "set -o auto_cd\n[[ -n $GO ]] && late_fn() { : }\nsetopt auto_cd",
+        "set -o null_glob\n[[ -n $GO ]] && late_fn() { : }",
         "[[ -n $GO ]] && : $_ && late_fn() { : }",
         "[[ -n $GO ]] || true && late_fn() { : }",
     ] {
@@ -691,25 +688,14 @@ fn a_unit_stays_in_place_where_running_the_queue_early_would_not_be_what_the_sou
 #[test]
 fn only_the_units_a_statement_has_to_follow_run_before_it() {
     let root = fixture();
-    let rc = RC.replace(
-        "source \"$CONF/late.zsh\"\n",
-        "setopt auto_cd\nsource \"$CONF/late.zsh\"\n",
-    );
-    fs::write(root.path().join("zsh/rc.zsh"), rc).unwrap();
     append(
         &root.path().join("zsh/after.zsh"),
-        "if [[ -n $GO ]]; then\n  late_fn() { print replaced }\n  tool_fn() { print replaced }\nfi\nunsetopt auto_cd\n",
+        "if [[ -n $GO ]]; then\n  late_fn() { print replaced }\nfi\n",
     );
     let built = build(root.path());
     assert!(built.success(), "{built:?}");
-    assert!(built.stdout.contains("3 deferred"), "{built:?}");
+    assert!(built.stdout.contains("4 deferred"), "{built:?}");
     assert!(built.stderr.contains(RUNS_FIRST), "{built:?}");
-    assert!(
-        built
-            .stderr
-            .contains("tool-completion.zsh: function tool_fn changed later; not deferred"),
-        "{built:?}"
-    );
     let order = |extra: &[(&str, &str)]| {
         let file = report(root.path());
         let _ = fs::remove_file(&file);
@@ -722,11 +708,11 @@ fn only_the_units_a_statement_has_to_follow_run_before_it() {
     };
     assert_eq!(
         order(&[("GO", "1")]),
-        "order=beta main tool locals after late prompt compinit alpha queued"
+        "order=beta main locals after late prompt compinit alpha tool queued"
     );
     assert_eq!(
         order(&[]),
-        "order=beta main tool locals after prompt compinit alpha late queued"
+        "order=beta main locals after prompt compinit alpha tool late queued"
     );
 }
 
@@ -1195,7 +1181,7 @@ fn a_file_queued_with_defer_source_is_compiled_into_the_bundle() {
     assert_eq!(bundle, run(&[("NO_BUNDLE", "1")]));
 }
 
-const LATE: &str = "late_var=1\nlate_list=(a b)\nexport LATE_ENV=1\nsetopt extended_glob\n";
+const LATE: &str = "late_var=1\nlate_list=(a b)\nexport LATE_ENV=1\nsetopt auto_cd\n";
 
 fn notes(root: &Path) -> String {
     let built = build(root);
@@ -1223,8 +1209,8 @@ fn later_code_that_reads_what_a_unit_sets_keeps_the_unit_in_place() {
         "seen=$(functions late_fn)",
         "typeset -p late_var >/dev/null 2>&1 && seen=1",
         "set | grep -q '^late_var' && seen=1",
-        "[[ -o extended_glob ]] && seen=1",
-        "seen=$options[extendedglob]",
+        "[[ -o auto_cd ]] && seen=1",
+        "seen=$options[autocd]",
         "/usr/bin/printenv LATE_ENV >/dev/null && seen=1",
         "seen=$(/usr/bin/printenv LATE_ENV)",
     ] {
@@ -1243,7 +1229,7 @@ fn later_code_that_leaves_a_unit_alone_does_not_keep_it_in_place() {
         "0=${(%):-%x}",
         "unset -f -m 'other_*'",
         "named() { alias \"$1\"=\"$2\" }\nnamed zz 'print z'",
-        "scoped() { setopt local_options no_extended_glob; : }\nscoped",
+        "scoped() { setopt local_options no_auto_cd; : }\nscoped",
         "has() { (( $+functions[$1] )) }\nhas mark",
         "(( $+functions[compdef] )) && compdef _after other-cmd",
     ] {
@@ -1659,7 +1645,7 @@ fn an_entry_that_returns_or_fails_leaves_the_queue_like_any_other() {
     append(&root.path().join("zsh/late.zsh"), "false\n");
     append(
         &root.path().join("zsh/after.zsh"),
-        "defer 'return 3'\ndefer 'mark returned'\nsetopt err_return\n",
+        "defer 'return 3'\ndefer 'mark returned'\n_strict() {\n  setopt err_return\n  precmd_functions=(${precmd_functions:#_strict})\n}\nprecmd_functions+=(_strict)\n",
     );
     let built = build(root.path());
     assert!(built.success(), "{built:?}");

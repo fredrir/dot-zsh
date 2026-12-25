@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use super::ledger::{ANY, Key, Namespace, Touch};
+use super::ledger::{Key, Namespace, Touch};
 use super::scope::Reach;
 use super::{Compiler, Cx};
 use crate::eval::expand::{self, Env};
@@ -34,7 +34,6 @@ pub(super) struct Barrier {
     token: String,
     link: Option<Logic>,
     place: Option<String>,
-    options: Vec<usize>,
     undone: bool,
 }
 
@@ -55,7 +54,6 @@ pub(super) struct Opened {
     link: Option<Logic>,
     place: Option<String>,
     locals: BTreeSet<String>,
-    options: Vec<usize>,
 }
 
 // the stretches of events that follow a barrier the bundle keeps
@@ -64,16 +62,12 @@ pub(super) struct Cover {
     spans: Vec<Span>,
 }
 
-// the events a barrier comes before, and where a unit has to be queued from to run at it
+// the events a barrier comes before
 #[derive(Debug)]
 struct Span {
     drain: usize,
     events: Range<usize>,
-    floor: usize,
 }
-
-// where each option is set, in order, with what a plain `setopt` or `unsetopt` set it to
-type Settings<'a> = BTreeMap<&'a str, Vec<(usize, Option<bool>)>>;
 
 impl Cover {
     // the innermost barrier that runs a unit queued at `queued` ahead of the event at `at`
@@ -87,21 +81,17 @@ impl Cover {
     }
 
     fn innermost(&self, queued: usize, holds: impl Fn(&Range<usize>) -> bool) -> Option<usize> {
-        let runs = |span: &&Span| span.floor <= queued && queued <= span.events.start;
+        let runs = |span: &&Span| queued <= span.events.start;
         let spans = self.spans.iter().filter(runs);
         let holding = spans.filter(|span| holds(&span.events));
         let innermost = holding.max_by_key(|span| span.events.start);
         innermost.map(|span| span.drain)
     }
 
-    // where the barrier stands, and where a unit has to be queued from to run at it
-    pub(super) fn reach(&self, drain: usize) -> Option<(usize, usize)> {
+    // where the barrier stands
+    pub(super) fn start(&self, drain: usize) -> Option<usize> {
         let span = self.spans.iter().find(|span| span.drain == drain)?;
-        Some((span.floor, span.events.start))
-    }
-
-    pub(super) fn without(&mut self, drains: &BTreeSet<usize>) {
-        self.spans.retain(|span| !drains.contains(&span.drain));
+        Some(span.events.start)
     }
 
     // whether a barrier may have run what was queued at `from` before the place `to`
@@ -129,10 +119,6 @@ impl Compiler {
         }
         let ledger = &mut self.progress.ledger;
         ledger.drains += 1;
-        let queued = ledger.units.first().map_or(0, |unit| unit.after);
-        let sets_option =
-            |(touch, key): &(Touch, Key)| *touch == Touch::Define && key.0 == Namespace::Option;
-        let options = (queued..ledger.events.len()).filter(|at| sets_option(&ledger.events[*at]));
         let opened = Opened {
             drain: ledger.drains,
             at: ledger.events.len(),
@@ -146,7 +132,6 @@ impl Compiler {
                 .flat_map(|scope| &scope.locals)
                 .cloned()
                 .collect(),
-            options: options.collect(),
         };
         ledger.events.push((Touch::Drain(opened.drain), marker()));
         Some(opened)
@@ -202,7 +187,6 @@ impl Compiler {
             token: format!(": __dz_barrier_{}{}", opened.drain, joint(opened.link)),
             link: opened.link,
             place: opened.place,
-            options: opened.options,
             undone: false,
         });
         Some(opened.drain)
@@ -301,21 +285,20 @@ impl Compiler {
         let ledger = &self.progress.ledger;
         let written =
             |barrier: &&Barrier| !barrier.undone && text.matches(&barrier.token).count() == 1;
-        let written: BTreeMap<usize, &Barrier> = ledger
+        let written: BTreeSet<usize> = ledger
             .barriers
             .iter()
             .filter(written)
-            .map(|barrier| (barrier.drain, barrier))
+            .map(|barrier| barrier.drain)
             .collect();
-        let settings = self.settings();
         let mut spans = Vec::new();
         for (start, (touch, _)) in ledger.events.iter().enumerate() {
             let Touch::Drain(drain) = touch else {
                 continue;
             };
-            let Some(barrier) = written.get(drain) else {
+            if !written.contains(drain) {
                 continue;
-            };
+            }
             let rest = &ledger.events[start..];
             let end = rest
                 .iter()
@@ -324,44 +307,10 @@ impl Compiler {
                 spans.push(Span {
                     drain: *drain,
                     events: start..start + end,
-                    floor: self.floor(barrier, start, &settings),
                 });
             }
         }
         Cover { spans }
-    }
-
-    fn settings(&self) -> Settings<'_> {
-        let ledger = &self.progress.ledger;
-        let mut settings = Settings::new();
-        for (at, (touch, (kind, name))) in ledger.events.iter().enumerate() {
-            if *touch == Touch::Define && *kind == Namespace::Option {
-                let sense = ledger.senses.get(&at).copied();
-                settings.entry(name.as_str()).or_default().push((at, sense));
-            }
-        }
-        settings
-    }
-
-    // a unit run at a barrier meets the options set since it was queued, where the sources run
-    // it with the options at its place and the queue with those startup leaves: an option set
-    // between has to be left as it was set, so units queued before one that is not cannot run here
-    fn floor(&self, barrier: &Barrier, start: usize, settings: &Settings) -> usize {
-        let ledger = &self.progress.ledger;
-        let later = |name: &str| {
-            let set = settings.get(name).map_or(&[][..], Vec::as_slice);
-            &set[set.partition_point(|(at, _)| *at < start)..]
-        };
-        let stands = |at: &usize| match ledger.events.get(*at) {
-            Some((Touch::Define, (Namespace::Option, name))) if name != ANY => {
-                let here = ledger.senses.get(at).copied();
-                let same = |(_, sense): &(usize, Option<bool>)| here.is_some() && *sense == here;
-                later(ANY).is_empty() && later(name).iter().all(same)
-            }
-            _ => false,
-        };
-        let unmet = barrier.options.iter().rev().find(|at| !stands(at));
-        unmet.map_or(0, |at| at + 1)
     }
 
     // the events a `setopt` or `unsetopt` of plain names just recorded are told what they set
