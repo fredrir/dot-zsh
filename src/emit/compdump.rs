@@ -163,6 +163,12 @@ pub(crate) fn current(places: &[Place]) -> Option<PathBuf> {
         .map(|(_, dump)| dump)
 }
 
+/// Whether `dump` was written with one of `dirs` in its search path.
+pub(crate) fn searches(dump: &Path, dirs: &[String]) -> bool {
+    observe::read_to_string(&stamp(dump))
+        .is_ok_and(|stamp| searched(&stamp).any(|dir| dirs.iter().any(|own| own == dir)))
+}
+
 pub(crate) fn stamp(dump: &Path) -> PathBuf {
     PathBuf::from(format!("{}{STAMP}", dump.display()))
 }

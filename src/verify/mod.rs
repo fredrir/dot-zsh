@@ -3,9 +3,13 @@
 //! prompt. Uses the bundle as built and runs no command line.
 //!
 //! The shells compared start one after the other from one scratch directory,
-//! so that its path is the same in both. A side's first start may write its
-//! completion dump and is then started again; for the sources that first
-//! start runs beside the bundle's, in a scratch directory of its own.
+//! so that its path is the same in both. Each side starts from a copy of the
+//! user's completion dump, found where the build says the config keeps it. A
+//! side's first start may write its dump and is then started again. The
+//! sources' writes one when there is no dump to copy, or when the dump
+//! copied was written with a `<target>.completions` directory in its search
+//! path, which only the bundle adds; that start runs beside the bundle's
+//! first, in a scratch directory of its own.
 
 pub mod compare;
 
@@ -97,6 +101,9 @@ pub fn verify(config: Option<&Path>, direct: bool) -> Result<Verified> {
             bundles.first().filter(|_| direct).map(PathBuf::as_path),
         ),
         scratch: observe::scratch("dot-zsh-verify.").map_err(Error::Scratch)?,
+        apart: user_dump
+            .as_deref()
+            .is_some_and(|dump| compdump::searches(dump, &completions)),
     };
     let expected = Expected {
         completions: completions.clone(),
@@ -110,6 +117,7 @@ struct Sides<'a> {
     bundle: Launch<'a>,
     sources: Launch<'a>,
     bundled: Startup<'a>,
+    apart: bool,
     scratch: tempfile::TempDir,
 }
 
@@ -151,12 +159,10 @@ impl Sides<'_> {
     }
 
     fn bundle_beside_warming_sources(&self) -> Result<Dump> {
-        let cold = self
-            .sources
-            .kept
-            .is_some_and(|kept| shell::files(kept).is_ok_and(|files| files.is_empty()));
+        let unseeded = self.sources.kept.is_some_and(|kept| !holds_files(kept));
+        let writes = self.apart || unseeded;
         std::thread::scope(|scope| {
-            if cold {
+            if writes {
                 scope.spawn(|| warm(&self.sources, &Startup::Sources));
             }
             self.settled(&self.bundle, &self.bundled)
@@ -188,6 +194,10 @@ fn warm(side: &Launch, startup: &Startup) {
         return;
     };
     let _ = shell::run(side, scratch.path(), startup, HOOK, shell::TIMEOUT);
+}
+
+fn holds_files(dir: &Path) -> bool {
+    shell::files(dir).is_ok_and(|files| !files.is_empty())
 }
 
 type Stamp = Option<(SystemTime, u64)>;

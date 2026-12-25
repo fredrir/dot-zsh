@@ -329,6 +329,56 @@ fn each_side_is_compared_on_the_dump_it_settles_itself() {
 }
 
 #[test]
+fn a_sources_side_given_the_bundles_dump_writes_its_own_beside_the_bundles_first_start() {
+    let starts = |root: &Path| {
+        let log = root.join("starts");
+        let text = fs::read_to_string(&log).unwrap();
+        fs::remove_file(log).unwrap();
+        let dirs = |side: &str| -> Vec<String> {
+            text.lines()
+                .filter_map(|line| line.strip_prefix(side))
+                .map(String::from)
+                .collect()
+        };
+        (dirs("bundle "), dirs("sources "))
+    };
+    let root = verifiable(|text| {
+        text.replace(
+            "zcompdump_fpath=",
+            "[[ -z $DOT_ZSH_SKIP ]] && fpath=(\"$HOME/.cache/build/zshrc.completions\" $fpath)\n\
+             print -r -- ${${DOT_ZSH_SKIP:+sources}:-bundle} $ZSH_COMPDUMP:h >>$HOME/starts\nzcompdump_fpath=",
+        )
+    });
+    assert!(dot_zsh(root.path(), &[]).success());
+    fs::create_dir_all(root.path().join(".cache/build/zshrc.completions")).unwrap();
+    settle();
+    startup(root.path(), true);
+    starts(root.path());
+
+    let verified = dot_zsh(root.path(), &["verify", "--json"]);
+    assert_eq!(verified.stdout, MATCHES, "{verified:?}");
+    let (bundle, sources) = starts(root.path());
+    assert_eq!(sources.len(), 2, "{bundle:?} {sources:?}");
+    assert!(!bundle.contains(&sources[0]) && bundle.contains(&sources[1]));
+
+    let stamp = root.path().join(".zcompdump-test.fpath");
+    let searched = fs::read_to_string(&stamp).unwrap();
+    assert!(searched.contains("/zshrc.completions\n"), "{searched}");
+    fs::write(
+        &stamp,
+        searched.replace("/zshrc.completions\n", "/elsewhere\n"),
+    )
+    .unwrap();
+    let verified = dot_zsh(root.path(), &["verify", "--json"]);
+    assert_eq!(verified.stdout, MATCHES, "{verified:?}");
+    let (bundle, sources) = starts(root.path());
+    assert!(
+        sources.iter().all(|dir| bundle.contains(dir)),
+        "{bundle:?} {sources:?}"
+    );
+}
+
+#[test]
 fn a_config_with_its_own_compaudit_keeps_the_full_compinit() {
     let root = verifiable(|text| {
         text.replace(
