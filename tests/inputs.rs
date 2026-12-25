@@ -533,3 +533,30 @@ fn a_config_named_from_another_directory_is_not_the_one_recorded() {
     let other = run("two");
     assert!(other.success() && !from_record(&other), "{other:?}");
 }
+
+#[test]
+fn a_compile_that_fails_after_taking_an_answer_for_granted_runs_no_command_twice() {
+    let home = tree_pairs(&[
+        (
+            "zdot/.zshrc",
+            "alias ll='ls -l'\nlist() { ll }\neval \"$(tool init)\"\nalias twice=once\ntwice() { : }\n",
+        ),
+        (
+            ".config/dot-zsh/config.toml",
+            "[fold]\ncommands = [\"tool init\"]\n",
+        ),
+        ("bin/", ""),
+    ]);
+    executable(
+        &home.path().join("bin/tool"),
+        "#!/bin/sh\necho run >> \"$HOME/log\"\necho ran=1\n",
+    );
+    let failed = dot_zsh(home.path()).run();
+    assert!(!failed.success(), "{failed:?}");
+    assert!(
+        failed.stderr.contains("twice: alias redefined as function"),
+        "{failed:?}"
+    );
+    let log = fs::read_to_string(home.path().join("log")).unwrap();
+    assert_eq!(log.lines().count(), 1, "{failed:?}");
+}

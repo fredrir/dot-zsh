@@ -416,3 +416,32 @@ fn a_word_zsh_takes_as_written_or_empties_is_not_refused() {
     assert!(!refused("=no-such-command", &["noequals"]));
     assert!(!refused("$UNKNOWN/*(#qN)", &["extendedglob"]));
 }
+
+#[test]
+fn a_pattern_that_begins_a_name_with_a_dot_names_the_files_zsh_names() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().display();
+    std::fs::write(root.path().join(".zsh_local"), "").unwrap();
+    let local = Some(vec![format!("{base}/.zsh_local")]);
+    for pattern in [".zsh_*(N)", ".zsh_*", ".*(N)", ".*", ".?sh_local(N)"] {
+        let found = args(&format!("{base}/{pattern}"));
+        assert!(found.is_none() || found == local, "{pattern}: {found:?}");
+    }
+}
+
+#[test]
+fn a_globbed_word_keeps_the_slashes_its_pattern_has() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().display();
+    std::fs::create_dir(root.path().join("sub")).unwrap();
+    std::fs::write(root.path().join("a.zsh"), "").unwrap();
+    for (pattern, word) in [
+        ("/*/", "/sub/"),
+        ("/*/(N)", "/sub/"),
+        ("//*.zsh", "//a.zsh"),
+    ] {
+        let found = args(&format!("{base}{pattern}"));
+        let named = Some(vec![format!("{base}{word}")]);
+        assert!(found.is_none() || found == named, "{pattern}: {found:?}");
+    }
+}
