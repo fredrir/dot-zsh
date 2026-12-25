@@ -80,6 +80,15 @@ const SPECIAL: &[&str] = &[
     "zsh_scheduled_events",
 ];
 
+// lower-case names the environment holds by convention
+const ENVIRONMENT: &[&str] = &[
+    "all_proxy",
+    "ftp_proxy",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
 const TIED: &[(&str, &str)] = &[
     ("CDPATH", "cdpath"),
     ("FIGNORE", "fignore"),
@@ -806,7 +815,7 @@ impl Env for State {
         let shell_local = name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-        if shell_local && !SPECIAL.contains(&name) {
+        if shell_local && !SPECIAL.contains(&name) && !ENVIRONMENT.contains(&name) {
             Var::Unset
         } else {
             Var::Unknown

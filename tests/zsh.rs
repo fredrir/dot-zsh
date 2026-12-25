@@ -3534,6 +3534,25 @@ fn a_file_that_asks_how_it_is_being_run_is_answered_as_a_sourced_file() {
 }
 
 #[test]
+fn a_proxy_variable_the_environment_may_hold_is_not_taken_as_unset() {
+    let report = r#"print -r -- "$which""#;
+    for name in ["http_proxy", "https_proxy", "no_proxy"] {
+        let root = fixture();
+        later_choice(
+            root.path(),
+            &format!("if [[ -n ${name} ]]; then\n  dir=$HOME/a\nfi\n"),
+        );
+        assert!(build(root.path(), &[]).success(), "{name}");
+        for (value, which) in [("http://proxy.example:3128", "a\n"), ("", "b\n")] {
+            let sources = shell(root.path(), false, report, &[(name, value)]);
+            let bundle = shell(root.path(), true, report, &[(name, value)]);
+            assert_eq!(sources.stdout, which, "{name}: {sources:?}");
+            assert_eq!(bundle.stdout, sources.stdout, "{name}: {bundle:?}");
+        }
+    }
+}
+
+#[test]
 fn a_return_behind_noglob_or_time_and_a_local_made_with_plus_g_are_followed() {
     let report = r#"print -r -- "$which""#;
     for guarded in [
