@@ -1459,6 +1459,27 @@ fn a_comment_or_a_continuation_around_a_guarded_call_keeps_the_bundle_readable()
 }
 
 #[test]
+fn a_chain_in_a_group_with_a_redirection_stays_as_written() {
+    for group in [
+        "{ autoload -Uz compinit && compinit -u } 2>/dev/null",
+        "{\n  autoload -Uz compinit && compinit -u\n} 2>/dev/null",
+        "{\n  autoload -Uz compinit; compinit -u\n} 2>/dev/null",
+    ] {
+        let root = with_omz(&plain(COMPLETIONS, group));
+        assert!(build(root.path()).success(), "{group}");
+        let text = bundle(root.path());
+        assert!(text.contains(&format!("\n{group}\n")), "{group}: {text}");
+        assert!(!text.contains("_dot_zsh_dump"), "{group}: {text}");
+        assert!(parses(root.path()), "{group}: {text}");
+        assert_eq!(startup(root.path(), true).1, FULL, "{group}");
+        assert_same(
+            &state(root.path(), true, &[]),
+            &state(root.path(), false, &[]),
+        );
+    }
+}
+
+#[test]
 fn a_compinit_call_with_other_options_stays_as_written() {
     for call in [
         "compinit -D",
