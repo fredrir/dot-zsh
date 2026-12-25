@@ -51,6 +51,7 @@ impl Compiler {
     }
 
     fn run(&mut self, simple: &Simple, rewrite: bool, cx: &Cx) -> (Option<String>, bool) {
+        self.command_may_return(simple, cx);
         let Some(invoked) = self.invoked(simple) else {
             return (None, false);
         };

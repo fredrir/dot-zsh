@@ -1183,6 +1183,97 @@ fn an_anonymous_function_in_front_of_a_chain_has_its_lines_compiled() {
     );
 }
 
+const HIDDEN_RETURNS: &[(&str, &str)] = &[
+    (
+        "k=return\nseen=1\n$k\nmissed=1\n",
+        "top-level return not rewritable",
+    ),
+    (
+        "seen=1\nk=return\n[[ -n $seen ]] && $k 3\nmissed=1\n",
+        "top-level return not rewritable",
+    ),
+    (
+        "seen=1\nx='return 0'\neval $x\nmissed=1\n",
+        "top-level return not rewritable",
+    ),
+    (
+        "seen=1\neval 'return 0'\nmissed=1\n",
+        "top-level return not rewritable",
+    ),
+    (
+        "seen=1\nk=return\neval '$k'\nmissed=1\n",
+        "top-level return not rewritable",
+    ),
+    (
+        "seen=1\nalias r=return\nr\nmissed=1\n",
+        "top-level return not rewritable",
+    ),
+    (
+        "seen=1\n${NOPE:-return}\nmissed=1\n",
+        "a command or eval the build cannot read may return",
+    ),
+    (
+        "seen=1\n$nothing return\nmissed=1\n",
+        "a command or eval the build cannot read may return",
+    ),
+    (
+        "seen=1\neval \"$(print -r -- return)\"\nmissed=1\n",
+        "a command or eval the build cannot read may return",
+    ),
+    (
+        "seen=1\n[[ -n $seen ]] && alias maybe=return\n[[ -n $NOPE ]] && alias maybe=true\nmaybe\nmissed=1\n",
+        "a command or eval the build cannot read may return",
+    ),
+];
+
+const SHOWN_RETURNS: &str = r#"seen=1
+inner() { local k=return; $k; missed=1 }
+inner
+() { eval 'return 0' }
+$HOME/bin/probe >/dev/null
+"$HOME/bin/tool" >/dev/null
+eval 'evaluated=1'
+if false; then $unknown; fi
+return 0
+$unreached
+"#;
+
+#[test]
+fn a_return_the_text_of_a_file_does_not_show_keeps_the_file_a_source() {
+    for (part, reason) in HIDDEN_RETURNS {
+        let root = fixture();
+        fs::write(root.path().join("zsh/parts/50-hidden.zsh"), part).unwrap();
+        fs::write(root.path().join("zsh/parts/60-later.zsh"), "later=1\n").unwrap();
+        let built = build(root.path(), &[]);
+        let left = format!("zsh/parts/50-hidden.zsh: {reason}; left to runtime\n");
+        assert!(
+            built.success() && built.stderr.contains(&left),
+            "{part}: {built:?}"
+        );
+        let report = r#"print -r -- "seen=$seen missed=${missed-unset} later=${later-unset}""#;
+        let sources = shell(root.path(), false, report, &[]);
+        let bundle = shell(root.path(), true, report, &[]);
+        assert_eq!(bundle.stdout, sources.stdout, "{part}");
+        assert_eq!(sources.stdout, "seen=1 missed=unset later=1\n", "{part}");
+    }
+}
+
+#[test]
+fn a_file_whose_returns_the_text_shows_is_compiled() {
+    let root = fixture();
+    fs::write(root.path().join("zsh/parts/50-shown.zsh"), SHOWN_RETURNS).unwrap();
+    let pathed = "$NOPE/bin/absent 2>/dev/null\nlater=1\n";
+    fs::write(root.path().join("zsh/parts/60-later.zsh"), pathed).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    assert!(!built.stderr.contains("left to runtime"), "{built:?}");
+    let report = r#"print -r -- "seen=$seen evaluated=$evaluated missed=${missed-unset} later=${later-unset}""#;
+    let sources = shell(root.path(), false, report, &[]);
+    let bundle = shell(root.path(), true, report, &[]);
+    assert_eq!(bundle.stdout, sources.stdout);
+    assert_eq!(sources.stdout, "seen=1 evaluated=1 missed=unset later=1\n");
+}
+
 #[test]
 fn a_name_the_arguments_of_an_anonymous_function_ask_of_the_prompt_is_the_files() {
     let root = fixture();
@@ -2090,7 +2181,8 @@ fn code_after_which_the_build_knows_nothing_is_named_with_its_reason() {
     assert_eq!(
         built.stderr,
         format!(
-            "dot-zsh: {}:10: eval: NOPE, OTHER unknown; nothing known after it\n",
+            "dot-zsh: {0}: a command or eval the build cannot read may return; left to runtime\n\
+             dot-zsh: {0}:10: eval: NOPE, OTHER unknown; nothing known after it\n",
             place.display()
         )
     );
@@ -2210,7 +2302,7 @@ fn parameters_assigned_while_all_export_is_on_reach_build_commands() {
         );
         let bundle = bundle_text(root.path());
         let expected = match off {
-            ":" => "\neval \"$(seen)\"\n",
+            ":" => "50-seen.zsh\nsource \"$part\"\n",
             _ => "seen=\"unset unset 1 unset unset unset\"",
         };
         assert!(bundle.contains(expected), "{on}: {bundle}");

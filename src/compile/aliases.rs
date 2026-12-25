@@ -156,6 +156,7 @@ impl Compiler {
                     Unknowable::Alias(left.reason),
                 );
                 self.unknown_code();
+                self.aliases_may_return(&text, cx);
                 return true;
             }
         };
@@ -168,8 +169,12 @@ impl Compiler {
                 };
                 let lists = &script.program.lists;
                 self.lists(&script, lists, false, &mut Edits::default(), &inner);
+                self.alias_may_return(Some(&script), cx);
             }
-            Err(_) => self.unknown_code(),
+            Err(_) => {
+                self.unknown_code();
+                self.alias_may_return(None, cx);
+            }
         }
         true
     }
@@ -381,6 +386,9 @@ impl Compiler {
                     && !cx.scope.deferral_suspended
                     && runtime_parse_fits(text, &left, cx) =>
             {
+                if !defines_function(text) {
+                    self.aliases_may_return(text, cx);
+                }
                 self.runtime_parse(text, range, edits);
             }
             Err(left) => {
@@ -557,9 +565,14 @@ fn runtime_parse_fits(text: &str, left: &Left, cx: &Cx) -> bool {
     if walk::file_returns(&program.lists) != Some(0) {
         return false;
     }
-    let definition = matches!(program.lists.as_slice(), [list]
-        if matches!(walk::sole(list), Some(Command::Function(node)) if !node.is_anonymous()));
-    definition || !EVAL_FRAMES.iter().any(|name| text.contains(name))
+    defines_function(text) || !EVAL_FRAMES.iter().any(|name| text.contains(name))
+}
+
+fn defines_function(text: &str) -> bool {
+    script::parse(text).is_ok_and(|program| {
+        matches!(program.lists.as_slice(), [list]
+            if matches!(walk::sole(list), Some(Command::Function(node)) if !node.is_anonymous()))
+    })
 }
 
 fn literal_name(operand: &str) -> Option<&str> {

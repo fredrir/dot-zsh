@@ -392,6 +392,15 @@ Code the build cannot read: `eval` of text it cannot compute, a `source` of a pa
 
 The build warns once for each such statement: `<file>:<line>: <command>: <reason>; nothing known after it`. The reason names the parameters set outside the build that the unknown values come from, on every path that reaches the statement. `cached_eval: PATH unknown` is a `cached_eval` whose command the build cannot look up, because code before it left the search path unknown: a test of `PATH` the build cannot decide with an arm that changes it, for one. Notes that follow only from it are not printed: units it keeps in place, and words after it that are not aliases the build knows.
 
+A `return` in a sourced file ends that file; compiled into the bundle it would end the bundle, so the build rewrites every `return` it reads at the top level of a file. A file stays a `source` when its top level may return without the word standing in the text:
+
+| At the top level of a file | Note |
+| --- | --- |
+| A command word that is `return` once expanded (`$k`), an `eval` of text that returns, a statement whose alias expands to a `return` | `<file>: top-level return not rewritable; left to runtime` |
+| A command word the build cannot compute, an `eval` of text it cannot compute, a statement left for zsh to parse that names an alias which may return | `<file>: a command or eval the build cannot read may return; left to runtime` |
+
+A command word is not counted when the text around its expansions has a character `return` lacks, as in `$dir/tool`. Code in a function body is not counted: a `return` there ends the function in the bundle too. An alias may return when its text has the word `return` or `eval`, computes a command word, names such an alias, or is not known to the build; an alias set by code the build cannot read is not counted.
+
 ## Runtime semantics
 
 Once the bundle runs, code that was kept or queued behaves as it did in the sources. These sections describe the cases that need care.

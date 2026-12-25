@@ -16,6 +16,7 @@ mod ledger;
 mod lookups;
 mod loops;
 pub(crate) mod regenerate;
+mod returns;
 mod rollback;
 mod rules;
 mod scope;
@@ -117,6 +118,7 @@ pub(crate) struct Compiler {
     dead: bool,
     loops: Vec<loops::Frame>,
     lookups: Vec<(Range<usize>, String)>,
+    returns: returns::Hidden,
 }
 
 impl Compiler {
@@ -139,6 +141,7 @@ impl Compiler {
             dead: false,
             loops: Vec::new(),
             lookups: Vec::new(),
+            returns: returns::Hidden::default(),
         }
     }
 
@@ -263,9 +266,11 @@ impl Compiler {
                 .state
                 .set_zero(Some(path.display().to_string()))
         });
+        let outer = self.returns.enter();
         let (ended, exits) = self.without_loop_control(|this| {
             this.alias_exit_frame(|this| this.compile_lists(script, &mut edits, cx, !whole))
         });
+        let hidden = self.returns.leave(outer);
         self.ended_shell = ended && exits.is_empty();
         self.join_alias_exits(exits);
         if let Some(zero) = zero {
@@ -274,16 +279,7 @@ impl Compiler {
         if cx.analysis {
             return Ok(String::new());
         }
-        let returns = match cx.mode {
-            Mode::Plain | Mode::Startup => {
-                walk::file_returns(&script.program.lists).ok_or(Declined::SubshellReturn)?
-                    - edits.returns_omitted
-            }
-            _ => 0,
-        };
-        if edits.returns_rewritten != returns {
-            return Err(Declined::TopLevelReturn);
-        }
+        let returns = returns_rewritten(script, &edits, hidden, cx.mode)?;
         let scan = scan::within(&script.program.lists, 0);
         let stray_prompt = scan.zero_refs.iter().any(|zero| match zero.form {
             ZeroForm::Prompt { file } => {
@@ -358,6 +354,24 @@ impl Compiler {
         if !self.progress.helpers.contains(&helper) {
             self.progress.helpers.push(helper);
         }
+    }
+}
+
+// How many returns of a file the text layer rewrote; a file compiled into the bundle may hold no other.
+fn returns_rewritten(
+    script: &Script,
+    edits: &Edits,
+    hidden: Option<Declined>,
+    mode: Mode,
+) -> Result<usize, Declined> {
+    if !mode.file_scoped() {
+        return Ok(0);
+    }
+    hidden.map_or(Ok(()), Err)?;
+    let stated = walk::file_returns(&script.program.lists).ok_or(Declined::SubshellReturn)?;
+    match edits.returns_rewritten == stated - edits.returns_omitted {
+        true => Ok(edits.returns_rewritten),
+        false => Err(Declined::TopLevelReturn),
     }
 }
 

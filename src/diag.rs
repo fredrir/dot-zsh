@@ -321,6 +321,8 @@ pub enum Declined {
     SubshellReturn,
     #[error("top-level return not rewritable")]
     TopLevelReturn,
+    #[error("a command or eval the build cannot read may return")]
+    MayReturn,
     #[error("prompt file reference not rewritable")]
     PromptReference,
     #[error("$0 reference with no source file")]
