@@ -261,6 +261,7 @@ impl Compiler {
         if scanned == Some(true) && scans == Some(false) {
             self.table_shown();
         }
+        self.names_directories();
         self.noticed(watch);
         if let (Some(drain), Some(slot)) =
             (self.close_barrier(opened.flatten()), self.drains.last_mut())

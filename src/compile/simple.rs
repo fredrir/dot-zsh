@@ -5,7 +5,7 @@ use super::effects::unknown_parameters;
 use super::ledger::{ANY, Key, Namespace, Touch};
 use super::rules::{self, Helper};
 use super::{Compiler, Cx, Mode};
-use crate::diag::{Declined, Unknowable};
+use crate::diag::Declined;
 use crate::eval::expand::{self, Env, Var};
 use crate::eval::options::{Held, TableRead};
 use crate::eval::state::Attribute;
@@ -71,6 +71,9 @@ impl Compiler {
         };
         let name =
             expand::arg(first, &self.progress.state).unwrap_or_else(|| first.text().to_string());
+        if let Some(ends) = self.each_case(&name, |this| this.run(simple, false, cx).1) {
+            return (None, ends);
+        }
         let rewrite = rewrite && simple.assigns.is_empty() && simple.redirects.is_empty();
         let args = &invoked[1..];
         let aliases_applied = invoked.len() == simple.words.len() && self.alias_call(&name, args);
@@ -390,7 +393,7 @@ impl Compiler {
             return self.progress.state.forget_functions();
         }
         for operand in &arguments.operands {
-            let functions = self.progress.state.functions.keys().cloned();
+            let functions = self.progress.state.function_names().into_iter();
             let removed: Vec<String> = match (operand.value.clone(), pattern) {
                 (None, _) => return self.progress.state.forget_functions(),
                 (Some(name), false) => vec![name],
@@ -444,7 +447,19 @@ impl Compiler {
             Var::Array(hooks) => hooks,
             Var::Scalar(hook) => vec![hook],
             Var::Unset => Vec::new(),
-            Var::Unknown => return self.apply(effects),
+            Var::Unknown => {
+                let held = self.progress.state.members(&name);
+                self.apply(effects);
+                let state = &mut self.progress.state;
+                if !flags.contains(['d', 'D']) {
+                    state.autoload(function);
+                }
+                if let Some(mut held) = held {
+                    held.insert(function.clone());
+                    state.hold(&name, held);
+                }
+                return;
+            }
         };
         let state = &mut self.progress.state;
         match flags.contains(['d', 'D']) {
@@ -456,53 +471,14 @@ impl Compiler {
             false if !hooks.contains(function) => hooks.push(function.clone()),
             false => {}
         }
-        if !flags.contains(['d', 'D']) && !state.functions.contains_key(function.as_str()) {
-            state.define_opaque(function);
+        if !flags.contains(['d', 'D']) {
+            state.autoload(function);
         }
         let value = match hooks.is_empty() && flags.contains(['d', 'D']) {
             true => Var::Unset,
             false => Var::Array(hooks),
         };
         state.set(&name, value);
-    }
-
-    // a directory change runs `chpwd` and the functions in `chpwd_functions`
-    fn change_directory(&mut self, args: &[Word], cx: &Cx) {
-        for name in ["PWD", "OLDPWD", "dirstack"] {
-            self.touch(Touch::Define, (Namespace::Var, name.to_string()));
-            self.progress.state.forget(name);
-        }
-        let arguments = Arguments::read(args, &self.progress.state, true);
-        if arguments.flags().contains('q') && !arguments.unknown {
-            return;
-        }
-        let quiet = arguments.unknown.then(|| self.progress.state.clone());
-        self.change_hooks(cx);
-        if let Some(quiet) = quiet {
-            self.progress.state.merge(&quiet);
-        }
-    }
-
-    fn change_hooks(&mut self, cx: &Cx) {
-        let hooks = match self.progress.state.var("chpwd_functions") {
-            Var::Array(hooks) => hooks,
-            Var::Scalar(hook) => vec![hook],
-            Var::Unset => Vec::new(),
-            Var::Unknown => {
-                self.lose("cd", Unknowable::Parameter("chpwd_functions".into()));
-                return self.unknown_code();
-            }
-        };
-        for hook in std::iter::once("chpwd".to_string()).chain(hooks) {
-            match self.callable(&hook) {
-                Some(body) => {
-                    self.record_call(&hook);
-                    self.call(&hook, &body, &[], cx);
-                }
-                None if self.progress.state.opaque(&hook, false) => self.unknown_code(),
-                None => {}
-            }
-        }
     }
 
     // what `zstyle` leaves in the parameter when no style was set
@@ -780,6 +756,7 @@ impl Compiler {
             Var::Unknown => self.searched(name, &assign.value, assign.append),
             _ => None,
         };
+        let held = self.held(assign);
         if local {
             self.declare_local(name);
         }
@@ -803,6 +780,9 @@ impl Compiler {
                 self.take_snapshot(name, &assign.value);
             }
             _ => {}
+        }
+        if let Some((array, members)) = held {
+            self.progress.state.hold(&array, members);
         }
     }
 }

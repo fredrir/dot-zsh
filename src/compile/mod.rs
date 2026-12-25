@@ -14,6 +14,7 @@ pub(crate) mod defer;
 mod effects;
 mod exits;
 mod functions;
+mod hooks;
 mod inputs;
 mod ledger;
 mod listings;
@@ -436,13 +437,48 @@ const HOW_RUN: &[&str] = &[
     "LINENO",
 ];
 
+// The prompt escapes that tell the same: the name and the line of what is
+// being run, how deep it is evaluated, and what the parser stands inside.
+const HOW_RUN_ESCAPES: &[&str] = &["%N", "%x", "%i", "%I", "%e", "%_", "%^"];
+
+// the spellings of the file's own name that the build writes the name for
+const OWN_NAME: [&str; 2] = ["${(%):-%N}", "${(%):-%x}"];
+
 fn asks_how_run(lists: &[List]) -> bool {
     let top = walk::top_level_text(lists);
     let words: Vec<&str> = top.lines().collect();
-    words.iter().enumerate().any(|(at, word)| {
+    let named = words.iter().enumerate().any(|(at, word)| {
         let asks = HOW_RUN.iter().any(|name| word.contains(name));
         asks && !called_to_complete(word, words.get(at + 2).copied())
-    })
+    });
+    named || asks_a_prompt(&words)
+}
+
+// Whether code outside every function expands a prompt and one of the
+// escapes is written there: in the word that is expanded, or in one a
+// parameter may carry to it.
+fn asks_a_prompt(words: &[&str]) -> bool {
+    let rest = |word: &&str| {
+        let own = OWN_NAME.iter();
+        own.fold((*word).to_string(), |rest, own| rest.replace(own, ""))
+    };
+    let flagged = |word: &&str| {
+        let rest = rest(word);
+        let flags = rest.split("${(").skip(1);
+        let mut flags = flags.map(|flags| flags.split(')').next().unwrap_or(flags));
+        flags.any(|flags| flags.contains('%'))
+    };
+    let printed = |at: usize| {
+        let options = words[at + 1..].iter();
+        let mut options = options.take_while(|word| word.starts_with('-'));
+        words[at] == "print" && options.any(|option| option.contains('P'))
+    };
+    let escaped = |word: &&str| {
+        let rest = rest(word);
+        HOW_RUN_ESCAPES.iter().any(|escape| rest.contains(escape))
+    };
+    let expands = words.iter().any(flagged) || (0..words.len()).any(printed);
+    expands && words.iter().any(escaped)
 }
 
 // What a completion script asks to tell a call of its function from being

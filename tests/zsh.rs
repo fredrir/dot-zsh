@@ -1239,6 +1239,183 @@ fn code_after_a_file_or_function_that_may_return_early_starts_from_either_place(
     assert_eq!(same(root.path(), report), "a\n");
 }
 
+const MAY_BE_FUNCTIONS: &[&str] = &[
+    "[[ -n $UNKNOWN ]] && pick() { dir=$HOME/a }\npick 2>/dev/null\n",
+    "pick() { dir=$HOME/b }\n[[ -n $UNKNOWN ]] && pick() { dir=$HOME/a }\npick\n",
+    "pick() { dir=$HOME/a }\n[[ -n $UNKNOWN ]] || unfunction pick\npick 2>/dev/null\n",
+    "[[ -n $UNKNOWN ]] && echo() { dir=$HOME/a }\necho -n ''\n",
+    "[[ -n $UNKNOWN ]] && uname() { dir=$HOME/a }\nuname >/dev/null\n",
+    "[[ -n $UNKNOWN ]] && pick() { dir=$HOME/a; return 1; dir=$HOME/b }\npick 2>/dev/null\n",
+    "inner() { dir=$HOME/a }\n[[ -n $UNKNOWN ]] && pick() { inner }\npick 2>/dev/null\n",
+    "[[ -n $UNKNOWN ]] && pick() { dir=$HOME/a }\nouter() { pick 2>/dev/null }\nouter\n",
+];
+
+#[test]
+fn a_call_of_a_function_only_some_paths_define_runs_each_body_it_may_have() {
+    let report = r#"print -r -- "$which ${after-unset}""#;
+    for part in MAY_BE_FUNCTIONS {
+        let root = fixture();
+        later_choice(root.path(), &format!("{part}source $CONF/after.zsh\n"));
+        fs::write(root.path().join("zsh/after.zsh"), "after=1\n").unwrap();
+        let built = build(root.path(), &[]);
+        let unread = built.stderr.contains("function not read");
+        assert!(built.success() && !unread, "{part}: {built:?}");
+        let bundle = bundle_text(root.path());
+        assert!(bundle.contains("\nafter=1\n"), "{part}: {bundle}");
+        assert!(bundle.contains("source $dir/x.zsh"), "{part}: {bundle}");
+        let run = |bundle: bool, unknown: &str| {
+            shell(root.path(), bundle, report, &[("UNKNOWN", unknown)]).stdout
+        };
+        assert_eq!(run(false, ""), "b 1\n", "{part}");
+        assert_eq!(run(false, "set"), "a 1\n", "{part}");
+        assert_eq!(run(true, ""), "b 1\n", "{part}");
+        assert_eq!(run(true, "set"), "a 1\n", "{part}");
+    }
+}
+
+// the code, and what a later file is chosen by without and with `UNKNOWN` set
+const DIRECTORY_HOOKS: &[(&str, &str, &str)] = &[
+    (
+        "pick() { dir=$HOME/a }\nchpwd_functions=(pick)\ncd $HOME/missing 2>/dev/null\n",
+        "b",
+        "b",
+    ),
+    (
+        "pick() { dir=$HOME/a }\nchpwd_functions=(pick)\n[[ -n $UNKNOWN ]] && cd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "pick() { dir=$HOME/a }\n[[ -n $UNKNOWN ]] && chpwd_functions+=(pick)\ncd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "[[ -n $UNKNOWN ]] && pick() { dir=$HOME/a }\nchpwd_functions=(pick)\ncd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "[[ -n $UNKNOWN ]] && chpwd() { dir=$HOME/a }\ncd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "pick() { dir=$HOME/a }\nother() { : }\nchpwd_functions=(other)\n[[ -n $UNKNOWN ]] && chpwd_functions[1]=pick\ncd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "pick() { dir=$HOME/a }\nother() { : }\n[[ -n $UNKNOWN ]] && chpwd_functions+=(other)\n[[ -n $UNKNOWN ]] && chpwd_functions=(pick \"${chpwd_functions[@]}\")\ncd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "pick() { dir=$HOME/a }\nother() { : }\n[[ -n $UNKNOWN ]] && chpwd_functions+=(other)\nautoload -Uz add-zsh-hook\n[[ -n $UNKNOWN ]] && add-zsh-hook chpwd pick\ncd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "first() { seen=1 }\nsecond() { [[ -n $seen ]] && dir=$HOME/a }\n[[ -n $UNKNOWN ]] && chpwd_functions+=(first)\nchpwd_functions+=(second)\ncd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "pick() { dir=$HOME/a }\nchpwd_functions=(pick)\n[[ -n $UNKNOWN ]] && pushd $HOME >/dev/null\n",
+        "b",
+        "a",
+    ),
+    (
+        "pick() { dir=$HOME/a }\n[[ -n $UNKNOWN ]] && chpwd_functions+=(pick)\ncd -q $HOME\n",
+        "b",
+        "b",
+    ),
+];
+
+#[test]
+fn a_directory_change_may_run_each_function_its_hooks_may_name() {
+    let report = r#"print -r -- "$which ${after-unset}""#;
+    for (part, without, with) in DIRECTORY_HOOKS {
+        let root = fixture();
+        later_choice(root.path(), &format!("{part}source $CONF/after.zsh\n"));
+        fs::write(root.path().join("zsh/after.zsh"), "after=1\n").unwrap();
+        let built = build(root.path(), &[]);
+        let lost = ["chpwd_functions unknown", "function not read"];
+        let lost = lost.iter().any(|note| built.stderr.contains(note));
+        assert!(built.success() && !lost, "{part}: {built:?}");
+        assert!(
+            bundle_text(root.path()).contains("\nafter=1\n"),
+            "{part}: {built:?}"
+        );
+        for (unknown, which) in [("", without), ("set", with)] {
+            let sources = shell(root.path(), false, report, &[("UNKNOWN", unknown)]);
+            let bundle = shell(root.path(), true, report, &[("UNKNOWN", unknown)]);
+            assert_eq!(
+                sources.stdout,
+                format!("{which} 1\n"),
+                "{part}: {sources:?}"
+            );
+            assert_eq!(bundle.stdout, sources.stdout, "{part}: {bundle:?}");
+        }
+    }
+}
+
+#[test]
+fn a_hook_array_code_the_build_cannot_read_may_have_added_to_ends_what_it_knows() {
+    let root = fixture();
+    later_choice(
+        root.path(),
+        "pick() { dir=$HOME/a }\nset -A chpwd_functions ${=UNKNOWN}\ncd $HOME\n",
+    );
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    assert!(
+        built
+            .stderr
+            .contains("cd: chpwd_functions unknown; nothing known after it")
+    );
+    let report = r#"print -r -- "$which""#;
+    for (unknown, which) in [("", "b\n"), ("pick", "a\n")] {
+        let sources = shell(root.path(), false, report, &[("UNKNOWN", unknown)]);
+        let bundle = shell(root.path(), true, report, &[("UNKNOWN", unknown)]);
+        assert_eq!(sources.stdout, which, "{sources:?}");
+        assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+    }
+}
+
+#[test]
+fn a_function_zsh_asks_for_directory_names_runs_where_the_build_does_not_know() {
+    let report = r#"print -r -- "$which""#;
+    let namer = "{ [[ $1 == [nd] ]] && dir=$HOME/a; reply=($HOME 1); return 0 }";
+    for (registered, asked) in [
+        (format!("zsh_directory_name() {namer}"), ": ~[here]"),
+        (format!("zsh_directory_name() {namer}"), "shown=${(%):-%~}"),
+        (
+            format!("namer() {namer}\nzsh_directory_name_functions+=(namer)"),
+            "shown=${(D)HOME}",
+        ),
+        (
+            format!(
+                "namer() {namer}\nautoload -Uz add-zsh-hook\nadd-zsh-hook zsh_directory_name namer"
+            ),
+            "print -D $HOME >/dev/null",
+        ),
+    ] {
+        let root = fixture();
+        later_choice(root.path(), &format!("{registered}\n{asked}\n"));
+        let built = build(root.path(), &[]);
+        let note = "zsh_directory_name: runs code at points it does not know";
+        assert!(
+            built.success() && built.stderr.contains(note),
+            "{asked}: {built:?}"
+        );
+        let sources = shell(root.path(), false, report, &[]);
+        let bundle = shell(root.path(), true, report, &[]);
+        assert_eq!(sources.stdout, "a\n", "{asked}: {sources:?}");
+        assert_eq!(bundle.stdout, sources.stdout, "{asked}: {bundle:?}");
+    }
+}
+
 const REFUSED_WORDS: &[&str] = &[
     ": $HOME/nonexistent/*\n",
     "files=($HOME/nonexistent/*.zsh)\n",
@@ -3165,6 +3342,34 @@ fn a_loop_of_cached_commands_is_written_out_until_code_the_build_cannot_read_has
 }
 
 #[test]
+fn a_loop_that_sources_through_what_may_be_a_function_is_not_unrolled() {
+    let root = fixture();
+    fs::create_dir_all(root.path().join("zsh/loop")).unwrap();
+    for name in ["one", "two"] {
+        let file = root.path().join(format!("zsh/loop/{name}.zsh"));
+        fs::write(file, format!("looped+=({name})\n")).unwrap();
+    }
+    fs::write(
+        root.path().join("zsh/parts/50-loop.zsh"),
+        "leave() { break }\n[[ -n $UNKNOWN ]] && source() { \"$UNKNOWN\"; builtin source \"$@\" }\nfor file in $CONF/loop/one.zsh $CONF/loop/two.zsh; do\n  source $file\ndone\nafter_loop=1\n",
+    )
+    .unwrap();
+    assert!(build(root.path(), &[]).success());
+    assert!(bundle_text(root.path()).contains("\nfor file in $CONF/loop/one.zsh"));
+    let report = r#"print -r -- "looped=$looped after=${after_loop-unset}""#;
+    for (unknown, looped) in [("", "one two"), ("leave", "")] {
+        let sources = shell(root.path(), false, report, &[("UNKNOWN", unknown)]);
+        let bundle = shell(root.path(), true, report, &[("UNKNOWN", unknown)]);
+        assert_eq!(
+            sources.stdout,
+            format!("looped={looped} after=1\n"),
+            "{sources:?}"
+        );
+        assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+    }
+}
+
+#[test]
 fn a_loop_whose_body_leaves_it_by_a_word_it_computes_is_not_unrolled() {
     let root = fixture();
     fs::create_dir_all(root.path().join("zsh/loop")).unwrap();
@@ -3243,6 +3448,12 @@ fn a_file_that_asks_for_its_frames_or_line_stays_a_source() {
             "print -r -- $line $where",
         ),
         ("print x*(\nafter=1\n", "print -r -- ${after-unset}"),
+        ("\nline=${(%):-%i} at=${(%):-%I}\n", "print -r -- $line $at"),
+        (
+            "\nprint -rP -- '%I %N' | read -r at name\nname=${name:t}\n",
+            "print -r -- $at $name",
+        ),
+        ("\nasked='%i'\nline=${(%)asked}\n", "print -r -- $line"),
     ] {
         let root = fixture();
         let part = root.path().join("zsh/parts/50-asks.zsh");
@@ -3277,6 +3488,18 @@ fn a_file_that_asks_for_its_frames_or_line_stays_a_source() {
     let built = build(root.path(), &[]);
     assert!(built.success() && built.stderr.is_empty(), "{built:?}");
     assert!(bundle_text(root.path()).contains("\nasked() { depth=$#funcstack line=$LINENO }\n"));
+
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/50-asks.zsh"),
+        "own=${${(%):-%N}:t} file=${${(%):-%x}:t}\nprintf -v shown '%i' 7\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    assert!(bundle_text(root.path()).contains("\nprintf -v shown '%i' 7\n"));
+    let report = r#"print -r -- "$own $file $shown""#;
+    assert_eq!(same(root.path(), report), "50-asks.zsh 50-asks.zsh 7\n");
 }
 
 #[test]

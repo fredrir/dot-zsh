@@ -1734,8 +1734,6 @@ fn a_unit_that_can_tell_it_was_queued_stays_in_place() {
         ("late_left=$#_defer_queue\n", "reads _defer_queue"),
         ("zle && late_zle=1\n", "reads zle"),
         ("late_flags=$-\n", "reads option monitor"),
-        ("late_at=${(%):-%i}\n", "reads %i"),
-        ("print -P '%N' >/dev/null\n", "reads %N"),
         (
             "late_shown=${(%)PS4}\n",
             "reads a prompt not written where it is expanded",
@@ -1751,6 +1749,8 @@ fn a_unit_that_can_tell_it_was_queued_stays_in_place() {
         "late_ctx=$ZSH_EVAL_CONTEXT\n",
         "late_stack=$funcstack\n",
         "late_line=$LINENO\n",
+        "late_at=${(%):-%i}\n",
+        "print -P '%N' >/dev/null\n",
     ] {
         let root = fixture();
         append(&root.path().join("zsh/late.zsh"), unit);
