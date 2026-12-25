@@ -85,7 +85,10 @@ fn trap_touches(values: &[String]) -> Vec<(Touch, Key)> {
         .collect();
     let trap = |signal: &&String| {
         let name = signal.trim_start_matches("SIG");
-        let named = !name.is_empty() && name.chars().all(|c| c.is_ascii_uppercase() || c == '_');
+        let named = name.starts_with(|c: char| c.is_ascii_uppercase())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
         match named {
             true => (Touch::Define, (Namespace::Function, format!("TRAP{name}"))),
             false => (Touch::Define, traps()),
@@ -643,6 +646,9 @@ pub(super) fn parameter_reads(text: &str, arithmetic: bool) -> Vec<(Touch, Key)>
     let mut names = Vec::new();
     for (at, _) in text.match_indices('$') {
         let rest = &text[at + 1..];
+        if rest.starts_with('-') || rest.starts_with("{-") {
+            names.push("options".to_string());
+        }
         let rest = match rest.strip_prefix('{') {
             Some(inner) => {
                 let (flags, inner) = match inner.strip_prefix('(') {
@@ -1047,6 +1053,7 @@ fn cond_touches(cond: &Cond) -> Vec<(Touch, Key)> {
                 "BASH_REMATCH",
             ];
             out.extend(set.iter().map(|name| (Touch::Define, assigned(name))));
+            out.push((Touch::Call, (Namespace::Module, "zsh/regex".to_string())));
             out
         }
         Cond::Module(_, operands) => operands.iter().flat_map(text_touches).collect(),

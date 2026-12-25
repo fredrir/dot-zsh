@@ -41,9 +41,11 @@ impl Compiler {
                 (name, value)
             })
             .collect();
+        let began = self.progress.ledger.begin();
         for assign in &simple.assigns {
             self.assign(assign, false);
         }
+        self.progress.ledger.forget_since(began);
         let result = self.run(simple, rewrite, cx);
         for (name, value) in saved {
             self.progress.state.set(&name, value);

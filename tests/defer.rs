@@ -1663,6 +1663,169 @@ fn an_entry_that_returns_or_fails_leaves_the_queue_like_any_other() {
 }
 
 #[test]
+fn a_unit_that_can_tell_it_was_queued_stays_in_place() {
+    for (unit, reason) in [
+        ("export GPG_TTY=$(tty)\n", "uses the terminal"),
+        ("[[ -t 0 ]] && late_tty=1\n", "uses the terminal"),
+        ("stty -ixon\n", "uses the terminal"),
+        ("set -- a b c\n", "sets the positional parameters"),
+        ("argv=(a b)\n", "sets the positional parameters"),
+        ("shift\n", "sets the positional parameters"),
+        ("TRAPEXIT() { : }\n", "TRAPEXIT"),
+        ("late_ctx=$ZSH_EVAL_CONTEXT\n", "reads ZSH_EVAL_CONTEXT"),
+        ("late_stack=$funcstack\n", "reads funcstack"),
+        ("late_line=$LINENO\n", "reads LINENO"),
+        ("zle && late_zle=1\n", "reads zle"),
+        ("late_flags=$-\n", "reads option monitor"),
+    ] {
+        let root = fixture();
+        append(&root.path().join("zsh/late.zsh"), unit);
+        let notes = notes(root.path());
+        let note = format!("zsh/late.zsh: {reason}; not deferred\n");
+        assert!(notes.contains(&note), "{unit}: {notes}");
+    }
+    let root = fixture();
+    let rc = root.path().join("zsh/rc.zsh");
+    let text = fs::read_to_string(&rc).unwrap().replace(
+        "source \"$CONF/late.zsh\"\n",
+        "setopt warn_create_global\nsource \"$CONF/late.zsh\"\n",
+    );
+    fs::write(&rc, text).unwrap();
+    let notes = notes(root.path());
+    let note = "zsh/late.zsh: warn_create_global may be set; not deferred\n";
+    assert!(notes.contains(note), "{notes}");
+}
+
+#[test]
+fn a_unit_that_names_the_terminal_gets_it_as_in_the_sources() {
+    let root = fixture();
+    append(&root.path().join("zsh/late.zsh"), "export GPG_TTY=$(tty)\n");
+    assert!(build(root.path()).success());
+    let check = "print -r -- tty=$GPG_TTY";
+    let sources = typed(root.path(), &[("NO_BUNDLE", "1")], check);
+    assert!(
+        sources
+            .as_deref()
+            .is_some_and(|tty| tty.starts_with("tty=/dev/")),
+        "{sources:?}"
+    );
+    assert_eq!(typed(root.path(), &[], check), sources);
+}
+
+#[test]
+fn a_unit_that_sets_what_all_later_code_goes_by_stays_in_place() {
+    for (unit, reason) in [
+        ("IFS=,\n", "changes IFS"),
+        ("export LC_ALL=C\n", "changes LC_ALL"),
+        ("cd /\n", "changes the directory"),
+        ("umask 077\n", "changes umask"),
+        ("ulimit -n 1024\n", "changes limits"),
+        ("setopt extended_glob\n", "changes option extendedglob"),
+        ("emulate zsh\n", "changes option *"),
+        (
+            "ttyctl -f\n",
+            "runs ttyctl, which the build keeps no account of",
+        ),
+    ] {
+        let root = fixture();
+        append(&root.path().join("zsh/late.zsh"), unit);
+        let notes = notes(root.path());
+        let note = format!("zsh/late.zsh: {reason}; not deferred\n");
+        assert!(notes.contains(&note), "{unit}: {notes}");
+    }
+}
+
+#[test]
+fn later_code_that_sets_what_every_unit_goes_by_keeps_the_units_in_place() {
+    for (line, reason) in [
+        ("IFS=,", "var IFS changed later"),
+        ("TZ=UTC", "var TZ changed later"),
+        ("cd /", "var PWD changed later"),
+        ("umask 077", "setting umask changed later"),
+        ("unlimit", "setting limits changed later"),
+        ("ttyctl -f", "setting ttyctl changed later"),
+        ("setopt extended_glob", "option extendedglob changed later"),
+        ("unsetopt multios", "option multios changed later"),
+        ("setopt $MORE", "option * changed later"),
+        ("disable which", "setting builtins changed later"),
+    ] {
+        let root = fixture();
+        append(&root.path().join("zsh/after.zsh"), &format!("{line}\n"));
+        let notes = notes(root.path());
+        let note = format!("zsh/late.zsh: {reason}; not deferred\n");
+        assert!(notes.contains(&note), "{line}: {notes}");
+    }
+    for line in [
+        "setopt multios",
+        "setopt auto_list hist_verify no_beep",
+        "setopt extended_glob\nsetopt extendedglob",
+        "IFS=, read -r late_first late_rest <<< a,b",
+        "umask >/dev/null",
+        "print -r -- $IFS >/dev/null",
+    ] {
+        let root = fixture();
+        append(&root.path().join("zsh/after.zsh"), &format!("{line}\n"));
+        let built = build(root.path());
+        let kept = line.starts_with("setopt extended_glob");
+        let expected = if kept { "0 deferred" } else { "4 deferred" };
+        assert!(built.stdout.contains(expected), "{line}: {built:?}");
+    }
+}
+
+#[test]
+fn later_code_that_uses_what_a_unit_leaves_for_it_keeps_the_unit_in_place() {
+    for (unit, line, reason) in [
+        (
+            "autoload -Uz add-zsh-hook\n",
+            "late_hook() { : }\nadd-zsh-hook chpwd late_hook",
+            "function add-zsh-hook changed later",
+        ),
+        (
+            "alias late_al='print -r -- aliased'\n",
+            "typeset -g seen=$(late_al)",
+            "alias late_al changed later",
+        ),
+        (
+            "late_var=1\n",
+            "trap 'seen=$late_var' USR1",
+            "var late_var changed later",
+        ),
+        (
+            "path=($HOME/tools $path)\n",
+            "add_path $HOME/bin",
+            "var path changed later",
+        ),
+        (
+            "TRAPUSR1() { : }\n",
+            "trap - USR1",
+            "function TRAPUSR1 changed later",
+        ),
+        (
+            "typeset -g late_n=2\n",
+            "let 'seen = late_n + 1'",
+            "var late_n changed later",
+        ),
+        (
+            "bindkey -N late-map\n",
+            "bindkey -A late-map main",
+            "bindkey late-map * changed later",
+        ),
+    ] {
+        let root = fixture();
+        let rc = root.path().join("zsh/rc.zsh");
+        let text = fs::read_to_string(&rc)
+            .unwrap()
+            .replace("[[ -n $SLOW_START ]] && sleep $SLOW_START\n", "");
+        fs::write(&rc, text).unwrap();
+        append(&root.path().join("zsh/late.zsh"), unit);
+        append(&root.path().join("zsh/after.zsh"), &format!("{line}\n"));
+        let notes = notes(root.path());
+        let note = format!("zsh/late.zsh: {reason}; not deferred\n");
+        assert!(notes.contains(&note), "{line}: {notes}");
+    }
+}
+
+#[test]
 fn a_unit_that_adds_to_fpath_before_compinit_runs_is_seen_by_it() {
     let mut missed = Vec::new();
     for compinit in ["compinit = true", "compinit = false"] {

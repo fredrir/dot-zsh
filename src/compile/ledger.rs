@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::syntax::{
-    Assign, Assigned, Command, For, ForList, List, Plain, Simple, Value, Word, fingerprint,
+    Assign, Assigned, Command, For, ForList, List, Simple, Value, Word, fingerprint,
 };
 
 use super::arguments::{Arguments, runs_command};
@@ -136,8 +136,9 @@ impl Names {
             set.iter()
                 .find(|own| own.0 == *kind && covers(&own.1))
                 .map(|own| {
+                    let ambient = own.0 == Namespace::Setting;
                     let (kind, name) = (kind.name(), shown(name));
-                    match own.1 == ANY {
+                    match own.1 == ANY && !ambient {
                         true => Undeferred::SetAtRuntime { kind, name },
                         false => Undeferred::ChangedLater { kind, name },
                     }
@@ -218,9 +219,9 @@ impl Names {
         })
     }
 
-    pub(super) fn sets_option(&self) -> Option<&str> {
-        let mut options = self.defined.iter().filter(|key| key.0 == Namespace::Option);
-        options.next().map(|key| key.1.as_str())
+    pub(super) fn options_set(&self) -> impl Iterator<Item = &str> {
+        let options = self.defined.iter().filter(|key| key.0 == Namespace::Option);
+        options.map(|key| key.1.as_str())
     }
 
     pub(super) fn defines(&self, kind: Namespace, name: &str) -> bool {
@@ -360,6 +361,15 @@ impl Ledger {
         Recorded {
             events: self.events[began.events.min(self.events.len())..].to_vec(),
             names: names.unwrap_or_default(),
+        }
+    }
+
+    // an assignment in front of a command holds for the command only: no later code meets it
+    pub(super) fn forget_since(&mut self, began: Began) {
+        self.events.truncate(began.events);
+        self.senses.split_off(&began.events);
+        if let (Some(names), Some(before)) = (&mut self.collecting, began.names) {
+            *names = before;
         }
     }
 
@@ -1342,12 +1352,13 @@ fn alias_reads(lists: &[List]) -> Vec<(Touch, Key)> {
         _ => None,
     });
     let words = simples.flat_map(|simple| &simple.words);
-    let plain = words.filter_map(|word| match word.plain() {
-        Some(Plain::Literal(text)) => Some(text.to_string()),
-        _ => None,
-    });
+    let plain = |text: &&str| {
+        let unquoted = |c: char| c.is_alphanumeric() || "_-.+:@%,/".contains(c);
+        !text.is_empty() && text.chars().all(unquoted)
+    };
+    let plain = words.map(Word::text).filter(plain);
     plain
-        .map(|word| (Touch::Call, (Namespace::Alias, word)))
+        .map(|word| (Touch::Call, (Namespace::Alias, word.to_string())))
         .collect()
 }
 
@@ -1821,10 +1832,6 @@ fn started(name: &str) -> Vec<(Touch, Key)> {
         () if BUILTINS.contains(&name) => unmodelled(name),
         () => external(name),
     }
-}
-
-pub(super) fn is_builtin(name: &str) -> bool {
-    BUILTINS.contains(&name)
 }
 
 // a builtin the build keeps no account of may set what any later statement goes by

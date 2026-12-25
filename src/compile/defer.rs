@@ -751,6 +751,9 @@ const WRAPPED: &[&str] = &[
     "zsh_eval_context",
 ];
 
+// the settings the build has an account of; any other is a builtin it has none of
+const ACCOUNTED: &[&str] = &["umask", "limits", "builtins"];
+
 const TERMINAL_TESTS: &[&str] = &["[[ -t ", "[ -t ", "test -t ", "! -t ", "&& -t ", "|| -t "];
 
 impl Compiler {
@@ -762,12 +765,12 @@ impl Compiler {
             .sets_ambient()
             .map(|(kind, name)| match (kind, name.as_str()) {
                 (Namespace::Var, "PWD") => Undeferred::Changes("the directory".to_string()),
-                (Namespace::Setting, name) if ledger::is_builtin(name) => {
+                (Namespace::Setting, name) if !ACCOUNTED.contains(&name) => {
                     Undeferred::Unaccounted(name.to_string())
                 }
                 (_, name) => Undeferred::Changes(name.to_string()),
             });
-        let option = names.sets_option().filter(|name| ambient::runs_by(name));
+        let option = names.options_set().find(|name| ambient::runs_by(name));
         let option = option.map(|name| Undeferred::Changes(format!("option {name}")));
         let told = |name: &&str| *name != "funcstack" || !only_caller_tests(text);
         let read = WRAPPED.iter().filter(|name| told(name));
