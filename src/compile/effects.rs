@@ -211,6 +211,7 @@ pub(super) fn unknown_parameters(word: &Word, env: &dyn Env) -> Vec<String> {
                         Operation::Default { word, .. }
                         | Operation::Alternate { word, .. }
                         | Operation::Filter(word) => find(word, env, out),
+                        Operation::Index(index) => find(&index.word, env, out),
                         Operation::None | Operation::Modifiers(_) => {}
                     }
                 }

@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
+use std::path::Path;
 
 use crate::syntax::{Command, List, Pipe};
 
 use super::branches::dropped_returns;
 use super::{Compiler, Cx};
+use crate::diag::Diagnostic;
 use crate::eval::alias;
 use crate::integrations::compinit;
 use crate::syntax::edits::Edits;
@@ -65,6 +67,24 @@ impl Compiler {
         self.walk_lists(script, lists, segments, false, edits, cx)
     }
 
+    fn compinit_section(
+        &mut self,
+        script: &Script,
+        lists: &[List],
+        segments: &[Option<Segment>],
+        cx: &Cx,
+    ) -> Option<compinit::Section> {
+        match compinit::find(script, lists, segments)? {
+            compinit::Found::Section(section) => Some(section),
+            compinit::Found::Unrecognized(fingerprint) => {
+                let own = cx.origin.is_none_or(|path| self.inputs.owns(path));
+                let place = cx.origin.map(Path::to_path_buf);
+                self.report(Diagnostic::DumpChecksKept { place, fingerprint }, own);
+                None
+            }
+        }
+    }
+
     fn walk_lists(
         &mut self,
         script: &Script,
@@ -74,10 +94,9 @@ impl Compiler {
         edits: &mut Edits,
         cx: &Cx,
     ) -> bool {
-        let section = if cx.analysis {
-            None
-        } else {
-            compinit::find(lists, &segments)
+        let section = match cx.analysis {
+            true => None,
+            false => self.compinit_section(script, lists, &segments, cx),
         };
         let single = Self::single_calls(script, lists, &segments, section.as_ref(), cx);
         let definition = |index: usize| single.iter().any(|(definition, ..)| *definition == index);
@@ -98,7 +117,8 @@ impl Compiler {
                     for list in &lists[section.lists.clone()] {
                         self.statement(script, list, None, edits, cx);
                     }
-                    edits.replace_lines(section.lines.clone(), compinit::text(script, section));
+                    self.use_helper(compinit::HELPERS);
+                    edits.replace_lines(section.lines.clone(), section.text.clone());
                 }
                 index = section.lists.end;
                 continue;
@@ -202,7 +222,11 @@ impl Compiler {
             return (text, false);
         }
         if list.sublist.next.is_some() || list.sublist.negated {
-            return self.chain(script, list, lines, edits, cx);
+            let before = edits.len();
+            let (text, ends) = self.chain(script, list, lines, edits, cx);
+            let open = text.is_none() && lines.is_some() && edits.len() == before;
+            let text = text.or_else(|| open.then(|| self.guarded_tail(script, list, cx))?);
+            return (text, ends);
         }
         if list.sublist.coproc {
             return (None, false);
@@ -212,6 +236,17 @@ impl Compiler {
             return self.command(script, &stage.command, None, edits, cx);
         }
         self.command(script, &list.sublist.pipe.command, lines, edits, cx)
+    }
+
+    fn guarded_tail(&mut self, script: &Script, list: &List, cx: &Cx) -> Option<String> {
+        let (_, rest) = list.sublist.next.as_ref()?;
+        let last = rest.next.is_none() && !rest.negated && !rest.coproc && rest.pipe.next.is_none();
+        let Command::Simple(simple) = &rest.pipe.command else {
+            return None;
+        };
+        let head = script.text.get(list.span.start..rest.start)?;
+        let call = self.checked_compinit(simple, last, cx)?;
+        Some(format!("{head}{{\n{call}}}\n"))
     }
 
     pub(super) fn command(

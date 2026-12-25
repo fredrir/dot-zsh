@@ -458,7 +458,7 @@ fn an_unrecognized_cached_eval_unloads_the_completion_scripts_of_an_earlier_buil
     assert!(build(root.path()).success());
     let completions = root.path().join(".cache/build/zshrc.completions");
     assert!(completions.join("_comptool").is_file());
-    let stamped = "print -rl -- $fpath >| $ZSH_COMPDUMP.fpath";
+    let stamped = "print -r -- $'1\\n5.9\\nnone\\n'${(F)fpath}$'\\n\\nend' >| $ZSH_COMPDUMP.fpath";
     Shell::spawn(root.path(), &["-di", "-c", stamped], &[]).finish();
     let (dump, stamp) = (
         root.path().join(".zcompdump"),

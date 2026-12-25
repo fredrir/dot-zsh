@@ -4,7 +4,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use super::options::Opt;
-use crate::syntax::{Brace, BraceKind, Operation, Param, Part, Plain, Subscript, Word};
+use crate::syntax::{Brace, BraceKind, Index, Operation, Param, Part, Plain, Subscript, Word};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Var {
@@ -387,7 +387,45 @@ impl Eval<'_> {
                     (var, subscript) => self.plain(var, subscript),
                 }
             }
+            Operation::Index(index) => match var {
+                Var::Array(elements) => {
+                    let found = self.index(&elements, index)?;
+                    Some(Value::One(Field::literal(&found.to_string())))
+                }
+                _ => None,
+            },
         }
+    }
+
+    // a word that is a pattern to zsh is one the build reads only when it has no pattern characters
+    fn index(&self, elements: &[String], index: &Index) -> Option<usize> {
+        let mut wanted = String::new();
+        for (at, part) in index.word.iter().enumerate() {
+            match part {
+                Part::Text { text, .. } if !text.contains(SUBSCRIPT_SYNTAX) => {
+                    wanted.push_str(text);
+                }
+                Part::Param(param)
+                    if matches!(param.operation, Operation::None)
+                        && !modified(param, index.word.get(at + 1)) =>
+                {
+                    match (self.lookup(&param.name)?, param.subscript) {
+                        (Var::Scalar(value), None) => wanted.push_str(&value),
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let substituted = self.on(Opt::GlobSubst) != Some(false);
+        if (!index.exact || substituted) && wanted.contains(PATTERN_SYNTAX) {
+            return None;
+        }
+        let is = |element: &String| *element == wanted;
+        Some(match index.last {
+            true => elements.iter().rposition(is).map_or(0, |at| at + 1),
+            false => elements.iter().position(is).unwrap_or(elements.len()) + 1,
+        })
     }
 
     fn plain(&self, var: Var, subscript: Option<Subscript>) -> Option<Value> {
@@ -582,6 +620,15 @@ impl Eval<'_> {
     }
 }
 
+const PATTERN_SYNTAX: [char; 13] = [
+    '*', '?', '[', ']', '^', '#', '~', '(', ')', '|', '<', '>', '\\',
+];
+
+const SUBSCRIPT_SYNTAX: [char; 22] = [
+    '*', '?', '[', ']', '^', '#', '~', '(', ')', '|', '<', '>', '\\', '\'', '"', '`', '$', ',',
+    '{', '}', ' ', '\t',
+];
+
 fn specials(chars: &[Char], env: &dyn Env) -> Option<()> {
     let extended = env.option(Opt::ExtendedGlob) != Some(false);
     let special = chars.iter().filter(|c| c.active).any(|c| match c.value {
@@ -726,7 +773,7 @@ fn modified(param: &Param, next: Option<&Part>) -> bool {
     };
     let mut chars = text.chars();
     !param.braced
-        && matches!(param.operation, Operation::None)
+        && matches!(param.operation, Operation::None | Operation::Index(_))
         && chars.next() == Some(':')
         && chars
             .next()

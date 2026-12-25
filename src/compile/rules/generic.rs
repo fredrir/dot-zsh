@@ -230,6 +230,7 @@ fn native_substitute(
             &build_path
         }
     };
+    state.command(&argv[0]).flatten()?;
     let matches = compiler.folder.prints(argv, state, substitute.matches);
     if !matches {
         compiler

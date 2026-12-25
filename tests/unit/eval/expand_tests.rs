@@ -277,3 +277,62 @@ fn filters_drop_the_elements_a_pattern_matches() {
     );
     assert_eq!(expand(r#""${(@)plugins:#$OTHER}""#), None);
 }
+
+#[test]
+fn index_subscripts_find_the_element_that_is_the_word() {
+    let mut env = env();
+    let list = ["/usr/bin", "git", "", "a*", "/usr/bin"].map(String::from);
+    env.vars.insert("list", Var::Array(list.to_vec()));
+    env.vars.insert("dir", Var::Scalar("/usr".into()));
+    let index = |text| scalar(&script::word(text), &env);
+    for (text, expected) in [
+        ("${list[(i)git]}", "2"),
+        ("${list[(I)$dir/bin]}", "5"),
+        ("${list[(ie)${dir}/bin]}", "1"),
+        ("${list[(Ie)$dir/bin]}", "5"),
+        ("$list[(eI)git]", "2"),
+        ("\"${list[(Ie)$EMPTY]}\"", "3"),
+        ("${list[(I)none]}", "0"),
+        ("${list[(i)none]}", "6"),
+        ("${list[(Ie)$pattern]}", "0"),
+        ("x$list[(i)git]:", "x2:"),
+    ] {
+        assert_eq!(index(text).as_deref(), Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn index_subscripts_zsh_reads_another_way_are_not_evaluated() {
+    let mut env = env();
+    env.vars.insert("list", Var::Array(vec!["a*".into()]));
+    for text in [
+        "${list[(I)a*]}",
+        "${list[(I)$pattern]}",
+        "${list[(Ie)a*]}",
+        "${list[(Ie)'git']}",
+        "${list[(Ie)a b]}",
+        "${list[(Ie)$GONE]}",
+        "${list[(Ie)$plugins]}",
+        "${list[(Ie)$NEVER_SET]}",
+        "${list[(Ie)$file:t]}",
+        "${list[(r)git]}",
+        "${list[(In:2:)git]}",
+        "${list[1]}",
+        "${file[(I)a]}",
+        "${NEVER_SET[(Ie)a]}",
+        "$list[(Ie)git]:h",
+        "\"$list[(Ie)\"git\"]\"",
+    ] {
+        assert_eq!(scalar(&script::word(text), &env), None, "{text}");
+    }
+    let expand = |text, env: &Vars| scalar(&script::word(text), env);
+    assert_eq!(expand("${plugins[(Ie)git]}", &with(&["ksharrays"])), None);
+    assert_eq!(
+        expand("${plugins[(Ie)$pattern]}", &with(&["globsubst"])),
+        None
+    );
+    assert_eq!(
+        expand("${plugins[(Ie)git]}", &with(&["globsubst"])),
+        Some("1".into())
+    );
+}

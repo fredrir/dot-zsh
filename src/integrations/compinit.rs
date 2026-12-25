@@ -1,32 +1,50 @@
-//! oh-my-zsh's completion setup, with `compinit -C` while the dump is current.
+//! `compinit` without its audit and dump check while the stamp beside the dump
+//! says nothing it scans has changed. A `compinit` call whose options the
+//! build reads is guarded wherever it stands; in oh-my-zsh's section, in the
+//! versions known here, the two metadata reads of the dump go the same way.
 
 use std::ops::{Range, RangeInclusive};
 
-use crate::syntax::{self, List};
+use crate::syntax::{self, Command, List, Program};
 
+use crate::syntax::known::Known;
+use crate::syntax::quote;
 use crate::syntax::script::{Script, Segment};
 use crate::syntax::walk;
 
-const SECTION: u64 = 0xbcc4_7d1b_3a24_559e;
+pub(crate) const HELPERS: &str = include_str!("../../assets/compinit.zsh");
 
-// what compaudit, which compinit -C skips, defines where getent is not a command
-const GETENT: &str = "[[ -n $commands[getent] ]] || getent() {\n\
-                      if [[ $1 = hosts ]]; then\n\
-                      \\sed 's/#.*//' /etc/$1 | \\grep -w $2\n\
-                      elif [[ $2 = <-> ]]; then\n\
-                      \\grep \":$2:[^:]*$\" /etc/$1\n\
-                      else\n\
-                      \\grep \"^$2:\" /etc/$1\n\
-                      fi\n\
-                      }\n";
+const CURRENT: &str = "_dot_zsh_dump_current";
+
+const STAMP: &str = "_dot_zsh_dump_stamp";
+
+const AUDITED: &str = "_dot_zsh_audited";
+
+const METADATA: &str = "_omz_compdump_has_metadata";
+
+const READ: &str = "\"$zcompdump_revision $zcompdump_fpath\"";
+
+// from the metadata function to its `unset -f`, before and since ohmyzsh/ohmyzsh#14328
+const SECTIONS: [u64; 2] = [0x2fbd_9997_223f_7e8a, 0x00e9_1225_5fa1_f6e6];
+
+pub(crate) enum Found {
+    Section(Section),
+    Unrecognized(u64),
+}
 
 pub(crate) struct Section {
     pub segments: Range<usize>,
     pub lists: Range<usize>,
     pub lines: RangeInclusive<usize>,
+    pub text: String,
 }
 
-pub(crate) fn find(lists: &[List], segments: &[Option<Segment>]) -> Option<Section> {
+struct Call {
+    span: Range<usize>,
+    args: String,
+}
+
+pub(crate) fn find(script: &Script, lists: &[List], segments: &[Option<Segment>]) -> Option<Found> {
     let first = segments.iter().position(|segment| {
         segment
             .as_ref()
@@ -44,37 +62,156 @@ pub(crate) fn find(lists: &[List], segments: &[Option<Segment>]) -> Option<Secti
             segment
                 .as_ref()
                 .and_then(|segment| walk::sole_simple(&lists[segment.lists.end - 1]))
-                .is_some_and(|simple| {
-                    walk::words(simple) == ["unset", "-f", "_omz_compdump_has_metadata"]
-                })
+                .is_some_and(|simple| walk::words(simple) == ["unset", "-f", METADATA])
         })?;
-    let owned: Vec<&Segment> = segments[first..=last]
+    let owned: Vec<&Segment> = segments[first.checked_sub(1)?..=last]
         .iter()
         .map(Option::as_ref)
         .collect::<Option<_>>()?;
-    let lists_range = owned[0].lists.start..owned[owned.len() - 1].lists.end;
-    if syntax::fingerprint(&lists[lists_range.clone()]) != SECTION {
-        return None;
-    }
-    Some(Section {
-        segments: first..last + 1,
-        lists: lists_range,
-        lines: *owned[0].lines.start()..=*owned[owned.len() - 1].lines.end(),
+    let (definition, owned) = owned.split_first()?;
+    let end = owned.last()?;
+    let fingerprint = syntax::fingerprint(&lists[definition.lists.start..end.lists.end]);
+    let text = SECTIONS
+        .contains(&fingerprint)
+        .then(|| section(script, lists, owned))
+        .flatten();
+    Some(match text {
+        None => Found::Unrecognized(fingerprint),
+        Some(text) => Found::Section(Section {
+            segments: first..last + 1,
+            lists: owned[0].lists.start..end.lists.end,
+            lines: *owned[0].lines.start()..=*end.lines.end(),
+            text,
+        }),
     })
 }
 
-pub(crate) fn text(script: &Script, section: &Section) -> String {
-    let original = script.lines(&section.lines);
-    let newline = if original.ends_with('\n') { "" } else { "\n" };
-    format!(
-        "if [[ -r $ZSH_COMPDUMP && -r $ZSH_COMPDUMP.fpath && ! $ZSH_COMPDUMP -nt $ZSH_COMPDUMP.fpath && \"$(<$ZSH_COMPDUMP.fpath)\" == \"${{(F)fpath}}\" ]]; then\n\
-         compinit -C -d \"$ZSH_COMPDUMP\"\n\
-         {GETENT}\
-         unset zcompdump_revision zcompdump_fpath zcompdump_refresh\n\
-         unset -f _omz_compdump_has_metadata\n\
+// the statements are: the refresh flag, the check, compinit, the append, and two that unset
+fn section(script: &Script, lists: &[List], owned: &[&Segment]) -> Option<String> {
+    let [flag, check, init, append, unset, undefine] = owned else {
+        return None;
+    };
+    let [list] = &lists[init.lists.clone()] else {
+        return None;
+    };
+    let Some(Command::If(node)) = walk::sole(list) else {
+        return None;
+    };
+    let (Some(other), true) = (&node.else_, node.elif.is_empty()) else {
+        return None;
+    };
+    let (secure, all) = (call(&node.then)?, call(other)?);
+    let test = script.text.get(span(&node.cond)?)?;
+    let test = test.trim_end_matches([';', ' ', '\t', '\n']);
+    let start = script.byte_range(&init.lines).start;
+    let mut fast = script.lines(&init.lines).to_string();
+    for call in [&all, &secure] {
+        let line = script.text[..call.span.start]
+            .rfind('\n')
+            .map_or(0, |at| at + 1);
+        let indent = script.text.get(line..call.span.start)?;
+        let range = call.span.start.checked_sub(start)?..call.span.end.checked_sub(start)?;
+        fast.replace_range(range, &loaded(&call.args, indent));
+    }
+    let flag = script.lines(&flag.lines);
+    let rest = script.lines(&(*check.lines.start()..=*append.lines.end()));
+    let tail = script.lines(&(*unset.lines.start()..=*undefine.lines.end()));
+    Some(format!(
+        "if if {test}; then\n\
+         {CURRENT} {READ}{}\n\
          else\n\
-         {original}{newline}\
-         print -rl -- $fpath 2>/dev/null >| \"$ZSH_COMPDUMP.fpath\"\n\
-         fi\n"
-    )
+         {CURRENT} {READ}{}\n\
+         fi; then\n\
+         {flag}{}{fast}{}{tail}{}\
+         else\n\
+         {flag}{}{rest}{}\
+         {METADATA}\n\
+         {STAMP}\n\
+         {tail}{}\
+         fi\n",
+        secure.args,
+        all.args,
+        ended(flag),
+        ended(&fast),
+        ended(tail),
+        ended(flag),
+        ended(rest),
+        ended(tail),
+    ))
 }
+
+fn ended(text: &str) -> &'static str {
+    if text.ends_with('\n') { "" } else { "\n" }
+}
+
+fn span(program: &Program) -> Option<Range<usize>> {
+    Some(program.lists.first()?.span.start..program.lists.last()?.span.end)
+}
+
+fn call(arm: &Program) -> Option<Call> {
+    let named = |words: &[String]| words.first().and_then(|word| Known::parse(word));
+    let mut calls = arm.lists.iter().filter_map(|list| {
+        let words = walk::words(walk::sole_simple(list)?);
+        (named(&words) == Some(Known::Compinit)).then(|| (list.span.clone(), words))
+    });
+    let (span, words) = calls.next().filter(|_| calls.next().is_none())?;
+    let nested = walk::commands(&arm.lists)
+        .into_iter()
+        .filter(|(_, command)| match command {
+            Command::Simple(simple) => named(&walk::words(simple)) == Some(Known::Compinit),
+            _ => false,
+        })
+        .count();
+    let args = read(&words).filter(|_| nested == 1)?;
+    Some(Call { span, args })
+}
+
+pub(crate) fn guarded(words: &[String]) -> Option<String> {
+    let args = read(words)?;
+    Some(format!(
+        "if {CURRENT} ''{args}; then\n\
+         {}\n\
+         else\n\
+         compinit{args}\n\
+         {STAMP}\n\
+         fi\n",
+        loaded(&args, ""),
+    ))
+}
+
+fn loaded(args: &str, indent: &str) -> String {
+    format!("compinit -C{args}\n{indent}{AUDITED}")
+}
+
+// `-i`, `-u` and `-d FILE` keep the dump and choose the audit; a call with anything else stays as written
+fn read(words: &[String]) -> Option<String> {
+    let (name, args) = words.split_first()?;
+    if name != "compinit" {
+        return None;
+    }
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let read = match arg.as_str() {
+            "-i" | "-u" => true,
+            "-d" => rest.next().is_none_or(|dump| names_a_file(dump)),
+            _ => false,
+        };
+        if !read {
+            return None;
+        }
+    }
+    Some(args.iter().map(|arg| format!(" {arg}")).collect())
+}
+
+fn names_a_file(word: &str) -> bool {
+    let inner = word
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(word);
+    let plain = |byte: u8| quote::is_plain(byte) || matches!(byte, b'~' | b'$' | b'{' | b'}');
+    !inner.is_empty() && !inner.starts_with('-') && inner.bytes().all(plain)
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/integrations/compinit_tests.rs"]
+mod tests;

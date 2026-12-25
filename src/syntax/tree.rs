@@ -254,6 +254,14 @@ pub(crate) enum Operation {
     Alternate { colon: bool, word: Vec<Part> },
     Modifiers(String),
     Filter(Vec<Part>),
+    Index(Index),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Index {
+    pub last: bool,
+    pub exact: bool,
+    pub word: Vec<Part>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

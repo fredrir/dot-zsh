@@ -8,6 +8,7 @@ use crate::diag::{Declined, Unknowable};
 use crate::eval::expand::{self, Env, Var};
 use crate::eval::options::{Held, TableRead};
 use crate::eval::state::Attribute;
+use crate::integrations::compinit;
 use crate::syntax::known::Known;
 use crate::syntax::{quote, script, walk};
 
@@ -112,6 +113,10 @@ impl Compiler {
                 rules::remove(walk::invoked(&walk::words(simple)), rewrite),
                 false,
             ),
+            Some(Known::Compinit) if callable.is_none() => {
+                self.builtin(command, args, &effects);
+                (self.checked_compinit(simple, rewrite, cx), false)
+            }
             command => {
                 match callable {
                     Some(body) => self.call(&name, &body, args, cx),
@@ -121,6 +126,23 @@ impl Compiler {
                 (None, walk::ends_shell(simple))
             }
         }
+    }
+
+    pub(super) fn checked_compinit(
+        &mut self,
+        simple: &Simple,
+        rewrite: bool,
+        cx: &Cx,
+    ) -> Option<String> {
+        let state = &self.progress.state;
+        let shipped = state.opaque("compinit", true) && !state.functions.contains_key("compinit");
+        let bare = simple.assigns.is_empty() && simple.redirects.is_empty();
+        if !(rewrite && shipped && bare) || cx.analysis {
+            return None;
+        }
+        let text = compinit::guarded(&walk::words(simple))?;
+        self.use_helper(compinit::HELPERS);
+        Some(text)
     }
 
     fn invoked<'a>(&mut self, simple: &'a Simple) -> Option<&'a [Word]> {
@@ -488,6 +510,10 @@ impl Compiler {
                 self.progress.state.forget_vars();
                 continue;
             };
+            let value = match value {
+                Some(Var::Unknown) => Some(self.folded_operand(operand)),
+                value => value,
+            };
             let name = name.as_str();
             if let Some((base, _)) = name.split_once('[') {
                 self.record_assign(base, local);
@@ -559,10 +585,36 @@ impl Compiler {
         plain.then_some(Declared { name, value })
     }
 
+    fn folded_operand(&mut self, operand: &Word) -> Var {
+        let value = operand.text().split_once('=').map(|(_, value)| value);
+        let quoted = value.filter(|value| value.starts_with('"'));
+        quoted
+            .and_then(|value| self.folded_value(operand, value))
+            .map_or(Var::Unknown, Var::Scalar)
+    }
+
+    // a value that is all one substitution of a `[fold].commands` command is its output
+    fn folded_value(&mut self, word: &Word, value: &str) -> Option<String> {
+        let [substitution] = word.expansions().substitutions.as_slice() else {
+            return None;
+        };
+        let quoted = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'));
+        let whole = quoted.unwrap_or(value);
+        if substitution.in_param || substitution.range.len() != whole.len() {
+            return None;
+        }
+        let inner = whole.strip_prefix("$(")?.strip_suffix(')')?;
+        self.fold_output(inner)
+    }
+
     fn assign(&mut self, assign: &Assign, local: bool) {
         let name = assign.name.text();
         let value = match &assign.value {
-            Value::Scalar(value) => expand::assigned(value, &self.progress.state).map(Var::Scalar),
+            Value::Scalar(value) => expand::assigned(value, &self.progress.state)
+                .or_else(|| self.folded_value(value, value.text()))
+                .map(Var::Scalar),
             Value::Array(values) => values
                 .iter()
                 .map(|value| expand::words(value, &self.progress.state))

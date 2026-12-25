@@ -403,6 +403,10 @@ pub enum Diagnostic {
     FoldFailed(String),
     CachedEvalUnparsed(Vec<String>),
     DeferUnrecognized(u64),
+    DumpChecksKept {
+        place: Option<PathBuf>,
+        fingerprint: u64,
+    },
     NotDeferred {
         place: PathBuf,
         reason: Undeferred,
@@ -451,6 +455,16 @@ impl fmt::Display for Diagnostic {
                 formatter,
                 "defer: unrecognized definition {fingerprint:#018x}; [defer] code runs in place"
             ),
+            Self::DumpChecksKept { place, fingerprint } => {
+                let place = place.as_deref().map_or_else(
+                    || "generated code".to_string(),
+                    |path| path.display().to_string(),
+                );
+                write!(
+                    formatter,
+                    "{place}: oh-my-zsh completion section: unrecognized definition {fingerprint:#018x}; the dump is read for its metadata at every start"
+                )
+            }
             Self::NotDeferred { place, reason } => {
                 write!(formatter, "{}: {reason}; not deferred", place.display())
             }
