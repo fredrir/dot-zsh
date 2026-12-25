@@ -1225,3 +1225,205 @@ fn a_file_oh_my_zsh_sources_is_deferred_when_files_names_it() {
         ]
     );
 }
+
+fn typed(root: &Path, extra: &[(&str, &str)], check: &str) -> Option<String> {
+    let file = report(root);
+    let _ = fs::remove_file(&file);
+    let mut shell = Shell::spawn(root, &["-di"], extra);
+    shell.wait_until(prompt);
+    shell.type_keys(&format!("{check} >| $HOME/report\r"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !file.exists() && Instant::now() < deadline {
+        pty::read_available(&shell.master, &mut shell.output, 20);
+    }
+    pty::read_available(&shell.master, &mut shell.output, 50);
+    let _ = shell.child.kill();
+    while shell.child.try_wait().unwrap().is_none() {
+        pty::read_available(&shell.master, &mut shell.output, 20);
+    }
+    fs::read_to_string(&file).ok()
+}
+
+fn early(root: &Path, unit: &str) {
+    fs::write(root.join("zsh/early.zsh"), unit).unwrap();
+    let config = root.join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace("files = [", "files = [\"zsh/early.zsh\", "),
+    )
+    .unwrap();
+    let rc = root.join("zsh/rc.zsh");
+    let text = fs::read_to_string(&rc).unwrap().replace(
+        "source \"$ZSH/oh-my-zsh.sh\"\n",
+        "source \"$CONF/early.zsh\"\nsource \"$ZSH/oh-my-zsh.sh\"\n",
+    );
+    fs::write(&rc, text).unwrap();
+}
+
+#[test]
+fn a_unit_before_a_deferred_compinit_does_not_meet_the_compdef_that_queues() {
+    let root = fixture();
+    early(
+        root.path(),
+        "_early() { : }\n(( $+functions[compdef] )) && compdef _early early-cmd\n",
+    );
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    let check = "print -r -- comp=${_comps[early-cmd]-unset}";
+    let sources = typed(root.path(), &[("NO_BUNDLE", "1")], check);
+    assert_eq!(sources.as_deref(), Some("comp=unset\n"));
+    assert_eq!(typed(root.path(), &[], check), sources);
+}
+
+#[test]
+fn a_unit_that_adds_to_fpath_before_compinit_runs_is_seen_by_it() {
+    let mut missed = Vec::new();
+    for compinit in ["compinit = true", "compinit = false"] {
+        let root = fixture();
+        early(root.path(), "fpath=($HOME/zsh/comp $fpath)\n");
+        fs::create_dir_all(root.path().join("zsh/comp")).unwrap();
+        fs::write(
+            root.path().join("zsh/comp/_mytool"),
+            "#compdef mytool\n_mytool() { : }\n",
+        )
+        .unwrap();
+        let config = root.path().join("config.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(&config, text.replace("compinit = true", compinit)).unwrap();
+        let built = build(root.path());
+        assert!(built.success(), "{compinit}: {built:?}");
+        let check = "print -r -- comp=${_comps[mytool]-unset}";
+        let bundle = typed(root.path(), &[], check);
+        let _ = fs::remove_file(root.path().join(".zcompdump"));
+        let sources = typed(root.path(), &[("NO_BUNDLE", "1")], check);
+        assert_eq!(sources.as_deref(), Some("comp=_mytool\n"), "{compinit}");
+        if bundle != sources {
+            missed.push((compinit, bundle));
+        }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[test]
+fn later_code_that_uses_what_a_unit_loads_copies_or_names_keeps_the_unit_in_place() {
+    let mut deferred = Vec::new();
+    for (unit, line) in [
+        (
+            "zmodload zsh/datetime\n",
+            "typeset -g started=$EPOCHSECONDS",
+        ),
+        (
+            "zmodload zsh/complist\n",
+            "bindkey -M menuselect '^M' .accept-line",
+        ),
+        ("fpath=($HOME/zsh/fn $fpath)\n", "autoload -Uz +X late_auto"),
+        ("late_fn() { : }\n", "functions -c late_fn late_copy"),
+        (
+            "late_w() { : }\nzle -N late-widget late_w\n",
+            "zle -A late-widget late-alias",
+        ),
+        ("hash -d late=/usr/share\n", "typeset -g where=~late/zsh"),
+        (
+            "typeset -g late_at=2\n",
+            "late_arr=(a b c); typeset -g picked=$late_arr[late_at]",
+        ),
+    ] {
+        let root = fixture();
+        append(&root.path().join("zsh/late.zsh"), unit);
+        append(&root.path().join("zsh/after.zsh"), &format!("{line}\n"));
+        let notes = notes(root.path());
+        if !(notes.contains("zsh/late.zsh: ") && notes.contains("; not deferred")) {
+            deferred.push(line);
+        }
+    }
+    assert!(deferred.is_empty(), "{deferred:#?}");
+}
+
+#[test]
+fn a_completion_script_on_one_path_only_stays_with_its_cached_eval() {
+    let mut bound_anyway = Vec::new();
+    for text in [
+        "if [[ -n $WANT_TOOL ]]; then\n  cached_eval comptool-completion comptool --completions zsh\nfi\n",
+        "[[ -n $WANT_TOOL ]] || return\ncached_eval comptool-completion comptool --completions zsh\n",
+    ] {
+        let (root, _, _) = left_to_compinit("zsh/after.zsh", text);
+        let sources = bound(root.path(), &[("NO_BUNDLE", "1")]);
+        assert_eq!(sources, "\n", "{text}");
+        if bound(root.path(), &[]) != sources {
+            bound_anyway.push(text);
+        }
+    }
+    assert!(bound_anyway.is_empty(), "{bound_anyway:#?}");
+}
+
+#[test]
+fn a_unit_runs_when_later_code_turns_zle_off() {
+    let root = fixture();
+    append(&root.path().join("zsh/after.zsh"), "unsetopt zle\n");
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    let check = "print -r -- late=$+functions[late_fn]";
+    let sources = typed(root.path(), &[("NO_BUNDLE", "1")], check);
+    assert_eq!(sources.as_deref(), Some("late=1\n"));
+    assert_eq!(typed(root.path(), &[], check), sources);
+}
+
+#[test]
+fn a_unit_in_a_global_startup_file_that_later_code_keeps_in_place_ends_the_build() {
+    let root = tree_pairs(&[
+        (
+            "zsh/env.zsh",
+            "# dot-zsh: omit\n[[ -o interactive && -o global_rcs && -z $NO_BUNDLE && -r $HOME/.cache/build/zshrc.rcs.zsh ]] && source $HOME/.cache/build/zshrc.rcs.zsh\n",
+        ),
+        (
+            "zsh/rc.zsh",
+            "# dot-zsh: omit\nif [[ -z $NO_BUNDLE && -r $HOME/.cache/build/zshrc.zsh ]]; then\n  source $HOME/.cache/build/zshrc.zsh\n  return\nfi\nseen=$late_var\n",
+        ),
+        ("zsh/late.zsh", "late_var=1\n"),
+    ]);
+    let home = root.path();
+    fs::create_dir_all(home.join("sys")).unwrap();
+    fs::write(
+        home.join("sys/zshrc"),
+        format!("source {}\n", home.join("zsh/late.zsh").display()),
+    )
+    .unwrap();
+    fs::write(
+        home.join("config.toml"),
+        format!(
+            "output = \".cache/build\"\nambient = [\"HOME\"]\n\n[[target]]\nname = \"zshrc\"\nsource = \"zsh/rc.zsh\"\nenv = [\"zsh/env.zsh\"]\nsystem = true\n\n[system]\ndir = \"{}\"\nambient = [\"HOME\"]\n\n[defer]\nfiles = [\"zsh/late.zsh\"]\n",
+            home.join("sys").display()
+        ),
+    )
+    .unwrap();
+    let notes = home.join("notes");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_dot-zsh"))
+        .arg("--config")
+        .arg(home.join("config.toml"))
+        .env_clear()
+        .envs(environment(home))
+        .env("PATH", "/usr/bin:/bin")
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&notes).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the build did not end");
+            }
+        }
+    };
+    let notes = fs::read_to_string(notes).unwrap();
+    assert!(status.success(), "{notes}");
+    assert!(
+        notes.contains("zsh/late.zsh: var late_var changed later; not deferred"),
+        "{notes}"
+    );
+}
