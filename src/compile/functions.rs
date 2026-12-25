@@ -121,6 +121,9 @@ impl Compiler {
             for name in names {
                 self.record_function(&name, &node.body.lists);
                 self.progress.state.define_function(&name, function.clone());
+                if let Some(signal) = name.strip_prefix("TRAP") {
+                    self.trap_function(&name, signal, &node.body.lists, cx);
+                }
             }
             if !cx.analysis
                 && let Some(location) = cx.location()

@@ -29,6 +29,7 @@ mod snapshots;
 mod statements;
 pub(crate) mod system;
 mod text;
+mod traps;
 mod truth;
 
 use std::collections::{BTreeMap, BTreeSet};

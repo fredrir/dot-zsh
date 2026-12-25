@@ -1302,6 +1302,8 @@ const UNDECIDED_GUARDS: &[&str] = &[
     "[ -n $UNKNOWN ] || return 1\ndir=$HOME/a\n",
     "emulate sh\n[[ \"$(emulate)\" = zsh ]] || return 1\ndir=$HOME/a\n",
     "guard() { [[ \"$(emulate)\" = zsh ]] || return 1; dir=$HOME/a }\nguard\n",
+    "trap 'ZSH_VERSION=' USR1\n[[ -n $UNKNOWN ]] && kill -USR1 $$\n[[ -n $ZSH_VERSION ]] || return 1\ndir=$HOME/a\n",
+    "TRAPUSR1() { ZSH_VERSION= }\n[[ -n $UNKNOWN ]] && kill -USR1 $$\n[[ -n $ZSH_VERSION ]] || return 1\ndir=$HOME/a\n",
 ];
 
 #[test]
@@ -1327,6 +1329,27 @@ fn a_test_of_zshs_own_version_or_mode_is_decided_until_code_may_change_them() {
             let bundle = shell(root.path(), true, report, &extra);
             assert_eq!(bundle.stdout, sources.stdout, "{guarded} {unknown}");
         }
+    }
+}
+
+#[test]
+fn a_function_named_for_a_trap_is_a_trap() {
+    let root = fixture();
+    let part = "TRAPDEBUG() { [[ -n $UNKNOWN ]] && ZSH_VERSION= }\n[[ -n $ZSH_VERSION ]] || return 1\ndir=$HOME/a\n";
+    later_choice(root.path(), part);
+    let built = build(root.path(), &[]);
+    let place = root.path().join("zsh/parts/50-guarded.zsh");
+    assert!(
+        built.stderr.contains(&format!(
+            "{}:1: TRAPDEBUG: runs code at points it does not know; nothing known after it\n",
+            place.display()
+        )),
+        "{built:?}"
+    );
+    let report = r#"unfunction TRAPDEBUG; print -r -- "$which""#;
+    for unknown in ["", "set"] {
+        let run = |bundle| shell(root.path(), bundle, report, &[("UNKNOWN", unknown)]).stdout;
+        assert_eq!(run(true), run(false), "{unknown}");
     }
 }
 

@@ -132,6 +132,9 @@ impl Compiler {
                     None if name == "shift" => self.shift(args, &effects),
                     None => self.builtin(command, args, reserved(simple), &effects),
                 }
+                if command == Some(Known::Trap) && builtin {
+                    self.signal_trap(args, cx);
+                }
                 (None, walk::ends_shell(simple))
             }
         }
