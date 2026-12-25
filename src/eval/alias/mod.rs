@@ -4,6 +4,7 @@
 
 mod plan;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) use plan::{Left, apply, mentioned, mentioned_anywhere, plan};
@@ -44,6 +45,20 @@ impl Default for Table {
             option: Some(true),
         }
     }
+}
+
+/// The definitions last written out and what they were written from. A table
+/// is written out for every statement zsh is asked about, and few statements
+/// change it.
+struct Written {
+    names: Entries,
+    suffixes: Entries,
+    marker: String,
+    text: String,
+}
+
+thread_local! {
+    static WRITTEN: RefCell<Option<Written>> = const { RefCell::new(None) };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +147,28 @@ impl Table {
     }
 
     fn definitions(&self, marker: &str) -> String {
+        let of_these = |written: &&Written| {
+            written.names.same(&self.names)
+                && written.suffixes.same(&self.suffixes)
+                && written.marker == marker
+        };
+        let written = WRITTEN.with_borrow(|written| {
+            let written = written.as_ref().filter(of_these);
+            written.map(|written| written.text.clone())
+        });
+        written.unwrap_or_else(|| {
+            let text = self.written(marker);
+            WRITTEN.set(Some(Written {
+                names: self.names.clone(),
+                suffixes: self.suffixes.clone(),
+                marker: marker.to_string(),
+                text: text.clone(),
+            }));
+            text
+        })
+    }
+
+    fn written(&self, marker: &str) -> String {
         let mut out = String::new();
         for (name, entry) in &self.names {
             let line = match entry {

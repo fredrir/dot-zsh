@@ -96,3 +96,38 @@ fn a_clone_shares_what_neither_table_has_written_since() {
         changed(&Table::default(), &[0]).names.get("ll")
     );
 }
+
+#[test]
+fn definitions_are_the_table_written_out_whichever_was_written_last() {
+    let steps = |seed: usize, count: usize| -> Vec<usize> {
+        (0..count)
+            .map(|at| (seed * 31 + at * 17 + seed / 7) % 72)
+            .collect()
+    };
+    let mut tables = vec![Table::default()];
+    for seed in 0..600 {
+        let from = &tables[seed * 7 % tables.len()];
+        let table = changed(from, &steps(seed, seed % 3));
+        let marker = ["MARK", "OTHER"][seed / 5 % 2];
+        assert_eq!(table.definitions(marker), table.written(marker), "{seed}");
+        assert_eq!(table.definitions(marker), table.written(marker), "{seed}");
+        tables.push(table);
+        tables.truncate(8 + seed % 5);
+    }
+
+    let mut table = Table::default();
+    table.define(Kind::Regular, "ll", Some("ls -l".into()));
+    table.define(Kind::Global, "G", None);
+    table.define(Kind::Suffix, "txt", Some("less".into()));
+    let text = "alias -g -- 'G=MARK'\nalias -- 'll=ls -l'\nalias -s -- 'txt=less'\n";
+    assert_eq!(table.definitions("MARK"), text);
+    let shares = table.clone();
+    table.define(Kind::Regular, "ll", Some("ls -la".into()));
+    assert_eq!(shares.definitions("MARK"), text);
+    assert_eq!(shares.definitions("OTHER"), text.replace("MARK", "OTHER"));
+    assert_eq!(table.definitions("MARK"), text.replace("ls -l", "ls -la"));
+    table.option = Some(false);
+    let off = format!("{}setopt no_aliases\n", text.replace("ls -l", "ls -la"));
+    assert_eq!(table.parse_definitions("MARK"), off);
+    assert_eq!(shares.parse_definitions("MARK"), text);
+}
