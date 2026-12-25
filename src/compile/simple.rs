@@ -565,8 +565,9 @@ impl Compiler {
             }
             return;
         }
+        // outside every function `local` is `typeset`: there is no scope to be local to
         let global = flags.contains('g') || command == Known::Export;
-        let local = command == Known::Local || (self.progress.state.in_function() && !global);
+        let local = self.progress.state.in_function() && !global;
         if flags.contains('m') {
             self.record_assign(ANY, local);
             self.progress.state.forget_vars();
