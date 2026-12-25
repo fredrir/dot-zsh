@@ -606,6 +606,22 @@ fn a_search_path_the_stamp_cannot_name_is_audited_at_every_start() {
 }
 
 #[test]
+fn a_dump_the_full_compinit_rejects_and_does_not_replace_is_not_stamped() {
+    let root = with_omz(&plain(COMPLETIONS, "compdump() { : }\ncompinit"));
+    fs::write(
+        root.path().join(".zcompdump"),
+        "#files: 0\tversion: 5.9\n_comps[stalecmd]=_stale\n",
+    )
+    .unwrap();
+    assert!(build(root.path()).success());
+    assert!(bundle(root.path()).contains("compinit -C\n"));
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    assert!(root.path().join(".zcompdump").is_file());
+    assert!(!root.path().join(".zcompdump.fpath").exists());
+}
+
+#[test]
 fn a_compinit_call_on_its_own_is_guarded() {
     let root = with_omz(&plain(COMPLETIONS, "compinit"));
     let built = build(root.path());
