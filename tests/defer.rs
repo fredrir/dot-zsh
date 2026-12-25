@@ -758,6 +758,7 @@ fn notes_that_only_follow_from_code_the_build_cannot_read_are_not_printed() {
         "names set at runtime",
         "alias lx:",
         "alias -r:",
+        "aliases: ",
     ] {
         assert!(!built.stderr.contains(absent), "{absent}: {}", built.stderr);
     }

@@ -239,6 +239,8 @@ pub enum Undeferred {
     PrecmdHook,
     #[error("aliases: {0}")]
     Aliases(Unexpanded),
+    #[error("aliases unknown after code the build cannot read")]
+    Unread,
     #[error("its status is read")]
     StatusRead,
     #[error("fpath set with compinit")]

@@ -384,7 +384,13 @@ impl Compiler {
             }
             Err(left) => {
                 if event && !replaced && runtime_parse_fits(text, &left, cx) {
-                    self.progress.ledger.spoiled = Some(Undeferred::Aliases(left.reason));
+                    let lost = self.progress.diagnostics.unknown_after() > 0
+                        && !self.progress.state.knows();
+                    let reason = match lost {
+                        true => Undeferred::Unread,
+                        false => Undeferred::Aliases(left.reason),
+                    };
+                    self.progress.ledger.spoiled = Some(reason);
                 }
                 let line = script.text[..range.start].matches('\n').count() + 1;
                 self.alias_left(cx, line, text, &left);

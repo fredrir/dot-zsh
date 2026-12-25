@@ -357,8 +357,10 @@ impl Compiler {
             .bind_at_compinit(completions.chain(functions).collect())
     }
 
+    // a unit kept by code the build cannot read is told by the note on that code
     fn kept_in_place(&mut self, place: &Path, reason: Undeferred) {
-        if unknown_names(&reason) && self.progress.diagnostics.unknown_after() > 0 {
+        let follows = unknown_names(&reason) && self.progress.diagnostics.unknown_after() > 0;
+        if follows || reason == Undeferred::Unread {
             return;
         }
         let own = self.inputs.owns(place);
