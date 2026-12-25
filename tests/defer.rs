@@ -1070,3 +1070,39 @@ fn code_queued_before_a_unit_that_changes_what_the_unit_sets_keeps_the_unit_in_p
     let apart = queued_first("'mark early'");
     assert!(!apart.contains("zsh/late.zsh"), "{apart}");
 }
+
+#[test]
+fn completion_scripts_are_inlined_when_the_compinit_section_stays_in_place() {
+    let root = fixture();
+    executable(&root.path().join("bin/comptool"), COMPLETION);
+    fs::write(
+        root.path().join("zsh/late.zsh"),
+        "mark late\ncached_eval comptool-completion comptool --completions zsh\n",
+    )
+    .unwrap();
+    append(
+        &root.path().join("zsh/after.zsh"),
+        "typeset -g bound=$#_comps\n",
+    );
+    let stderr = notes(root.path());
+    let omz = root.path().join("omz/oh-my-zsh.sh");
+    assert!(
+        stderr.contains(&format!(
+            "dot-zsh: {}: var _comps changed later; not deferred\n",
+            omz.display()
+        )),
+        "{stderr}"
+    );
+    let completions = root.path().join(".cache/build/zshrc.completions");
+    assert!(!completions.join("_comptool").exists());
+    let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert!(!bundle.contains("zshrc.completions"), "{bundle}");
+    assert!(bundle.contains("_comptool()"), "{bundle}");
+    let run = |extra: &[(&str, &str)]| {
+        Shell::spawn(root.path(), &["-di", "-c", COMPLETED], extra).finish()
+    };
+    let expected = "comp=_comptool fpath=0\r\ncompleting\r\n";
+    let (bundled, sources) = (run(&[]), run(&[("NO_BUNDLE", "1")]));
+    assert!(bundled.contains(expected), "{bundled}");
+    assert!(sources.contains(expected), "{sources}");
+}
