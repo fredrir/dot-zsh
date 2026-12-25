@@ -154,6 +154,7 @@ impl Compiler {
             ..*cx
         };
         let options = self.progress.ledger.option_mark();
+        let stops = self.calling();
         self.progress.state.push_frame();
         self.progress.state.set_zero(Some("(anon)".to_string()));
         let option = self.progress.state.alias_table.option;
@@ -166,6 +167,7 @@ impl Compiler {
             self.progress.state.alias_table.option = option;
         }
         self.leave_function(&options);
+        self.called(stops);
     }
 
     // zsh puts every option back when a function returns with `local_options` set
@@ -206,6 +208,7 @@ impl Compiler {
         };
         self.sticky.calls.push(name.to_string());
         let options = self.progress.ledger.option_mark();
+        let stops = self.calling();
         self.progress.state.push_frame();
         self.progress.state.set_positional(values);
         self.progress.state.set_zero(Some(name.to_string()));
@@ -219,6 +222,7 @@ impl Compiler {
             self.progress.state.alias_table.option = option;
         }
         self.leave_function(&options);
+        self.called(stops);
         self.sticky.calls.pop();
     }
 

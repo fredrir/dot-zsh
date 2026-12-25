@@ -23,6 +23,7 @@ impl Compiler {
         if self.aliased(simple, cx) {
             return (None, false);
         }
+        self.command_may_stop(simple);
         let expansions = self.record_expansions(simple);
         self.apply(&expansions);
         if simple.words.is_empty() {

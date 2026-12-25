@@ -7,9 +7,11 @@ use crate::syntax::known::Known;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Opt {
     AllExport,
+    BadPattern,
     BareGlobQual,
     BraceCcl,
     CaseGlob,
+    CshNullGlob,
     Equals,
     ExtendedGlob,
     FunctionArgZero,
@@ -25,6 +27,8 @@ pub(crate) enum Opt {
     LocalOptions,
     MagicEqualSubst,
     MarkDirs,
+    Nomatch,
+    NullGlob,
     NumericGlobSort,
     PathDirs,
     RcExpandParam,
@@ -37,9 +41,11 @@ pub(crate) enum Opt {
 
 const OPTIONS: &[(&str, Opt, bool)] = &[
     ("allexport", Opt::AllExport, false),
+    ("badpattern", Opt::BadPattern, true),
     ("bareglobqual", Opt::BareGlobQual, true),
     ("braceccl", Opt::BraceCcl, false),
     ("caseglob", Opt::CaseGlob, true),
+    ("cshnullglob", Opt::CshNullGlob, false),
     ("equals", Opt::Equals, true),
     ("extendedglob", Opt::ExtendedGlob, false),
     ("functionargzero", Opt::FunctionArgZero, true),
@@ -55,6 +61,8 @@ const OPTIONS: &[(&str, Opt, bool)] = &[
     ("localoptions", Opt::LocalOptions, false),
     ("magicequalsubst", Opt::MagicEqualSubst, false),
     ("markdirs", Opt::MarkDirs, false),
+    ("nomatch", Opt::Nomatch, true),
+    ("nullglob", Opt::NullGlob, false),
     ("numericglobsort", Opt::NumericGlobSort, false),
     ("pathdirs", Opt::PathDirs, false),
     ("rcexpandparam", Opt::RcExpandParam, false),

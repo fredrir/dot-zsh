@@ -1230,6 +1230,53 @@ fn code_after_a_file_or_function_that_may_return_early_starts_from_either_place(
     assert_eq!(same(root.path(), report), "a\n");
 }
 
+const REFUSED_WORDS: &[&str] = &[
+    ": $HOME/nonexistent/*\n",
+    "files=($HOME/nonexistent/*.zsh)\n",
+    "typeset -a files=($HOME/nonexistent/*.zsh)\n",
+    "for file in $HOME/nonexistent/*; do seen=$file; done\n",
+    "inner() { : $HOME/nonexistent/* }\nouter() { inner; outer_ran=1 }\nouter\n",
+    ": ~no-such-user-or-directory\n",
+    ": =no-such-command\n",
+    ": $HOME/bin/pro[\n",
+    ": $HOME/nonexistent/*(^N)\n",
+    ": $HOME/nonexistent/*(oN)\n",
+    ": > $HOME/nonexistent/*\n",
+    ": $UNKNOWN/nonexistent/*\n",
+];
+
+const EXPANDED_WORDS: &str = r#": $HOME/nonexistent/*(N) $HOME/bin/pro* $HOME/nonexistent/*(.N)
+typeset -a names=(one two)
+typeset pattern=$HOME/nonexistent/*
+scalar=$HOME/nonexistent/*
+noglob : $HOME/nonexistent/*
+: "$HOME/nonexistent/*" '*' \* $scalar ~/bin
+[[ $scalar == *nonexistent* ]]
+dir=$HOME/a
+"#;
+
+#[test]
+fn a_word_zsh_may_refuse_to_expand_may_end_its_file_there() {
+    let report = r#"print -r -- "$which""#;
+    for refused in REFUSED_WORDS {
+        let root = fixture();
+        later_choice(root.path(), &format!("{refused}dir=$HOME/a\n"));
+        assert!(build(root.path(), &[]).success());
+        let bundle = bundle_text(root.path());
+        assert!(bundle.contains("source $dir/x.zsh"), "{refused}: {bundle}");
+        let sources = shell(root.path(), false, report, &[]);
+        let bundle = shell(root.path(), true, report, &[]);
+        assert_eq!(bundle.stdout, sources.stdout, "{refused}");
+        assert_eq!(sources.stdout, "b\n", "{refused}: {sources:?}");
+    }
+    let root = fixture();
+    later_choice(root.path(), EXPANDED_WORDS);
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    assert!(!bundle_text(root.path()).contains("source $dir/x.zsh"));
+    assert_eq!(same(root.path(), report), "a\n");
+}
+
 const ZSH_GUARDS: &str = r#"[ -n "$ZSH_VERSION" ] || { print no zsh; return 1 }
 [[ -n $ZSH_VERSION ]] || return 1
 [ -z "${ZSH_VERSION:-}" ] && return 1

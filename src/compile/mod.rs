@@ -16,6 +16,7 @@ mod inputs;
 mod ledger;
 mod lookups;
 mod loops;
+mod refusals;
 pub(crate) mod regenerate;
 mod returns;
 mod rollback;
@@ -120,6 +121,7 @@ pub(crate) struct Compiler {
     loops: Vec<loops::Frame>,
     lookups: Vec<(Range<usize>, String)>,
     returns: returns::Hidden,
+    stops: bool,
 }
 
 impl Compiler {
@@ -143,6 +145,7 @@ impl Compiler {
             loops: Vec::new(),
             lookups: Vec::new(),
             returns: returns::Hidden::default(),
+            stops: false,
         }
     }
 
@@ -268,9 +271,11 @@ impl Compiler {
                 .set_zero(Some(path.display().to_string()))
         });
         let outer = self.returns.enter();
-        let (ended, left) = self.without_loop_control(|this| match whole {
-            true => (this.compile_lists(script, &mut edits, cx, false), true),
-            false => this.body(|this| this.compile_lists(script, &mut edits, cx, true)),
+        let (ended, left) = self.sourcing(whole, |this| {
+            this.without_loop_control(|this| match whole {
+                true => (this.compile_lists(script, &mut edits, cx, false), true),
+                false => this.body(|this| this.compile_lists(script, &mut edits, cx, true)),
+            })
         });
         let hidden = self.returns.leave(outer);
         self.ended_shell = ended && !left;
