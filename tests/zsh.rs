@@ -818,6 +818,22 @@ fn atuin_uuid_is_left_to_run_when_it_prints_another_form_or_is_missing() {
     }
 }
 
+#[test]
+fn atuin_uuid_on_an_unknown_search_path_is_tried_on_the_builds_own() {
+    for atuin in [Some(ATUIN), None] {
+        let root = session_fixture(atuin);
+        fs::write(
+            root.path().join("zsh/parts/45-path.zsh"),
+            "[[ -n $MAYBE ]] && path+=($HOME/other)\n",
+        )
+        .unwrap();
+        let built = build(root.path(), &[]);
+        assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+        let native = bundle_text(root.path()).contains("_dot_zsh_uuid7");
+        assert_eq!(native, atuin.is_some());
+    }
+}
+
 fn build_log(root: &Path) -> String {
     fs::read_to_string(root.join("build.log")).unwrap_or_default()
 }
