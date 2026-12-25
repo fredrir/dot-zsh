@@ -75,7 +75,7 @@ impl Compiler {
         cx: &Cx,
     ) -> Option<compinit::Section> {
         match compinit::find(script, lists, segments)? {
-            compinit::Found::Section(section) => Some(section),
+            compinit::Found::Section(section) => Some(*section),
             compinit::Found::Unrecognized(fingerprint) => {
                 let own = cx.origin.is_none_or(|path| self.inputs.owns(path));
                 let place = cx.origin.map(Path::to_path_buf);
@@ -83,6 +83,24 @@ impl Compiler {
                 None
             }
         }
+    }
+
+    // the section's statements are read as written; the guard is told what held through all of them
+    fn guard_section(
+        &mut self,
+        script: &Script,
+        lists: &[List],
+        section: &compinit::Section,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) {
+        let before = self.getent();
+        for list in &lists[section.lists.clone()] {
+            self.statement(script, list, None, edits, cx);
+        }
+        let getent = before.filter(|_| before == self.getent());
+        self.use_helper(compinit::HELPERS);
+        edits.replace_lines(section.lines.clone(), section.text(getent));
     }
 
     // the lookups answered for a statement hold for its own text only
@@ -135,11 +153,7 @@ impl Compiler {
             let cx = &cx.parsed_with(parse.as_ref().unwrap_or(cx.parse));
             if let Some(section) = in_section {
                 if position == section.segments.start {
-                    for list in &lists[section.lists.clone()] {
-                        self.statement(script, list, None, edits, cx);
-                    }
-                    self.use_helper(compinit::HELPERS);
-                    edits.replace_lines(section.lines.clone(), section.text.clone());
+                    self.guard_section(script, lists, section, edits, cx);
                 }
                 index = section.lists.end;
                 continue;
