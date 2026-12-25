@@ -16,6 +16,7 @@ use crate::eval::state::Function;
 use crate::integrations::compinit;
 use crate::syntax::edits::Edits;
 use crate::syntax::known::Known;
+use crate::syntax::scan::{self, ZeroForm};
 use crate::syntax::script::{Script, Segment};
 use crate::syntax::walk;
 
@@ -83,7 +84,7 @@ impl Compiler {
         };
         self.progress.state.push_frame();
         let dead = std::mem::replace(&mut self.dead, true);
-        self.alias_exit_frame(|this| this.lists(script, &node.body.lists, true, edits, &body));
+        self.body(|this| this.lists(script, &node.body.lists, true, edits, &body));
         self.dead = dead;
         self.progress.state = saved;
         if edits.len() == before {
@@ -131,31 +132,42 @@ impl Compiler {
             }
             return;
         }
-        if let Some(lines) = lines {
+        if let Some(lines) = lines.filter(|_| !node.prompted_from_outside()) {
             edits.functions.push(script.byte_range(lines));
         }
+        let owned = lines.is_some() && !names_file(&node.body.lists);
+        self.anonymous(script, node, owned, edits, cx);
+    }
+
+    /// Runs the body of an anonymous function where it stands; `owned` lets its lines be rewritten.
+    pub(super) fn anonymous(
+        &mut self,
+        script: &Script,
+        node: &Definition,
+        owned: bool,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) {
         let body = Cx {
             mode: Mode::Function,
             origin: None,
             ..*cx
         };
         let options = self.progress.ledger.option_mark();
+        let stops = self.calling();
         self.progress.state.push_frame();
         self.progress.state.set_zero(Some("(anon)".to_string()));
         let option = self.progress.state.alias_table.option;
-        let owned = lines.is_some();
-        let (_, exits) = self.with_exit_traps(&body, |this| {
+        self.with_exit_traps(&body, |this| {
             this.without_loop_control(|this| {
-                this.alias_exit_frame(|this| {
-                    this.lists(script, &node.body.lists, owned, edits, &body)
-                })
+                this.body(|this| this.lists(script, &node.body.lists, owned, edits, &body))
             })
         });
-        self.join_alias_exits(exits);
         if walk::sets_local_options(&node.body.lists) {
             self.progress.state.alias_table.option = option;
         }
         self.leave_function(&options);
+        self.called(stops);
     }
 
     // zsh puts every option back when a function returns with `local_options` set
@@ -196,22 +208,21 @@ impl Compiler {
         };
         self.sticky.calls.push(name.to_string());
         let options = self.progress.ledger.option_mark();
+        let stops = self.calling();
         self.progress.state.push_frame();
         self.progress.state.set_positional(values);
         self.progress.state.set_zero(Some(name.to_string()));
         let option = self.progress.state.alias_table.option;
-        let (_, exits) = self.with_exit_traps(&body, |this| {
+        self.with_exit_traps(&body, |this| {
             this.without_loop_control(|this| {
-                this.alias_exit_frame(|this| {
-                    this.lists(&script, lists, false, &mut Edits::default(), &body)
-                })
+                this.body(|this| this.lists(&script, lists, false, &mut Edits::default(), &body))
             })
         });
-        self.join_alias_exits(exits);
         if walk::sets_local_options(lists) {
             self.progress.state.alias_table.option = option;
         }
         self.leave_function(&options);
+        self.called(stops);
         self.sticky.calls.pop();
     }
 
@@ -230,9 +241,7 @@ impl Compiler {
                 continue;
             };
             let lists = &script.program.lists;
-            self.alias_exit_frame(|this| {
-                this.lists(&script, lists, false, &mut Edits::default(), &inner)
-            });
+            self.body(|this| this.lists(&script, lists, false, &mut Edits::default(), &inner));
         }
         result
     }
@@ -278,6 +287,14 @@ impl Compiler {
             }
         }
     }
+}
+
+// A file's name asked of the prompt is rewritten for the function as a whole,
+// which happens only while none of its lines was rewritten alone.
+fn names_file(body: &[List]) -> bool {
+    let refs = scan::within(body, 0).zero_refs;
+    refs.iter()
+        .any(|zero| zero.form == ZeroForm::Prompt { file: true })
 }
 
 fn single_calls(lists: &[List], source: &str) -> Vec<(usize, usize)> {

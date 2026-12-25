@@ -10,15 +10,29 @@ pub(crate) use plan::{Left, apply, mentioned, mentioned_anywhere, plan};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
-    Known { text: String, global: bool },
-    Unknown { global: Option<bool> },
+    Known {
+        text: String,
+        global: bool,
+    },
+    // `returning`: a text the alias may have could run `return`
+    Unknown {
+        global: Option<bool>,
+        returning: bool,
+    },
 }
 
 impl Entry {
     fn global(&self) -> Option<bool> {
         match self {
             Entry::Known { global, .. } => Some(*global),
-            Entry::Unknown { global } => *global,
+            Entry::Unknown { global, .. } => *global,
+        }
+    }
+
+    fn returning(&self) -> bool {
+        match self {
+            Entry::Known { text, .. } => returns(text),
+            Entry::Unknown { returning, .. } => *returning,
         }
     }
 }
@@ -42,6 +56,22 @@ impl Default for Table {
     }
 }
 
+const COMMAND_ENDS: [char; 7] = [';', '&', '|', '(', ')', '{', '\n'];
+
+// how many aliases deep the text of one is read for the aliases it uses in turn
+const NESTED: usize = 8;
+
+// whether the text of an alias may run `return` where zsh expands it
+fn returns(text: &str) -> bool {
+    text.split(COMMAND_ENDS).any(|command| {
+        let mut words = command.split_whitespace().peekable();
+        let computed = words
+            .peek()
+            .is_some_and(|first| first.starts_with(['$', '`', '"', '\'', '\\']));
+        computed || words.any(|word| matches!(word, "return" | "eval"))
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Regular,
@@ -55,6 +85,7 @@ impl Table {
         let entry = text.map_or(
             Entry::Unknown {
                 global: Some(global),
+                returning: true,
             },
             |text| Entry::Known { text, global },
         );
@@ -89,19 +120,48 @@ impl Table {
         if let Some(entry) = table.get_mut(name) {
             *entry = Entry::Unknown {
                 global: entry.global(),
+                returning: entry.returning(),
             };
         }
     }
 
     pub(crate) fn forget(&mut self, name: &str) {
-        self.names
-            .insert(name.to_string(), Entry::Unknown { global: None });
-        self.suffixes
-            .insert(name.to_string(), Entry::Unknown { global: None });
+        let unknown = Entry::Unknown {
+            global: None,
+            returning: true,
+        };
+        self.names.insert(name.to_string(), unknown.clone());
+        self.suffixes.insert(name.to_string(), unknown);
     }
 
     pub(crate) fn names(&self, name: &str) -> bool {
         self.names.contains_key(name) || self.suffixes.contains_key(name)
+    }
+
+    /// Whether the word names an alias the build saw set that may run
+    /// `return` where zsh expands it: its text names `return` or `eval`,
+    /// computes a command word, uses such an alias in turn, or is not known.
+    /// Aliases set by code the build cannot read are not counted.
+    pub(crate) fn may_return(&self, word: &str) -> bool {
+        self.returns_within(word, NESTED)
+    }
+
+    fn returns_within(&self, word: &str, depth: usize) -> bool {
+        let suffix = word
+            .rsplit_once('.')
+            .and_then(|(_, suffix)| self.suffixes.get(suffix));
+        let mut entries = self.names.get(word).into_iter().chain(suffix);
+        entries.any(|entry| match entry {
+            Entry::Known { text, .. } => {
+                depth == 0
+                    || entry.returning()
+                    || text
+                        .split(COMMAND_ENDS)
+                        .flat_map(str::split_whitespace)
+                        .any(|word| self.returns_within(word, depth - 1))
+            }
+            Entry::Unknown { returning, .. } => *returning,
+        })
     }
 
     pub(crate) fn expands_at(&self, name: &str, command: bool) -> bool {
@@ -143,7 +203,7 @@ impl Table {
                         crate::syntax::quote::word(&format!("{name}={text}"))
                     )
                 }
-                Entry::Unknown { global } => {
+                Entry::Unknown { global, .. } => {
                     let flag = if *global == Some(false) { "" } else { "-g " };
                     format!(
                         "alias {flag}-- {}\n",
@@ -187,7 +247,8 @@ fn merge_entries(left: &mut BTreeMap<String, Entry>, right: &BTreeMap<String, En
             (Some(one), Some(other)) if one == other => one,
             _ => None,
         };
-        left.insert(name, Entry::Unknown { global });
+        let returning = one.is_some_and(Entry::returning) || other.is_some_and(Entry::returning);
+        left.insert(name, Entry::Unknown { global, returning });
     }
 }
 

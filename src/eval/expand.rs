@@ -56,6 +56,171 @@ pub(crate) fn words(word: &Word, env: &dyn Env) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Whether zsh may refuse to expand the word as one of a command's words:
+/// it has a pattern that may name no file or be badly formed, or a `~name`
+/// or `=name` that may name nothing, and the build could not expand it.
+pub(crate) fn may_refuse(word: &Word, env: &dyn Env) -> bool {
+    let bare = unquoted(word.text(), env);
+    let on = |option| env.option(option);
+    let named = match bare.as_slice() {
+        ['~', next, ..] => *next != '/',
+        ['=', next, ..] => *next != '(' && on(Opt::Equals) != Some(false),
+        _ => false,
+    };
+    let extended = on(Opt::ExtendedGlob) != Some(false);
+    let wild = |(at, c): (usize, &char)| match c {
+        '*' | '?' | '[' | '(' | '|' | '<' => true,
+        '^' | '#' => extended,
+        '~' => extended && at > 0,
+        _ => false,
+    };
+    let lone = matches!(bare.as_slice(), ['[' | ']']);
+    let pattern = on(Opt::Glob) != Some(false) && !lone && bare.iter().enumerate().any(wild);
+    if !(named || pattern) || words(word, env).is_some() {
+        return false;
+    }
+    let malformed = pattern && !balanced(&bare) && on(Opt::BadPattern) != Some(false);
+    let silent = on(Opt::CshNullGlob) == Some(false)
+        && (on(Opt::NullGlob) == Some(true) || on(Opt::Nomatch) == Some(false));
+    let unmatched = pattern && !silent && !null_qualified(&bare, env);
+    malformed || unmatched || (named && on(Opt::Nomatch) != Some(false))
+}
+
+// The characters of a word zsh reads as written, with a placeholder for
+// quoted text and for each expansion. An expansion zsh globs the value of
+// stands as `*`.
+fn unquoted(text: &str, env: &dyn Env) -> Vec<char> {
+    const OTHER: char = '\u{1}';
+    let chars: Vec<char> = text.chars().collect();
+    let closing = |from: usize, open: char, close: char| {
+        let mut depth = 0usize;
+        for (offset, c) in chars[from..].iter().enumerate() {
+            if *c == open {
+                depth += 1;
+            } else if *c == close {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return from + offset + 1;
+                }
+            }
+        }
+        chars.len()
+    };
+    let quoted = |from: usize, quote: char, escapes: bool| {
+        let mut at = from;
+        while let Some(c) = chars.get(at) {
+            match *c {
+                '\\' if escapes => at += 1,
+                c if c == quote => return at + 1,
+                _ => {}
+            }
+            at += 1;
+        }
+        chars.len()
+    };
+    let globbed = env.option(Opt::GlobSubst) != Some(false);
+    let value = |range: std::ops::Range<usize>| {
+        let inner = &chars[range];
+        let braced = usize::from(inner.first() == Some(&'{'));
+        let flagged = match inner.get(braced) {
+            Some('(') => inner
+                .iter()
+                .position(|c| *c == ')')
+                .map_or(inner.len(), |end| end + 1),
+            _ => braced,
+        };
+        let marked = inner[flagged..]
+            .iter()
+            .take_while(|c| "^=~#+".contains(**c))
+            .any(|c| *c == '~');
+        if globbed || marked { '*' } else { OTHER }
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(c) = chars.get(at).copied() {
+        let next = chars.get(at + 1).copied();
+        let (end, stands) = match (c, next) {
+            ('\\', _) => (at + 2, OTHER),
+            ('\'', _) => (quoted(at + 1, '\'', false), OTHER),
+            ('"', _) => (quoted(at + 1, '"', true), OTHER),
+            ('`', _) => (quoted(at + 1, '`', true), value(at..at)),
+            ('$', Some('\'')) => (quoted(at + 2, '\'', true), OTHER),
+            ('$', Some('(')) if chars.get(at + 2) == Some(&'(') => {
+                (closing(at + 1, '(', ')'), OTHER)
+            }
+            ('$', Some('(')) => (closing(at + 1, '(', ')'), value(at..at)),
+            ('$', Some('[')) => (closing(at + 1, '[', ']'), OTHER),
+            ('$', Some('{')) => {
+                let end = closing(at + 1, '{', '}');
+                (end, value(at + 1..end))
+            }
+            ('$', _) => {
+                let named = |c: &char| c.is_alphanumeric() || *c == '_';
+                let flags = chars[at + 1..].iter().take_while(|c| "+#~=^".contains(**c));
+                let mut end = at + 1 + flags.count();
+                match chars[end..].iter().position(|c| !named(c)) {
+                    Some(0) => end += 1,
+                    Some(name) => end += name,
+                    None => end = chars.len(),
+                }
+                while chars.get(end) == Some(&'[') {
+                    end = closing(end, '[', ']');
+                }
+                (end, value(at + 1..end))
+            }
+            ('<' | '>', Some('(')) => (closing(at + 1, '(', ')'), OTHER),
+            ('=', Some('(')) if at == 0 => (closing(at + 1, '(', ')'), OTHER),
+            _ => (at + 1, c),
+        };
+        out.push(stands);
+        at = end;
+    }
+    out
+}
+
+fn balanced(bare: &[char]) -> bool {
+    [('[', ']'), ('(', ')')].iter().all(|(open, close)| {
+        let mut depth = 0usize;
+        bare.iter().all(|c| {
+            if c == open {
+                depth += 1;
+            } else if c == close {
+                match depth.checked_sub(1) {
+                    Some(less) => depth = less,
+                    None => return false,
+                }
+            }
+            true
+        }) && depth == 0
+    })
+}
+
+// A pattern that ends in a group of glob qualifiers with `N` among them
+// names no file without complaint. `N` is that flag when it comes first, or
+// among qualifiers that take no argument.
+fn null_qualified(bare: &[char], env: &dyn Env) -> bool {
+    const PLAIN: &str = "/.@=p*rwxAIERWXsStUGMTDnN-";
+    let on = |option| env.option(option);
+    let bare_qualifiers = on(Opt::BareGlobQual) == Some(true)
+        && on(Opt::KshGlob) == Some(false)
+        && on(Opt::ShGlob) == Some(false);
+    let Some((&')', rest)) = bare.split_last() else {
+        return false;
+    };
+    let Some(open) = rest.iter().rposition(|c| *c == '(') else {
+        return false;
+    };
+    let group: String = rest[open + 1..].iter().collect();
+    let qualifiers = match group.strip_prefix("#q") {
+        Some(explicit) if on(Opt::ExtendedGlob) == Some(true) => explicit,
+        None if bare_qualifiers && open > 0 => &group,
+        _ => return false,
+    };
+    let flags = qualifiers.split(':').next().unwrap_or_default();
+    let first = flags.starts_with('N') && !flags[1..].contains('N');
+    first || (flags.contains('N') && flags.chars().all(|c| PLAIN.contains(c)))
+}
+
 pub(crate) fn arg(word: &Word, env: &dyn Env) -> Option<String> {
     let mut values = words(word, env)?;
     match values.len() {

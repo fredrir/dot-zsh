@@ -14,7 +14,7 @@ use crate::syntax::Word;
 pub(super) struct Progress {
     pub state: State,
     pub ledger: Ledger,
-    pub alias_exits: Vec<Vec<alias::Table>>,
+    pub exits: Vec<Vec<State>>,
     pub alias_bodies: BTreeMap<String, Vec<Vec<Word>>>,
     pub origins: BTreeMap<String, String>,
     pub completions: Completions,
@@ -35,7 +35,7 @@ pub(super) struct Progress {
 pub(super) struct Effects {
     state: State,
     ledger: ledger::Mark,
-    alias_exits: usize,
+    exits: usize,
     alias_bodies: BTreeMap<String, Vec<Vec<Word>>>,
     origins: BTreeMap<String, String>,
     completions: Completions,
@@ -62,7 +62,7 @@ impl Progress {
         Self {
             state,
             ledger: Ledger::default(),
-            alias_exits: Vec::new(),
+            exits: Vec::new(),
             alias_bodies: BTreeMap::new(),
             origins: BTreeMap::new(),
             completions,
@@ -85,7 +85,7 @@ impl Progress {
         Effects {
             state: self.state.clone(),
             ledger: self.ledger.mark(),
-            alias_exits: self.exits(),
+            exits: self.exits(),
             alias_bodies: self.alias_bodies.clone(),
             origins: self.origins.clone(),
             completions: self.completions.clone(),
@@ -96,14 +96,14 @@ impl Progress {
         let Effects {
             state,
             ledger,
-            alias_exits,
+            exits,
             alias_bodies,
             origins,
             completions,
         } = effects;
         self.state = state;
         self.ledger.reset(ledger);
-        self.truncate_exits(alias_exits);
+        self.truncate_exits(exits);
         self.alias_bodies = alias_bodies;
         self.origins = origins;
         self.completions = completions;
@@ -113,7 +113,7 @@ impl Progress {
         let Self {
             state: _,
             ledger: _,
-            alias_exits: _,
+            exits: _,
             alias_bodies: _,
             origins: _,
             completions: _,
@@ -179,11 +179,11 @@ impl Progress {
     }
 
     fn exits(&self) -> usize {
-        self.alias_exits.last().map_or(0, Vec::len)
+        self.exits.last().map_or(0, Vec::len)
     }
 
     fn truncate_exits(&mut self, len: usize) {
-        if let Some(exits) = self.alias_exits.last_mut() {
+        if let Some(exits) = self.exits.last_mut() {
             exits.truncate(len);
         }
     }

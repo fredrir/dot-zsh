@@ -1,4 +1,7 @@
-//! Command substitutions and `$0` references in parsed statements, by byte offset.
+//! Command substitutions, `$0` references and reads of `commands` in parsed
+//! statements, by byte offset.
+
+use std::ops::Range;
 
 use super::script;
 use super::tree::{List, all_words};
@@ -9,6 +12,12 @@ pub(crate) use super::tree::{Substitution, ZeroForm, ZeroRef};
 pub(crate) struct Scan {
     pub substitutions: Vec<Substitution>,
     pub zero_refs: Vec<ZeroRef>,
+    /// Reads of an element of `commands` in the statements' own words, not in
+    /// a command substitution of theirs.
+    pub command_refs: Vec<Range<usize>>,
+    /// Whether an expansion in the statements' own words assigns a parameter.
+    pub assigns: bool,
+    nested: bool,
 }
 
 pub(crate) fn scan(text: &str) -> Scan {
@@ -30,6 +39,16 @@ impl Scan {
                     range: zero.range.start - base..zero.range.end - base,
                     ..zero.clone()
                 }));
+            if !self.nested {
+                self.assigns |= !expansions.assigned.is_empty();
+                self.command_refs.extend(
+                    expansions
+                        .command_refs
+                        .iter()
+                        .map(|range| range.start - base..range.end - base),
+                );
+            }
+            let nested = std::mem::replace(&mut self.nested, true);
             for substitution in &expansions.substitutions {
                 self.substitutions.push(Substitution {
                     range: substitution.range.start - base..substitution.range.end - base,
@@ -41,6 +60,7 @@ impl Scan {
             for process in &expansions.processes {
                 self.lists(&process.lists, base);
             }
+            self.nested = nested;
         });
     }
 }

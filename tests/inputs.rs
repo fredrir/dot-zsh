@@ -14,6 +14,7 @@ for file in $CONF/parts/*.zsh; do
   source $file
 done
 (( $+commands[tool] )) && tool_found=1
+tool_path=${commands[tool]:A}
 [[ -d $CONF/dir ]] && has_dir=1
 eval \"$(tool init)\"
 greet() { print -r -- hello }
@@ -148,6 +149,9 @@ const SOURCES: &[(&str, Change)] = &[
     }),
     ("a command that appeared on the path", |home| {
         executable(&home.join("bin/tool"), "#!/bin/sh\n");
+    }),
+    ("a file by a command's name that is no program", |home| {
+        fs::write(home.join("bin/tool"), "").unwrap();
     }),
     ("a directory a test asks about", |home| {
         fs::create_dir(home.join("conf/dir")).unwrap();

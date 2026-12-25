@@ -2,11 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use glob::Pattern;
+
 use super::expand::{Env, Var};
 use super::options::{Opt, Options, Snapshot};
+use crate::exec::observe;
 use crate::syntax::List;
 
 const SPECIAL: &[&str] = &[
@@ -186,6 +190,8 @@ pub(crate) struct State {
     path: Option<Vec<PathBuf>>,
     pub functions: BTreeMap<String, Function>,
     opaque: Names,
+    // the statement after which any name may be a function
+    any_function_since: Option<String>,
     pub aliases: BTreeSet<String>,
     pub alias_table: super::alias::Table,
     pub omz_alias_styles: bool,
@@ -218,6 +224,7 @@ impl State {
             path: Some(path),
             functions: BTreeMap::new(),
             opaque: Names::default(),
+            any_function_since: None,
             aliases: BTreeSet::new(),
             alias_table: super::alias::Table::default(),
             omz_alias_styles: false,
@@ -334,6 +341,9 @@ impl State {
 
     pub(crate) fn forget(&mut self, name: &str) {
         self.set(name, Var::Unknown);
+        if name.split('[').next() == Some("commands") {
+            self.path = None;
+        }
     }
 
     pub(crate) fn shape(&self, name: &str) -> Option<&str> {
@@ -404,6 +414,11 @@ impl State {
         !self.forgotten
     }
 
+    /// Whether nothing the build followed has assigned or unset the parameter since zsh started.
+    pub(crate) fn untouched(&self, name: &str) -> bool {
+        !self.forgotten && !self.vars.contains_key(name)
+    }
+
     pub(crate) fn forget_vars(&mut self) {
         self.vars.clear();
         self.shapes.clear();
@@ -440,6 +455,19 @@ impl State {
         self.opaque.contains(name) || (!read && self.opaque.any)
     }
 
+    pub(crate) fn any_function(&self) -> bool {
+        self.opaque.any
+    }
+
+    /// The statement after which any name may be a function, where one is known.
+    pub(crate) fn any_function_since(&self) -> Option<&str> {
+        self.any_function_since.as_deref()
+    }
+
+    pub(crate) fn any_function_from(&mut self, statement: String) {
+        self.any_function_since.get_or_insert(statement);
+    }
+
     pub(crate) fn prepend_path(&mut self, dirs: &[PathBuf]) {
         if let Some(path) = &mut self.path {
             let mut next: Vec<PathBuf> = dirs.to_vec();
@@ -465,6 +493,33 @@ impl State {
                 .map(|dir| dir.join(name))
                 .find(|candidate| is_executable(candidate)),
         )
+    }
+
+    /// What zsh's command table holds for `name` once it has scanned the search
+    /// path: the first directory that lists the name, given only when that entry
+    /// is also the file zsh would run, so the answer is the same however the
+    /// table came to hold it. `None` when the two differ, or when the build does
+    /// not know the search path or that zsh scans all of it.
+    #[allow(clippy::option_option)]
+    pub(crate) fn listed(&self, name: &str) -> Option<Option<String>> {
+        let scans = self.options.get(Opt::HashListAll) == Some(true);
+        if name.is_empty() || name.contains('/') || !scans {
+            return None;
+        }
+        for dir in self.path.as_ref()? {
+            let dir = dir.to_str()?;
+            if !dir.starts_with('/') {
+                continue;
+            }
+            let file = format!("{dir}/{name}");
+            if absent(Path::new(&file))? {
+                continue;
+            }
+            let runs =
+                scanned(dir) && names(Path::new(dir), name) && is_executable(Path::new(&file));
+            return runs.then_some(Some(file));
+        }
+        Some(None)
     }
 
     pub(crate) fn push_frame(&mut self) {
@@ -591,6 +646,10 @@ impl State {
             .retain(|name, function| other.functions.get(name) == Some(function));
         self.opaque.extend(redefined);
         self.opaque.merge(&other.opaque);
+        if self.any_function_since.is_none() {
+            self.any_function_since
+                .clone_from(&other.any_function_since);
+        }
         self.aliases.retain(|name| other.aliases.contains(name));
         self.alias_table.merge(&other.alias_table);
         self.omz_alias_styles |= other.omz_alias_styles;
@@ -684,7 +743,27 @@ pub(crate) fn search_path(value: &OsStr) -> Vec<PathBuf> {
 }
 
 fn is_executable(path: &Path) -> bool {
-    crate::exec::observe::is_executable(path)
+    observe::is_executable(path)
+}
+
+fn absent(path: &Path) -> Option<bool> {
+    match observe::symlink_metadata(path) {
+        Ok(_) => Some(false),
+        Err(error) => {
+            matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory).then_some(true)
+        }
+    }
+}
+
+// zsh scans a directory for its table when the name is absolute with no `.` or `..` part
+fn scanned(dir: &str) -> bool {
+    dir.starts_with('/') && !dir.split('/').any(|part| matches!(part, "." | ".."))
+}
+
+// a directory listing gives the name as it is spelled, and never `.` or `..`
+fn names(dir: &Path, name: &str) -> bool {
+    observe::read_dir_matching(dir, &Pattern::escape(name))
+        .is_ok_and(|entries| entries.flatten().any(|entry| entry.file_name() == name))
 }
 
 #[cfg(test)]

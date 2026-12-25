@@ -336,3 +336,83 @@ fn index_subscripts_zsh_reads_another_way_are_not_evaluated() {
         Some("1".into())
     );
 }
+
+fn refused(text: &str, setting: &[&str]) -> bool {
+    may_refuse(&script::word(text), &with(setting))
+}
+
+#[test]
+fn a_pattern_or_name_the_build_could_not_expand_may_be_refused() {
+    for word in [
+        "/nonexistent/dot-zsh/*",
+        "$UNKNOWN/*.zsh",
+        "*.zsh",
+        "--exclude=*.o",
+        "file?",
+        "/etc/host[s",
+        "x[",
+        "$UNKNOWN/*(^N)",
+        "$UNKNOWN/*(oN)",
+        "$UNKNOWN/*(e:N:)",
+        "$UNKNOWN/(a|b)",
+        "$~UNKNOWN",
+        "${~UNKNOWN}",
+        "${(s: :)~UNKNOWN}",
+        "~no-such-user",
+        "~$UNKNOWN",
+        "=no-such-command",
+    ] {
+        assert!(refused(word, &[]), "{word}");
+    }
+    assert!(refused("$UNKNOWN", &["globsubst"]));
+    assert!(refused("$(print x)", &["globsubst"]));
+    assert!(refused("x^y", &["extendedglob"]));
+    assert!(refused("$UNKNOWN/*(#qN)", &[]));
+    assert!(refused("$UNKNOWN/*", &["nullglob", "cshnullglob"]));
+    assert!(refused("x[", &["nonomatch"]));
+}
+
+#[test]
+fn a_word_zsh_takes_as_written_or_empties_is_not_refused() {
+    for word in [
+        "plain",
+        "[",
+        "]",
+        "'*'",
+        "\"$UNKNOWN/*\"",
+        r"\*",
+        "$'*'",
+        "$UNKNOWN",
+        "$UNKNOWN/lib",
+        "${UNKNOWN[*]}",
+        "$UNKNOWN[*]",
+        "$terminfo[kcuu1]",
+        "$?",
+        "$*",
+        "$#",
+        "$((1 * 2))",
+        "$(print '*')",
+        "`print '*'`",
+        "<(print '*')",
+        "=(print '*')",
+        "{a,b}",
+        "x^y",
+        "~/bin",
+        "~",
+        "$UNKNOWN/*(N)",
+        "$UNKNOWN/*(N.)",
+        "$UNKNOWN/*(.N)",
+        "$UNKNOWN/*(-.DN)",
+        "$UNKNOWN/*(N:t)",
+        "$UNKNOWN/*(Nom[1])",
+        "name=value",
+    ] {
+        assert!(!refused(word, &[]), "{word}");
+    }
+    assert!(!refused("$UNKNOWN/*", &["nonomatch"]));
+    assert!(!refused("$UNKNOWN/*", &["nullglob"]));
+    assert!(!refused("~no-such-user", &["nonomatch"]));
+    assert!(!refused("$UNKNOWN/*", &["noglob"]));
+    assert!(!refused("=no-such-command", &["noequals"]));
+    assert!(!refused("$UNKNOWN/*(#qN)", &["extendedglob"]));
+}

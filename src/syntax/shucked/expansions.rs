@@ -242,6 +242,10 @@ impl Lower<'_> {
         out: &mut Expansions,
     ) {
         zero(reference.name.as_str(), span, context, out);
+        if reference.name.as_str() == "commands" && reference.subscript.is_some() {
+            out.command_refs
+                .push(span.start.offset()..span.end.offset());
+        }
         self.subscript(reference.subscript.as_deref(), context.param(), out);
     }
 

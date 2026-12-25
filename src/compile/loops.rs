@@ -25,6 +25,9 @@ impl Compiler {
         cx: &Cx,
     ) -> (Option<String>, bool) {
         let touches = self.record_loop(node);
+        if let Some(words) = walk::for_words(&node.list) {
+            self.words_may_stop(words);
+        }
         let values = walk::for_words(&node.list)
             .filter(|_| !node.select)
             .and_then(|words| {

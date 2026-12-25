@@ -326,9 +326,12 @@ A call the build cannot compile stays as written and is [code the build cannot r
 | --- | --- |
 | `if` chain | Only the arm that runs; `:` when none does. |
 | `test && cmd`, `test \|\| cmd` | `cmd`; `:` or `! :` (same status) when it never runs. |
+| `test && test && cmd` and longer | The tests in front are decided one after another, each leaving what follows it. A test that stops the chain leaves `:` or `! :` when every later operator is the same; with another operator later the chain is kept from that test on. |
 | Tests | `has_cmd name`, `(( $+commands[name] ))`, `true`, `false`, `[[ ]]` on constants; with `!`, `&&`, `\|\|`. |
+| `$commands[name]` | The path on the search path as `${:-/path/name}`, or `${:-}` for a name that is no command, in the first command a statement runs or the first behind tests the build decides. Read this way: `$commands[name]`, `${commands[name]}`, `$+commands[name]`, `${commands[name]:-word}`, `${commands[name]:+word}`, and `${commands[name]:A}` with any of `:A :a :P :h :t :r :e :l :u`. Only the lookup is answered; the modifier stays and runs at startup. Kept as written: other forms, a name that is not plain text, later commands of a statement, command substitutions, function bodies, loops, a command that also assigns `path`, `PATH` or `commands`, `ksh_arrays` on or unknown, and under `no_unset` a read that would stop with an error. |
 | Words | Expanded with the options set before them; kept when an option, value, or file name order they depend on is not known. |
 | `for name in words` | One `name=value` and the body for each word, `:` for no words. Only for a loop on lines of its own with one name, when the build expands the words and the body is simple commands without `break` or `continue`, one of them a `source` or a helper the build evaluates. A glob among the words is the files it names at build time; see [What a build fixes](#what-a-build-fixes). |
+| `() { ... }` | Its lines are compiled one statement at a time, where it stands, when it is a statement of its own or the first command of a `&&` or `\|\|` chain. It is compiled as one statement when it asks the prompt for its file (`%x`), or in front of a chain for any name (`%N`). `%N` in its body names the function and stays; `%N` in its arguments names the file, so a file that uses `%N` in or beside an anonymous function with `%` in an argument is left to runtime. |
 | Function run once | Tests in its body are decided when only definitions lie between its definition, the statement that starts with its call, and its `unset -f` or `unfunction`, and its file names it nowhere else. |
 | Kept | Variable and file tests, loop bodies, and arms that share lines or read `$?` first. |
 
@@ -338,11 +341,15 @@ The bundle is the startup code for the machine as the build saw it. What the bui
 
 | Read at build time | By |
 | --- | --- |
-| Whether a name is a command on the search path | `has_cmd`, `$+commands[name]`, `add_plugins`, `cached_eval`. |
+| Whether a name is a command on the search path, and where | `has_cmd`, `$+commands[name]`, `$commands[name]`, `add_plugins`, `cached_eval`. |
 | Whether a file or directory is there | `add_path`, `add_fpath`, `add_plugin_path`, `add_plugins`, and file tests on absolute paths. |
 | The files a glob names | Words the build expands, for an absolute pattern. `for bin in "$dir"/*(N); do cached_eval "${bin:t}-completion" "$bin" --completions zsh; done` compiles the output of the files that were in `$dir` when the build ran. |
 | The text of a file | Inlined files. |
 | What a command prints | `[fold].commands` and `cached_eval`; see [Build cache](#build-cache). |
+
+A name is a command on the search path when the first directory of `path` that lists it holds it as a program zsh can run. That is what `$commands[name]` gives in a shell that has run nothing by that name, and what zsh runs. Where the two would differ the lookup is left to zsh: the entry is a directory, a file without an execute bit, or a name spelled in another case; the directory's name is not absolute or has a `.` or `..` part; `unhash`, `hash name=value` or an assignment to `commands` came before; or `hash_list_all` is not known to be on.
+
+A lookup the build answers does not reach zsh's command table. zsh fills that table by reading every directory of `path` the first time it is asked for a name it does not hold, so a start where the build answered every lookup leaves it empty: `hash` with no arguments lists nothing, and `unhash name` finds nothing, until `$commands`, completion, or a command that runs fills it. `$commands[name]`, `whence` and what a command name runs are the same either way.
 
 A command installed, a directory made, or a file added to a globbed directory after the build is not in the bundle. Run `dot-zsh` again; `dot-zsh verify` warns `<bundle>: stale` for a bundle a build would rewrite.
 
@@ -362,13 +369,17 @@ What the build knows after code runs, for the decisions above:
 | A command name, a precommand modifier, an option of a builtin | The word zsh passes, whatever its quoting: `'builtin' 'local' '-a' 'name'` is `builtin local -a name`, and `$flag` is its value when the build knows it. Options are the words before the first that is not one, or before `-` or `--`. An option word the build cannot expand leaves the builtin's options unknown, and with them what it changes; a word that begins with text other than `-` or `+` is never an option. |
 | A declaration of a name with no value (`typeset -a name`) | An unset name is set empty, and a scalar declared an array is emptied. The builtin form (`'typeset'`, `builtin typeset`, `$cmd`) splits, globs and brace-expands its words as zsh does for any command. |
 | A loop | What a pass may change is unknown at its start, unless its words are known: then each pass is followed. `break` and `continue` end the pass where they are in every loop, also with a count of loops. One in a function or file that leaves a loop of its caller, one that leaves a `{ } always { }` block, or one whose count the build cannot read, is code the build cannot read. |
-| `return` | Ends its file or function there; statements after it on the same line do not run. |
+| `return` | Ends its file or function there; statements after it on the same line do not run. Behind a test the build cannot decide it ends it on one path only, so what runs after the file or function starts from the `return` or from the end, and the build knows there what both leave the same. The second part of `{ } always { }` starts from every place that leaves the first. A `return` in the text of an `eval` ends the file or function the `eval` is in. |
+| A word zsh may refuse to expand | zsh stops at a pattern that names no file or is badly formed, and at a `~name` or `=name` it does not find: the error ends every function being run and the file being read, and startup goes on after the `source` of that file. A word of a command, an element of `name=(...)`, a word of `for`, or the target of a redirection that holds one of these and that the build could not expand itself may be refused, so what runs after the file or function starts from that statement or from the end, as for a `return` behind a test. Not counted: a pattern whose qualifiers have `N` first or among qualifiers that take no argument, as in `*(N)` and `*(.N)`; the words of a command after `noglob`; `name=value` and `name=([key]=value ...)` in a declaration; and patterns while `nomatch` is known off or `null_glob` on, with `csh_null_glob` off. A pattern the build expanded named files when the build ran; see [What a build fixes](#what-a-build-fixes). |
 | `disable -f name`, `enable -f name` | The function is gone, and back with a body the build has not read. |
 | A chain of `&&` and `\|\|` | Each path, with the status the build knows on it. |
 | A parameter built only from the option table (`${(kv)options}`, `${(k)options[(R)on]}`) | `eval` of it, or `setopt` or `unsetopt` of its names, restores those options and changes nothing else. |
 | A `source` path with unknown parts | Each file on disk it can name, read for what it sets. |
 | `eval` of text, a `source` of a path or file, or a call of a function the build cannot read | Nothing; see [Code the build cannot read](#code-the-build-cannot-read). |
 | `zmodload` of a module, and `$+name` of a parameter zsh/parameter provides | Decided by whether the build's zsh loads it. |
+| `-n` and `-z` of `$ZSH_VERSION`, in `[[ ]]` or `[ ]`, also as `"$ZSH_VERSION"`, `${ZSH_VERSION:-}` and `${ZSH_VERSION-}` | zsh starts with its version there, so the value is taken as not empty until code the build follows assigns, declares or unsets `ZSH_VERSION`, or code it cannot read runs. |
+| `[[ "$(emulate)" = zsh ]]` and other comparisons of `$(emulate)` | `zsh` outside every function, until compiled code may change the emulation or a function or alias may be named `emulate`. |
+| `[ -n word ]`, `[ -z word ]` | Decided when `word` expands to exactly one word; `[` drops a word that expands to nothing and tests the operator instead. |
 | An option that changes how words expand (`sh_word_split`, `glob_dots`, `ksh_arrays`, ...), set or not known | Words are left to runtime. |
 | `setopt all_export` | Parameters assigned while it is on are exported to build commands; while it is not known, no build command runs. |
 | Functions zsh ships | `compinit`, `add-zsh-hook`, `add-zle-hook-widget`, `bashcompinit`, `colors`, `is-at-least`, `regexp-replace`, `select-word-style` and `zrecompile` as zsh ships them. |
@@ -383,7 +394,16 @@ Code the build cannot read: `eval` of text it cannot compute, a `source` of a pa
 | Folding | Commands run only while every exported parameter name is known. |
 | `[defer]` | Units that run before it stay in place, and so does a unit that contains it: it may read or change anything they set, and later code may read anything it set. |
 
-The build warns once for each such statement: `<file>:<line>: <command>: <reason>; nothing known after it`. The reason names the parameters set outside the build that the unknown values come from, on every path that reaches the statement. `cached_eval: PATH unknown` is a `cached_eval` whose command the build cannot look up, because code before it left the search path unknown: a test of `PATH` the build cannot decide with an arm that changes it, for one. Notes that follow only from it are not printed: units it keeps in place, and words after it that are not aliases the build knows.
+The build warns once for each such statement: `<file>:<line>: <command>: <reason>; nothing known after it`. The reason names the parameters set outside the build that the unknown values come from, on every path that reaches the statement. `may be a function since <command> at <file>:<line>` is a command name the build would know as a builtin or a program, after the statement it names left every name a possible function: an `autoload` or `typeset -f` of names the build cannot read, for one. `cached_eval: PATH unknown` is a `cached_eval` whose command the build cannot look up, because code before it left the search path unknown: a test of `PATH` the build cannot decide with an arm that changes it, for one. Notes that follow only from it are not printed: units it keeps in place, and words after it that are not aliases the build knows.
+
+A `return` in a sourced file ends that file; compiled into the bundle it would end the bundle, so the build rewrites every `return` it reads at the top level of a file. A file stays a `source` when its top level may return without the word standing in the text:
+
+| At the top level of a file | Note |
+| --- | --- |
+| A command word that is `return` once expanded (`$k`), an `eval` of text that returns, a statement whose alias expands to a `return` | `<file>: top-level return not rewritable; left to runtime` |
+| A command word the build cannot compute, an `eval` of text it cannot compute, a statement left for zsh to parse that names an alias which may return | `<file>: a command or eval the build cannot read may return; left to runtime` |
+
+A command word is not counted when the text around its expansions has a character `return` lacks, as in `$dir/tool`. Code in a function body is not counted: a `return` there ends the function in the bundle too. An alias may return when its text has the word `return` or `eval`, computes a command word, names such an alias, or is not known to the build; an alias set by code the build cannot read is not counted.
 
 ## Runtime semantics
 
