@@ -266,7 +266,7 @@ impl Compiler {
         ))
     }
 
-    fn fold_output(&mut self, inner: &str) -> Option<String> {
+    pub(super) fn fold_output(&mut self, inner: &str) -> Option<String> {
         let program = script::parse(inner).ok()?;
         let [list] = program.lists.as_slice() else {
             return None;
