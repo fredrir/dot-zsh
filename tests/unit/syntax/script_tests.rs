@@ -102,3 +102,34 @@ fn subscripted_names_reprint_as_written() {
         assert_eq!(reprint(simple).as_deref(), Some(expected), "{text}");
     }
 }
+
+#[test]
+fn a_change_to_one_parse_of_a_text_leaves_every_other_as_it_was() {
+    let text = "f() { one; { one; } }\ntwo\n";
+    let before = fingerprint(&parse(text).unwrap().lists);
+    let kept = parse(text).unwrap();
+
+    let block = || Command::Group(parse("other").unwrap());
+    let replaced = crate::syntax::replace_in_functions(&kept.lists, &|_| Some(block()));
+    assert_ne!(fingerprint(&replaced), before);
+
+    let mut changed = parse(text).unwrap();
+    let Some(Command::Function(function)) = sole_command(&mut changed.lists[0]) else {
+        panic!("{text}");
+    };
+    function.body.lists.clear();
+    changed.lists.truncate(1);
+    assert_ne!(fingerprint(&changed.lists), before);
+
+    let mut taken = parse(text).unwrap().lists.into_iter();
+    assert_eq!(taken.len(), 2);
+    drop(taken.next());
+
+    assert_eq!(fingerprint(&kept.lists), before);
+    assert_eq!(fingerprint(&parse(text).unwrap().lists), before);
+}
+
+fn sole_command(list: &mut List) -> Option<&mut Command> {
+    let pipe = &mut list.sublist.pipe;
+    pipe.next.is_none().then_some(&mut pipe.command)
+}
