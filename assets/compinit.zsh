@@ -1,5 +1,5 @@
 _dot_zsh_dump() {
-  REPLY= mode=ask
+  REPLY='' mode=ask
   while [[ $# -gt 0 && $1 == -[dDiuCw] ]]; do
     case $1 in
       -d)
@@ -52,7 +52,7 @@ _dot_zsh_dump_current() {
   line=(${(f)parts[5]})
   IFS=$' \t' read -rA files < $REPLY
   [[ $#line -eq $#dirs && -z ${line:#<->} ]] || return
-  [[ $files[2] == $(( ${(j:+:)line:-0} )) && $files[4] == $ZSH_VERSION ]] || return
+  [[ $files[2] == $(( ${(j:+:)line:-0} )) && $files[4] == "$ZSH_VERSION" ]] || return
   settled=($^fpath(N-/cs+${age}ms+${age}))
   if [[ "${(F)settled}" != "${(F)dirs}" ]]; then
     counted=(${dirs:^line})
@@ -99,17 +99,17 @@ _dot_zsh_dump_stamp() {
   began=("${(@)_dot_zsh_dump_began}")
   unset _dot_zsh_dump_began
   (( code == 0 && $#began == 8 && ! $+_comp_secure )) || return code
-  [[ $_comp_dumpfile == $began[3] && -f $began[3] && -w ${began[3]:h} ]] || return code
-  [[ -z ${_dot_zsh_dump_root-} || $began[3] == $_dot_zsh_dump_root/* ]] || return code
+  [[ $_comp_dumpfile == "${began[3]}" && -f $began[3] && -w ${began[3]:h} ]] || return code
+  [[ -z ${_dot_zsh_dump_root-} || $began[3] == "$_dot_zsh_dump_root"/* ]] || return code
   files=("${(@M)fpath:#(|[^/]*|*[]$'\n'\\*?[()<>|#^~]*)}")
   (( ! $#files )) || return code
-  [[ -n ${functions_source[compinit]-} && ${functions_source[compinit]:h} == ${functions_source[compaudit]:h} ]] || return code
+  [[ -n ${functions_source[compinit]-} && ${functions_source[compinit]:h} == "${functions_source[compaudit]:h}" ]] || return code
   _dot_zsh_audit_replays $began[2] $began[5] $began[6] "$began[7]" "$began[8]" || return code
   dirs=($^fpath(N-/))
   for dir in $dirs; do
     files=($dir/^([^_]*|*~|*.zwc)(N))
     counts+=($#files)
-    [[ $dir:A == $dir ]] || links+=($dir $dir:A)
+    [[ $dir:A == "$dir" ]] || links+=($dir $dir:A)
   done
   if [[ $began[2] != use ]]; then
     loose=($fpath ${(u)fpath:h})
@@ -133,7 +133,7 @@ _dot_zsh_dump_bind() (
   (( ! $#old )) || zf_rm -f -- $old
   zf_ln -- $1 $code || exit
   IFS=$' \t' read -rA first < $code
-  if [[ $first[2] == $3 && $first[4] == $ZSH_VERSION ]]; then
+  if [[ $first[2] == "$3" && $first[4] == "$ZSH_VERSION" ]]; then
     [[ -z $4 ]] || lines=("${(@f)$(<$code)}")
     for line in ${(f)4}; do
       (( ${lines[(Ie)$line]} )) || break
@@ -180,11 +180,11 @@ _dot_zsh_audit_replays() {
     want=1$functions[_dot_zsh_getent_text]
     unfunction _dot_zsh_getent_text
   fi
-  [[ $+functions[getent]${functions[getent]-} == $want ]] || return 1
+  [[ $+functions[getent]${functions[getent]-} == "$want" ]] || return 1
   if [[ $1 != use && ( -e /proc/$$/exe || -e /proc/$$/object/a.out ) ]]; then
     (( $+builtins[zstat] ))
   else
-    [[ $+builtins[zstat] == $2 ]]
+    [[ $+builtins[zstat] == "$2" ]]
   fi
 }
 
