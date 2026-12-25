@@ -482,9 +482,37 @@ fn normalized(name: &str) -> String {
 
 const LOCAL_OPTIONS: &[&str] = &["localoptions", "localpatterns", "localtraps"];
 
+// the names zsh takes for another option, and whether they turn it on
+const OPTION_ALIASES: &[(&str, &str, bool)] = &[
+    ("braceexpand", "ignorebraces", false),
+    ("dotglob", "globdots", true),
+    ("hashall", "hashcmds", true),
+    ("histappend", "appendhistory", true),
+    ("histexpand", "banghist", true),
+    ("log", "histnofunctions", false),
+    ("mailwarn", "mailwarning", true),
+    ("onecmd", "singlecommand", true),
+    ("physical", "chaselinks", true),
+    ("promptvars", "promptsubst", true),
+    ("stdin", "shinstdin", true),
+    ("trackall", "hashcmds", true),
+];
+
+// the option a word names whatever its case, underscores, `no` or alias, and whether it means on
+pub(crate) fn option_sense(word: &str) -> (String, bool) {
+    let name = normalized(word);
+    let (name, on) = match name.strip_prefix("no") {
+        Some(rest) if !matches!(name.as_str(), "nomatch" | "notify") => (rest.to_string(), false),
+        _ => (name, true),
+    };
+    match OPTION_ALIASES.iter().find(|(alias, _, _)| *alias == name) {
+        Some((_, option, same)) => ((*option).to_string(), on == *same),
+        None => (name, on),
+    }
+}
+
 pub(crate) fn option_name(name: &str) -> String {
-    let name = normalized(name);
-    name.strip_prefix("no").map_or(name.clone(), str::to_string)
+    option_sense(name).0
 }
 
 pub(crate) fn local_option(arg: &str) -> bool {
