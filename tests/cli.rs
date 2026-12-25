@@ -535,6 +535,31 @@ fn cached_eval_output_the_build_cannot_hold_runs_like_the_sources() {
 }
 
 #[test]
+fn cached_eval_output_the_build_cannot_hold_leaves_the_call_with_a_note() {
+    let home = shipped_home();
+    executable(&home.path().join("bin/tool"), LATIN1);
+    let built = dot_zsh(home.path()).run();
+    assert!(built.success(), "{built:?}");
+    let note = "cached_eval tool init: output not UTF-8; left to run";
+    assert!(built.stderr.contains(note), "{built:?}");
+    let bundle = fs::read_to_string(home.path().join(".cache/dot-zsh/zshrc.zsh")).unwrap();
+    assert!(
+        bundle.contains("cached_eval tool-init tool init"),
+        "{bundle}"
+    );
+
+    let large = "#!/bin/sh\nprintf 'big_fn() { : }\\n: '\nhead -c 1048576 /dev/zero | tr '\\0' x\n";
+    executable(&home.path().join("bin/tool"), large);
+    let built = dot_zsh(home.path()).run();
+    let note = "cached_eval tool init: output too large; left to run";
+    assert!(built.success() && built.stderr.contains(note), "{built:?}");
+    let report = "print -r -- $+functions[big_fn]";
+    let sources = startup(home.path(), report, true);
+    assert_eq!(sources.stdout, "1\n", "{sources:?}");
+    assert_eq!(startup(home.path(), report, false).stdout, sources.stdout);
+}
+
+#[test]
 fn cached_eval_of_a_command_a_function_shadows_runs_like_the_sources() {
     let rc = SHIPPED_RC.replace(
         "has_cmd tool &&",

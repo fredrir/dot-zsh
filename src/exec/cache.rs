@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -321,13 +322,41 @@ pub(super) fn run(
         command: shown.clone(),
         source,
     })?;
-    if !captured.status.success() {
-        return Ok(Err(format!("{shown}: {}", captured.status)));
+    match captured.status.code() {
+        Some(0) => {}
+        Some(code) if code < UNFINISHED => {
+            return Ok(Err(format!("{shown}: {}", captured.status)));
+        }
+        _ => {
+            let source = io::Error::other(format!("ended by {}", captured.status));
+            return Err(Error::Run {
+                command: shown,
+                source,
+            });
+        }
     }
     if captured.stdout_truncated {
-        return Ok(Err(format!("{shown}: output too large")));
+        return Ok(Err(format!("{shown}: {TOO_LARGE}")));
     }
-    Ok(String::from_utf8(captured.stdout).map_err(|_| format!("{shown}: output not UTF-8")))
+    Ok(String::from_utf8(captured.stdout).map_err(|_| format!("{shown}: {NOT_TEXT}")))
+}
+
+// a status from here up is a signal's, or the shell's for a command it could not run
+const UNFINISHED: i32 = 128;
+
+const TOO_LARGE: &str = "output too large";
+
+const NOT_TEXT: &str = "output not UTF-8";
+
+/// Why the build could not hold what a command printed, when that is the
+/// failure kept for it: the command itself did not fail.
+pub(crate) fn unheld(failure: &str) -> Option<&'static str> {
+    let reasons = [TOO_LARGE, NOT_TEXT].into_iter();
+    let mut held = reasons.filter(|reason| {
+        let command = failure.strip_suffix(reason);
+        command.is_some_and(|command| command.ends_with(": "))
+    });
+    held.next()
 }
 
 #[cfg(test)]

@@ -410,6 +410,10 @@ pub enum Diagnostic {
     },
     FoldFailed(String),
     CachedEvalUnparsed(Vec<String>),
+    CachedEvalUnheld {
+        command: Vec<String>,
+        reason: &'static str,
+    },
     DeferUnrecognized(u64),
     DumpChecksKept {
         place: Option<PathBuf>,
@@ -459,6 +463,13 @@ impl fmt::Display for Diagnostic {
                 "cached_eval {}: output does not parse",
                 command.join(" ")
             ),
+            Self::CachedEvalUnheld { command, reason } => {
+                write!(
+                    formatter,
+                    "cached_eval {}: {reason}; left to run",
+                    command.join(" ")
+                )
+            }
             Self::DeferUnrecognized(fingerprint) => write!(
                 formatter,
                 "defer: unrecognized definition {fingerprint:#018x}; [defer] code runs in place"

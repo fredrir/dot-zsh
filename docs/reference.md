@@ -204,7 +204,7 @@ The build compiles the wordcode file (`.zwc`) with `$SHELL` if that is zsh, else
 - completion files plugin jobs write: until the command changes;
 - zsh-autosuggestions' recorded binding: until the bundle or the environment of the shell that records it changes.
 
-A command that exits with an error is kept as a failure, like output. A command that could not start or finish is not kept; `cached_eval` of it is left to run. A command run only to read `ZDOTDIR` from `~/.zshenv` is kept like the rest.
+A command that exits with an error is kept as a failure, like output. A command that could not start or finish is not kept; `cached_eval` of it is left to run. One a signal ended, or that exits with 128 or above, did not finish. Output of more than 1 MiB or that is not UTF-8 is kept as output the build cannot hold: the command is not run again, a `cached_eval` of it is left to run with a note, and a substitution of it stays as written. A command run only to read `ZDOTDIR` from `~/.zshenv` is kept like the rest.
 
 Two kinds of entry the cache does not hold yet are not waited for while a target compiles. zsh's checks of alias expansions are asked together once the target is compiled: a few zsh processes, each running its checks in turn, every check in a subshell of its own whose output is read apart from the others', so none sees what another did or adds to what another printed. A check zsh did not answer this way is asked again on its own. Completion-file jobs run beside the compile. The compile goes on as if zsh read each expansion as the build does and each job wrote its file. When all of that held, each answer is kept as it would be had the build waited for it. When any did not, the build drops that compile, with every question it asked, and compiles the target again, waiting for each answer. Nothing the dropped compile ran is run again, except a job that failed: it runs a second time, on its own, before it is left to runtime, since the failure is kept only when the job fails with nothing running beside it.
 
@@ -300,7 +300,7 @@ A `cached_eval` call is compiled when the build knows its words, the search path
 | Prints code zsh parses | The code, or `:` when it went to `zshrc.completions/`. |
 | Not a command on the search path, or not an executable file | `:` |
 | Fails | `:` |
-| Could not start or finish, or prints what does not parse | The call, with a warning. |
+| Could not start or finish, or prints what does not parse, more than 1 MiB, or what is not UTF-8 | The call, with a warning. |
 
 A call the build cannot compile stays as written and is [code the build cannot read](#code-the-build-cannot-read): its output can set anything.
 
