@@ -1042,6 +1042,91 @@ fn a_name_zsh_lists_but_would_not_run_is_left_to_zsh() {
     );
 }
 
+const READS: &str = r#"() {
+  local resolved="${commands[probe]:+${commands[probe]:A}}"
+  typeset -g seen=$resolved
+}
+[[ -x "${commands[absent]:A}" ]] && compose=old || compose=new
+whole=$commands[probe] counted=$+commands[probe]${+commands[absent]}
+empty=(a $commands[absent] "$commands[absent]" b)
+has_cmd probe && export EDITOR=$commands[probe]
+or_else=${commands[absent]:-none} named=${commands[tool]:t}
+if true; then
+  inside=${commands[tool]:h:t}
+fi
+"#;
+
+const READS_KEPT: &str = r#"tail=$commands[probe]:t
+sub=$(print -r -- $commands[probe])
+moved=1 path=($path) after_path=$commands[probe]
+later() { print -r -- $commands[probe] }
+for name in probe; do looped=$commands[$name] again=$commands[probe]; done
+[[ -n $HOME ]] && second=$commands[tool]
+unset_or=${commands[absent]-unset}
+setopt ksh_arrays
+ksh=${commands[probe]}
+unsetopt ksh_arrays
+setopt no_unset
+strict=${commands[absent]:-none}
+strict_count=$+commands[absent]
+: "$commands[tool]"
+unsetopt no_unset
+"#;
+
+#[test]
+fn reads_of_the_command_table_a_statement_makes_first_are_answered_by_the_build() {
+    let root = fixture();
+    fs::write(root.path().join("zsh/parts/50-reads.zsh"), READS).unwrap();
+    fs::write(root.path().join("zsh/parts/51-kept.zsh"), READS_KEPT).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    let (probe, tool) = (root.path().join("bin/probe"), root.path().join("bin/tool"));
+    let (probe, tool) = (probe.display(), tool.display());
+    let answered = [
+        format!("  local resolved=\"${{${{:-{probe}}}:+${{${{:-{probe}}}:A}}}}\"\n"),
+        "[[ -x \"${${:-}:A}\" ]] && compose=old || compose=new\n".to_string(),
+        format!("whole=${{:-{probe}}} counted=${{:-1}}${{:-0}}\n"),
+        "empty=(a ${:-} \"${:-}\" b)\n".to_string(),
+        format!("\nexport EDITOR=${{:-{probe}}}\n"),
+        format!("or_else=${{${{:-}}:-none}} named=${{${{:-{tool}}}:t}}\n"),
+        format!("  inside=${{${{:-{tool}}}:h:t}}\n"),
+        "strict=${${:-}:-none}\nstrict_count=${:-0}\n".to_string(),
+        format!(": \"${{:-{tool}}}\"\n"),
+    ];
+    for line in &answered {
+        assert!(bundle.contains(line.as_str()), "{line}: {bundle}");
+    }
+    for line in READS_KEPT.lines().take(9) {
+        assert!(bundle.contains(&format!("\n{line}\n")), "{line}: {bundle}");
+    }
+    let report = r#"hash >| $HOME/table; print -r -- "$seen $compose $whole $counted $#empty $EDITOR $or_else $named $inside|$tail $sub $after_path $(later) $looped $again $second $unset_or $ksh $strict $strict_count table=${#${(f)"$(<$HOME/table)"}}""#;
+    let sources = shell(root.path(), false, report, &[]);
+    let bundle = shell(root.path(), true, report, &[]);
+    let (listed, unlisted) = sources.stdout.rsplit_once(" table=").unwrap();
+    assert_eq!(bundle.stdout.rsplit_once(" table=").unwrap().0, listed);
+    let resolved = fs::canonicalize(root.path().join("bin/probe")).unwrap();
+    let resolved = resolved.display();
+    assert_eq!(
+        listed,
+        format!(
+            "{resolved} new {probe} 10 3 {probe} none tool bin|probe {probe} {probe} {probe} {probe} {probe} {tool} unset {probe} none 0"
+        )
+    );
+    assert_ne!(unlisted.trim(), "0", "{sources:?}");
+}
+
+#[test]
+fn the_command_table_is_empty_until_something_left_in_the_bundle_reads_it() {
+    let root = fixture();
+    fs::write(root.path().join("zsh/parts/50-reads.zsh"), READS).unwrap();
+    assert!(build(root.path(), &[]).success());
+    let report = r#"hash >| $HOME/table; print -r -- "${#${(f)"$(<$HOME/table)"}} $+commands[probe] $(whence -p probe)"; hash >| $HOME/table; print -r -- "$(( ${#${(f)"$(<$HOME/table)"}} > 0 ))""#;
+    let bundle = shell(root.path(), true, report, &[]);
+    let probe = root.path().join("bin/probe");
+    assert_eq!(bundle.stdout, format!("0 1 {}\n1\n", probe.display()));
+}
+
 const LOOKUPS: &str = "editor=\"$(command -v probe)\"\nmode=$(emulate)\n";
 
 #[test]

@@ -124,6 +124,15 @@ impl Compiler {
                     .push((range, replacement, Kind::Native(helper)));
             }
         }
+        for (range, answer) in self.lookups.iter().filter(|_| place.current) {
+            let within = layer.range.start <= range.start && range.end <= layer.range.end;
+            if within {
+                let range = range.start - layer.range.start..range.end - layer.range.start;
+                candidates
+                    .edits
+                    .push((range, answer.clone(), Kind::Native(None)));
+            }
+        }
         if let Some(origin) = cx.origin {
             for zero in &scan.zero_refs {
                 let ZeroForm::Prompt { file } = zero.form else {

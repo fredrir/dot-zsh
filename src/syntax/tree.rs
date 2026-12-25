@@ -55,6 +55,7 @@ impl Word {
             substitutions: Vec::new(),
             processes: Vec::new(),
             zero_refs: Vec::new(),
+            command_refs: Vec::new(),
             assigned: Vec::new(),
         };
         self.expansions.as_deref().unwrap_or(&NONE)
@@ -171,6 +172,8 @@ pub(crate) struct Expansions {
     pub substitutions: Vec<Substitution>,
     pub processes: Vec<Program>,
     pub zero_refs: Vec<ZeroRef>,
+    /// Each expansion of an element of `commands`, from its `$` to its end.
+    pub command_refs: Vec<Range<usize>>,
     pub assigned: Vec<Assigned>,
 }
 
@@ -179,6 +182,7 @@ impl Expansions {
         self.substitutions.is_empty()
             && self.processes.is_empty()
             && self.zero_refs.is_empty()
+            && self.command_refs.is_empty()
             && self.assigned.is_empty()
     }
 
@@ -186,6 +190,7 @@ impl Expansions {
         self.substitutions.extend(other.substitutions);
         self.processes.extend(other.processes);
         self.zero_refs.extend(other.zero_refs);
+        self.command_refs.extend(other.command_refs);
         self.assigned.extend(other.assigned);
     }
 }

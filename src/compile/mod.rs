@@ -13,6 +13,7 @@ mod effects;
 mod functions;
 mod inputs;
 mod ledger;
+mod lookups;
 mod loops;
 pub(crate) mod regenerate;
 mod rollback;
@@ -26,6 +27,7 @@ mod text;
 mod truth;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::diag::{Declined, Diagnostic, Diagnostics, Error, Result};
@@ -114,6 +116,7 @@ pub(crate) struct Compiler {
     place: Option<String>,
     dead: bool,
     loops: Vec<loops::Frame>,
+    lookups: Vec<(Range<usize>, String)>,
 }
 
 impl Compiler {
@@ -135,6 +138,7 @@ impl Compiler {
             place: None,
             dead: false,
             loops: Vec::new(),
+            lookups: Vec::new(),
         }
     }
 

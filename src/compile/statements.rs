@@ -85,7 +85,23 @@ impl Compiler {
         }
     }
 
+    // the lookups answered for a statement hold for its own text only
     fn walk_lists(
+        &mut self,
+        script: &Script,
+        lists: &[List],
+        segments: Vec<Option<Segment>>,
+        events: bool,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) -> bool {
+        let outer = std::mem::take(&mut self.lookups);
+        let ended = self.walk_segments(script, lists, segments, events, edits, cx);
+        self.lookups = outer;
+        ended
+    }
+
+    fn walk_segments(
         &mut self,
         script: &Script,
         lists: &[List],
@@ -205,6 +221,7 @@ impl Compiler {
         cx: &Cx,
     ) -> (Option<String>, bool) {
         let cx = &cx.at_line(list.line);
+        self.lookups = self.lookups(script, lines.map(|_| list), cx);
         let place = std::mem::replace(&mut self.place, cx.location());
         let dead = self.dead;
         self.dead |= cx.scope.dead;

@@ -328,6 +328,7 @@ A call the build cannot compile stays as written and is [code the build cannot r
 | `test && cmd`, `test \|\| cmd` | `cmd`; `:` or `! :` (same status) when it never runs. |
 | `test && test && cmd` and longer | The tests in front are decided one after another, each leaving what follows it. A test that stops the chain leaves `:` or `! :` when every later operator is the same; with another operator later the chain is kept from that test on. |
 | Tests | `has_cmd name`, `(( $+commands[name] ))`, `true`, `false`, `[[ ]]` on constants; with `!`, `&&`, `\|\|`. |
+| `$commands[name]` | The path on the search path as `${:-/path/name}`, or `${:-}` for a name that is no command, in the first command a statement runs or the first behind tests the build decides. Read this way: `$commands[name]`, `${commands[name]}`, `$+commands[name]`, `${commands[name]:-word}`, `${commands[name]:+word}`, and `${commands[name]:A}` with any of `:A :a :P :h :t :r :e :l :u`. Only the lookup is answered; the modifier stays and runs at startup. Kept as written: other forms, a name that is not plain text, later commands of a statement, command substitutions, function bodies, loops, a command that also assigns `path`, `PATH` or `commands`, `ksh_arrays` on or unknown, and under `no_unset` a read that would stop with an error. |
 | Words | Expanded with the options set before them; kept when an option, value, or file name order they depend on is not known. |
 | `for name in words` | One `name=value` and the body for each word, `:` for no words. Only for a loop on lines of its own with one name, when the build expands the words and the body is simple commands without `break` or `continue`, one of them a `source` or a helper the build evaluates. A glob among the words is the files it names at build time; see [What a build fixes](#what-a-build-fixes). |
 | Function run once | Tests in its body are decided when only definitions lie between its definition, the statement that starts with its call, and its `unset -f` or `unfunction`, and its file names it nowhere else. |
@@ -339,13 +340,15 @@ The bundle is the startup code for the machine as the build saw it. What the bui
 
 | Read at build time | By |
 | --- | --- |
-| Whether a name is a command on the search path | `has_cmd`, `$+commands[name]`, `add_plugins`, `cached_eval`. |
+| Whether a name is a command on the search path, and where | `has_cmd`, `$+commands[name]`, `$commands[name]`, `add_plugins`, `cached_eval`. |
 | Whether a file or directory is there | `add_path`, `add_fpath`, `add_plugin_path`, `add_plugins`, and file tests on absolute paths. |
 | The files a glob names | Words the build expands, for an absolute pattern. `for bin in "$dir"/*(N); do cached_eval "${bin:t}-completion" "$bin" --completions zsh; done` compiles the output of the files that were in `$dir` when the build ran. |
 | The text of a file | Inlined files. |
 | What a command prints | `[fold].commands` and `cached_eval`; see [Build cache](#build-cache). |
 
 A name is a command on the search path when the first directory of `path` that lists it holds it as a program zsh can run. That is what `$commands[name]` gives in a shell that has run nothing by that name, and what zsh runs. Where the two would differ the lookup is left to zsh: the entry is a directory, a file without an execute bit, or a name spelled in another case; the directory's name is not absolute or has a `.` or `..` part; `unhash`, `hash name=value` or an assignment to `commands` came before; or `hash_list_all` is not known to be on.
+
+A lookup the build answers does not reach zsh's command table. zsh fills that table by reading every directory of `path` the first time it is asked for a name it does not hold, so a start where the build answered every lookup leaves it empty: `hash` with no arguments lists nothing, and `unhash name` finds nothing, until `$commands`, completion, or a command that runs fills it. `$commands[name]`, `whence` and what a command name runs are the same either way.
 
 A command installed, a directory made, or a file added to a globbed directory after the build is not in the bundle. Run `dot-zsh` again; `dot-zsh verify` warns `<bundle>: stale` for a bundle a build would rewrite.
 

@@ -14,6 +14,7 @@ for file in $CONF/parts/*.zsh; do
   source $file
 done
 (( $+commands[tool] )) && tool_found=1
+tool_path=${commands[tool]:A}
 [[ -d $CONF/dir ]] && has_dir=1
 eval \"$(tool init)\"
 greet() { print -r -- hello }
