@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use super::completions::Completions;
 use super::constants::Constants;
 use super::defer::Queued;
+use super::exits::Exit;
 use super::ledger::{self, Ledger};
 use super::regenerate::Generated;
 use crate::diag::{self, Declined, Diagnostics, Redefinition, Undeferred, Unexpanded};
@@ -14,7 +15,7 @@ use crate::syntax::Word;
 pub(super) struct Progress {
     pub state: State,
     pub ledger: Ledger,
-    pub exits: Vec<Vec<State>>,
+    pub exits: Vec<Vec<Exit>>,
     pub alias_bodies: BTreeMap<String, Vec<Vec<Word>>>,
     pub origins: BTreeMap<String, String>,
     pub completions: Completions,
@@ -200,13 +201,16 @@ pub(super) struct Sticky {
     pub in_place: BTreeMap<(PathBuf, bool), Kept>,
     pub trims: BTreeMap<PathBuf, Trim>,
     pub recompile: bool,
+    pub table_shown: bool,
     pub dumps: BTreeSet<crate::emit::compdump::Place>,
 }
 
 impl Sticky {
-    // how many places the passes so far gave a reason to compile the target again
+    // how many reasons the passes so far gave to compile the target again: each is recorded
+    // once, a place by its name and the command table shown by its flag
     pub(super) fn recorded(&self) -> usize {
-        self.in_place.len() + self.trims.len() + self.regenerated.len()
+        let places = self.in_place.len() + self.trims.len() + self.regenerated.len();
+        places + usize::from(self.table_shown)
     }
 }
 

@@ -20,17 +20,14 @@ add_path() {
 }
 cached_eval() {
   () {
-    local cache=$1 bin=${commands[$2]:-$2} partial=$1.$$
+    local cache=$1 bin=$2 output
     shift
+    [[ $bin == */* ]] || bin=${commands[$bin]-}
     [[ -f $bin && -x $bin ]] || return
     [[ -f $cache && ! $bin -nt $cache ]] && return
+    output=$("$@" 2>/dev/null </dev/null) || return
     [[ -d ${cache:h} ]] || command mkdir -p -- "${cache:h}" || return
-    {
-      "$@" >|"$partial" 2>/dev/null </dev/null || { (($? < 128)) && : >|"$partial" } &&
-        command mv -f -- "$partial" "$cache"
-    } always {
-      [[ -e $partial ]] && command rm -f -- "$partial"
-    }
+    print -r -- "$output" >|"$cache.$$" && command mv -f -- "$cache.$$" "$cache"
   } "${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/eval/$1.zsh" "${@:2}" || return 0
   source "${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/eval/$1.zsh" "${@:2}"
 }
@@ -1015,22 +1012,32 @@ fn a_name_zsh_lists_but_would_not_run_is_left_to_zsh() {
         "path+=(\"$HOME/more\" \"$HOME/bin/../other\")\n",
     )
     .unwrap();
-    fs::write(root.path().join("zsh/parts/50-listed.zsh"), LISTED).unwrap();
-    let built = build(root.path(), &[]);
-    assert!(built.success(), "{built:?}");
+    let part = root.path().join("zsh/parts/50-listed.zsh");
+    let (listed, _) = LISTED.split_once("look() {").unwrap();
+    fs::write(&part, listed).unwrap();
+    assert!(build(root.path(), &[]).success());
     let bundle = bundle_text(root.path());
     for kept in [
         "has_cmd plain && plain=1\n",
         "(( $+commands[folder] )) && folder=1\n",
         "has_cmd behind && behind=1\n",
         "has_cmd dotted && dotted=1\n",
+    ] {
+        assert!(bundle.contains(kept), "{kept}: {bundle}");
+    }
+    assert!(bundle.contains("\nfound=1\n"), "{bundle}");
+    fs::write(&part, LISTED).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    for kept in [
+        "has_cmd probe && found=1\n",
         "has_cmd tool && unhashed=1\n",
         "has_cmd made && made=1\n",
         "has_cmd probe && unscanned=1\n",
     ] {
         assert!(bundle.contains(kept), "{kept}: {bundle}");
     }
-    assert!(bundle.contains("\nfound=1\n"), "{bundle}");
     let report = same(
         root.path(),
         r#"print -r -- "plain=$plain folder=$folder behind=$behind dotted=${dotted-no} miscased=${miscased-no} found=$found unhashed=${unhashed-no} made=$made unscanned=${unscanned-no}""#,
@@ -1084,15 +1091,15 @@ fn reads_of_the_command_table_a_statement_makes_first_are_answered_by_the_build(
     let (probe, tool) = (root.path().join("bin/probe"), root.path().join("bin/tool"));
     let (probe, tool) = (probe.display(), tool.display());
     let answered = [
-        format!("  local resolved=\"${{${{:-{probe}}}:+${{${{:-{probe}}}:A}}}}\"\n"),
+        format!("  local resolved=\"${{${{:-\"{probe}\"}}:+${{${{:-\"{probe}\"}}:A}}}}\"\n"),
         "[[ -x \"${${:-}:A}\" ]] && compose=old || compose=new\n".to_string(),
-        format!("whole=${{:-{probe}}} counted=${{:-1}}${{:-0}}\n"),
+        format!("whole=${{:-\"{probe}\"}} counted=${{:-1}}${{:-0}}\n"),
         "empty=(a ${:-} \"${:-}\" b)\n".to_string(),
-        format!("\nexport EDITOR=${{:-{probe}}}\n"),
-        format!("or_else=${{${{:-}}:-none}} named=${{${{:-{tool}}}:t}}\n"),
-        format!("  inside=${{${{:-{tool}}}:h:t}}\n"),
+        format!("\nexport EDITOR=${{:-\"{probe}\"}}\n"),
+        format!("or_else=${{${{:-}}:-none}} named=${{${{:-\"{tool}\"}}:t}}\n"),
+        format!("  inside=${{${{:-\"{tool}\"}}:h:t}}\n"),
         "strict=${${:-}:-none}\nstrict_count=${:-0}\n".to_string(),
-        format!(": \"${{:-{tool}}}\"\n"),
+        format!(": \"${{:-\"{tool}\"}}\"\n"),
     ];
     for line in &answered {
         assert!(bundle.contains(line.as_str()), "{line}: {bundle}");
@@ -1160,9 +1167,11 @@ fn an_anonymous_function_in_front_of_a_chain_has_its_lines_compiled() {
     let named = root.path().join("zsh/parts/51-named.zsh");
     let named = named.display();
     let compiled = [
-        format!("  local resolved=\"${{${{:-{probe}}}:+${{${{:-{probe}}}:A}}}}\"\n"),
+        format!("  local resolved=\"${{${{:-\"{probe}\"}}:+${{${{:-\"{probe}\"}}:A}}}}\"\n"),
         format!("}} || behind={tool} || never=1\n"),
-        format!("  typeset -g own=$1 inner=${{:-{tool}}}\n}} \"$commands[tool]\" && argued=1\n"),
+        format!(
+            "  typeset -g own=$1 inner=${{:-\"{tool}\"}}\n}} \"$commands[tool]\" && argued=1\n"
+        ),
         "} && moved=${commands[tool]:-none}\n".to_string(),
         "  typeset -g piped=$commands[tool]\n".to_string(),
         "  typeset -g second=$commands[tool]\n".to_string(),
@@ -1293,6 +1302,8 @@ const UNDECIDED_GUARDS: &[&str] = &[
     "[ -n $UNKNOWN ] || return 1\ndir=$HOME/a\n",
     "emulate sh\n[[ \"$(emulate)\" = zsh ]] || return 1\ndir=$HOME/a\n",
     "guard() { [[ \"$(emulate)\" = zsh ]] || return 1; dir=$HOME/a }\nguard\n",
+    "trap 'ZSH_VERSION=' USR1\n[[ -n $UNKNOWN ]] && kill -USR1 $$\n[[ -n $ZSH_VERSION ]] || return 1\ndir=$HOME/a\n",
+    "TRAPUSR1() { ZSH_VERSION= }\n[[ -n $UNKNOWN ]] && kill -USR1 $$\n[[ -n $ZSH_VERSION ]] || return 1\ndir=$HOME/a\n",
 ];
 
 #[test]
@@ -1318,6 +1329,27 @@ fn a_test_of_zshs_own_version_or_mode_is_decided_until_code_may_change_them() {
             let bundle = shell(root.path(), true, report, &extra);
             assert_eq!(bundle.stdout, sources.stdout, "{guarded} {unknown}");
         }
+    }
+}
+
+#[test]
+fn a_function_named_for_a_trap_is_a_trap() {
+    let root = fixture();
+    let part = "TRAPDEBUG() { [[ -n $UNKNOWN ]] && ZSH_VERSION= }\n[[ -n $ZSH_VERSION ]] || return 1\ndir=$HOME/a\n";
+    later_choice(root.path(), part);
+    let built = build(root.path(), &[]);
+    let place = root.path().join("zsh/parts/50-guarded.zsh");
+    assert!(
+        built.stderr.contains(&format!(
+            "{}:1: TRAPDEBUG: runs code at points it does not know; nothing known after it\n",
+            place.display()
+        )),
+        "{built:?}"
+    );
+    let report = r#"unfunction TRAPDEBUG; print -r -- "$which""#;
+    for unknown in ["", "set"] {
+        let run = |bundle| shell(root.path(), bundle, report, &[("UNKNOWN", unknown)]).stdout;
+        assert_eq!(run(true), run(false), "{unknown}");
     }
 }
 
@@ -2582,6 +2614,228 @@ fn a_name_that_may_be_a_function_is_reported_with_the_statement_that_left_it_so(
     );
 }
 
+#[test]
+fn the_arguments_of_an_anonymous_function_are_its_positional_parameters() {
+    let root = fixture();
+    for name in ["one", "two"] {
+        let dir = root.path().join("plug").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("load.zsh"), format!("{name}=loaded\n")).unwrap();
+    }
+    fs::write(
+        root.path().join("zsh/parts/50-plug.zsh"),
+        "() {\n  source $1/$2/load.zsh\n  count=$#\n} $HOME/plug one\n() {\n  shift\n  source $1/load.zsh\n} skipped $HOME/plug/two\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let part = root.path().join("zsh/parts/50-plug.zsh");
+    assert_eq!(
+        built.stderr,
+        format!(
+            "dot-zsh: {}:7: source: 1 unknown; nothing known after it\n",
+            part.display()
+        )
+    );
+    let bundle = bundle_text(root.path());
+    assert!(
+        bundle.contains("() {\n{\none=loaded\n}")
+            && bundle.contains("  count=$#\n} $HOME/plug one\n")
+            && bundle.contains("  shift\n  source $1/load.zsh\n"),
+        "{bundle}"
+    );
+    assert_eq!(
+        same(root.path(), "print -r -- $one $two $count"),
+        "loaded loaded 2\n"
+    );
+}
+
+#[test]
+fn a_loop_the_build_counts_through_reports_no_knowledge_lost_in_its_text() {
+    let root = fixture();
+    for (name, next) in [("one", "two"), ("two", "one")] {
+        let dir = root.path().join("plug").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("load.zsh"),
+            format!("{name}=loaded\nnext={next}\n"),
+        )
+        .unwrap();
+    }
+    let part = root.path().join("zsh/parts/50-plug.zsh");
+    let counted = "for file in $HOME/plug/*/load.zsh; do\n  [[ -r $file ]] && source $file\ndone\nsource $HOME/plug/$next/load.zsh\n";
+    fs::write(&part, counted).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(
+        bundle.contains("  [[ -r $file ]] && source $file\n") && !bundle.contains("plug/$next"),
+        "{bundle}"
+    );
+    assert_eq!(
+        same(root.path(), "print -r -- $one $two $next"),
+        "loaded loaded two\n"
+    );
+
+    fs::write(
+        &part,
+        counted.replace("done\n", "  source $ELSEWHERE/load.zsh\ndone\n"),
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert_eq!(
+        built.stderr,
+        format!(
+            "dot-zsh: {}:3: source: ELSEWHERE unknown; nothing known after it\n",
+            part.display()
+        )
+    );
+}
+
+#[test]
+fn a_loop_over_directories_keeps_the_slash_zsh_ends_each_with() {
+    let root = fixture();
+    for name in ["one", "two"] {
+        let dir = root.path().join("plug").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{name}-load.zsh")), format!("{name}=$0\n")).unwrap();
+    }
+    fs::write(
+        root.path().join("zsh/parts/50-plug.zsh"),
+        "() {\n  local dir\n  for dir in $HOME/plug/*/; do\n    source $dir${dir:t}-load.zsh\n    seen+=($dir)\n  done\n}\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let plug = root.path().join("plug");
+    let bundle = bundle_text(root.path());
+    assert!(
+        bundle.contains(&format!("dir={}/one/\n", plug.display()))
+            && !bundle.contains("source $dir"),
+        "{bundle}"
+    );
+    assert_eq!(
+        same(root.path(), "print -rl -- $one $two $seen"),
+        format!(
+            "{0}/one/one-load.zsh\n{0}/two/two-load.zsh\n{0}/one/\n{0}/two/\n",
+            plug.display()
+        )
+    );
+}
+
+const LISTINGS: &str = r#"alias one='echo 1' two="it's"
+alias -g G='| cat'
+binding=$(bindkey '^I')
+typeset saved="$(builtin alias -Lm '[^+]*')"
+key() {
+  typeset -g REPLY="${${$(builtin bindkey '^I')##* }:-none}"
+}
+tab() {
+  REPLY=$(bindkey '^I')
+}
+names() {
+  REPLY=$(alias -L)
+}
+gone() {
+  REPLY=$(alias gone)
+  REPLY+=$?
+}
+kept() {
+  typeset -g REPLY="$(zle -la)" split=($(alias -L)) left="$(alias $1)" bound="$(bindkey -e)"
+}
+"#;
+
+#[test]
+fn a_substitution_that_only_lists_runs_in_the_shell_that_asks() {
+    let root = fixture();
+    fs::write(root.path().join("zsh/parts/50-listings.zsh"), LISTINGS).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    for made in [
+        "binding=${${:-\"$((_dot_zsh_listed(bindkey '^I')))\"}:+\"${_dot_zsh_listing-$(bindkey '^I')}\"}${_dot_zsh_listed_failed:+$( (( 0 )) )}\n",
+        "typeset saved=\"${${:-$((_dot_zsh_listed(builtin alias -Lm '[^+]*')))}:+${_dot_zsh_listing-$(builtin alias -Lm '[^+]*')}}\"\n",
+        "REPLY=\"${${${${:-$((_dot_zsh_listed(builtin bindkey '^I')))}:+${_dot_zsh_listing-$(builtin bindkey '^I')}}##* }:-none}\"\n",
+        "REPLY=\"${${:-$((_dot_zsh_listed(zle -la)))}:+${_dot_zsh_listing-$(zle -la)}}\" split=($(alias -L)) left=\"$(alias $1)\" bound=\"$(bindkey -e)\"\n",
+    ] {
+        assert!(bundle.contains(made), "{made}\n{bundle}");
+    }
+    let all = "print -r -- \"$binding|$saved\"; for f in key tab names gone 'kept one'; do ${=f}; print -r -- \"$f: $REPLY\"; done; print -r -- \"$#split $left\"";
+    let unloaded = same(
+        root.path(),
+        &format!("{all}; zmodload -e zsh/zle; print zle=$?"),
+    );
+    assert!(
+        unloaded.starts_with("\"^I\" expand-or-complete|alias -g G='| cat'\nalias one='echo 1'\n")
+            && unloaded.contains("\ngone: 1\n")
+            && unloaded.ends_with(" one='echo 1'\nzle=1\n"),
+        "{unloaded}"
+    );
+    let loaded = same(root.path(), &format!("zmodload zsh/zle; {all}"));
+    assert!(loaded.contains("\nkey: expand-or-complete\n"), "{loaded}");
+
+    let asked = |script: &str| shell(root.path(), true, script, &[]).stdout;
+    let where_it_ran = "; print -r -- \"$REPLY ${+_dot_zsh_listing}\"";
+    assert_eq!(asked(&format!("gone{where_it_ran}")), "1 1\n");
+    let options = "setopt ksh_arrays sh_word_split no_unset err_return glob_subst rc_quotes";
+    let listed = same(
+        root.path(),
+        &format!("{options}; names; print -r -- \"$REPLY\""),
+    );
+    assert!(listed.starts_with("alias -g G='| cat'\n"), "{listed}");
+    assert_eq!(
+        asked(&format!("{options}; names; print ${{+_dot_zsh_listing}}")),
+        "1\n"
+    );
+    assert_eq!(
+        asked(&format!("zmodload zsh/zle; tab{where_it_ran}")),
+        "\"^I\" expand-or-complete 1\n"
+    );
+    for (otherwise, printed) in [
+        ("tab", "\"^I\" expand-or-complete 0\n"),
+        (
+            "zmodload zsh/zle; bindkey() { print wrapped; builtin bindkey \"$@\" }; tab",
+            "wrapped\n\"^I\" expand-or-complete 0\n",
+        ),
+        (
+            "alias -g -- -L=-m; names; REPLY=${REPLY%%$'\\n'*}",
+            "-L=-m 0\n",
+        ),
+        ("alias alias='print -r -- aliased;'; names", "aliased 0\n"),
+        ("disable alias; names 2>/dev/null", " 0\n"),
+        (
+            "TMPPREFIX=/nonexistent/zsh; names; REPLY=${REPLY%%$'\\n'*}",
+            "alias -g G='| cat' 0\n",
+        ),
+    ] {
+        assert_eq!(
+            same(root.path(), &format!("{otherwise}{where_it_ran}")),
+            printed
+        );
+    }
+}
+
+#[test]
+fn a_statement_zsh_reads_when_it_runs_keeps_its_listing_as_written() {
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/50-listings.zsh"),
+        "[[ -n $UNKNOWN ]] && alias wc='wc -c'\ncount() {\n  REPLY=\"$(alias -L)\"\n  wc -l <<<\"$REPLY\"\n}\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(
+        bundle.contains("\\builtin eval '{ count() {\n  REPLY=\"$(alias -L)\"\n"),
+        "{bundle}"
+    );
+    for unknown in ["", "1"] {
+        let run = |bundle| shell(root.path(), bundle, "count", &[("UNKNOWN", unknown)]).stdout;
+        assert_eq!(run(true), run(false));
+    }
+}
+
 fn completer(root: &Path, name: &str) {
     let body = format!("#!/bin/sh\nprintf '{name}_completion() {{ print -r -- {name} }}\\n'\n");
     executable(&root.join("tools").join(name), &body);
@@ -2624,7 +2878,7 @@ fn a_cached_command_looked_up_on_an_unknown_path_is_named_with_its_reason() {
     let root = fixture();
     fs::write(
         root.path().join("zsh/parts/35-path.zsh"),
-        "[[ -n $MAYBE ]] && path+=($HOME/other)\n",
+        "[[ -n $MAYBE ]] && path=(${path:#$HOME/bin})\n",
     )
     .unwrap();
     let built = build(root.path(), &[]);
@@ -2662,9 +2916,332 @@ fn a_test_of_where_a_directory_is_on_the_search_path_keeps_the_path_known() {
     let bundle = bundle_text(root.path());
     assert!(!bundle.contains("\ncached_eval "), "{bundle}");
     assert!(bundle.contains("tool_completion() {"), "{bundle}");
+    assert!(bundle.contains(SEARCHED), "{bundle}");
     let report = same(root.path(), r#"print -r -- "$path[1] $(tool_completion)""#);
     let sbin = root.path().join("sbin");
     assert_eq!(report, format!("{} completed\n", sbin.display()));
+
+    fs::create_dir_all(&sbin).unwrap();
+    executable(&sbin.join("tool"), TOOL);
+    let built = build(root.path(), &[]);
+    let place = root.path().join("zsh/parts/40-cached.zsh");
+    assert_eq!(
+        built.stderr,
+        format!(
+            "dot-zsh: {}:1: cached_eval: PATH unknown; nothing known after it\n",
+            place.display()
+        )
+    );
+}
+
+#[test]
+fn a_chain_sent_to_the_background_runs_all_but_its_last_command_in_the_shell() {
+    let root = fixture();
+    fs::create_dir_all(root.path().join("late")).unwrap();
+    executable(&root.path().join("late/after"), PROBE);
+    fs::write(
+        root.path().join("zsh/parts/50-chain.zsh"),
+        "[[ -n $HOME ]] && path+=($HOME/late) && sleep 0 &!\nhas_cmd after && found=1\nfirst=set && : &!\n[[ -n $first ]] && second=1\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    assert!(bundle_text(root.path()).contains("\nfound=1\n"));
+    assert_eq!(same(root.path(), "print -r -- $found $second"), "1 1\n");
+}
+
+#[test]
+fn a_loop_of_cached_commands_is_written_out_until_code_the_build_cannot_read_has_run() {
+    let unread = "#!/bin/sh\nprintf 'read -r fn <<<true\\n\"$fn\"\\nunread=1\\n'\n";
+    let report = r#"print -r -- "$(plain_completion) ${tool:t} ${unread-unset} ${after-unset}""#;
+    for (name, written_out) in [("zeta", true), ("alpha", false)] {
+        let root = fixture();
+        fs::create_dir_all(root.path().join("tools")).unwrap();
+        completer(root.path(), "plain");
+        executable(&root.path().join("tools").join(name), unread);
+        fs::write(
+            root.path().join("zsh/parts/50-loop.zsh"),
+            "for tool in $HOME/tools/*(N); do\n  cached_eval \"${tool:t}-completion\" \"$tool\" --completions zsh\ndone\nafter=1\n",
+        )
+        .unwrap();
+        assert!(build(root.path(), &[]).success());
+        let bundle = bundle_text(root.path());
+        assert_eq!(!bundle.contains("for tool in"), written_out, "{bundle}");
+        assert_eq!(bundle.contains("plain_completion() {"), written_out);
+        let last = if written_out { "zeta" } else { "plain" };
+        assert_eq!(same(root.path(), report), format!("plain {last} 1 1\n"));
+    }
+}
+
+#[test]
+fn a_loop_whose_body_leaves_it_by_a_word_it_computes_is_not_unrolled() {
+    let root = fixture();
+    fs::create_dir_all(root.path().join("zsh/loop")).unwrap();
+    for name in ["one", "two"] {
+        let file = root.path().join(format!("zsh/loop/{name}.zsh"));
+        fs::write(file, format!("looped+=({name})\n")).unwrap();
+    }
+    fs::write(
+        root.path().join("zsh/parts/50-loop.zsh"),
+        "leave=break\nfor file in $CONF/loop/one.zsh $CONF/loop/two.zsh; do\n  source $file\n  $leave\ndone\nafter_loop=1\n",
+    )
+    .unwrap();
+    assert!(build(root.path(), &[]).success());
+    assert!(bundle_text(root.path()).contains("\nfor file in $CONF/loop/one.zsh"));
+    let report = r#"print -r -- "looped=$looped after=${after_loop-unset}""#;
+    assert_eq!(same(root.path(), report), "looped=one after=1\n");
+}
+
+#[test]
+fn an_option_whose_name_begins_with_no_is_known_by_that_name() {
+    let report = r#"print -r -- "$which""#;
+    for switched in [
+        "setopt no_nomatch\noptions[nomatch]=on\n",
+        "unsetopt nomatch\noptions[nomatch]=on\n",
+        "setopt nonomatch\nsetopt nomatch\n",
+    ] {
+        let root = fixture();
+        later_choice(
+            root.path(),
+            &format!("{switched}: $HOME/nonexistent/*\ndir=$HOME/a\n"),
+        );
+        assert!(build(root.path(), &[]).success());
+        let sources = shell(root.path(), false, report, &[]);
+        let bundle = shell(root.path(), true, report, &[]);
+        assert_eq!(sources.stdout, "b\n", "{switched}: {sources:?}");
+        assert_eq!(bundle.stdout, sources.stdout, "{switched}");
+    }
+}
+
+#[test]
+fn a_file_that_asks_for_its_frames_or_line_stays_a_source() {
+    for (asks, report) in [
+        ("top=${funcstack[1]:t}\n", "print -r -- $top"),
+        (
+            "\nline=$LINENO\nwhere=${funcsourcetrace[1]##*/}\n",
+            "print -r -- $line $where",
+        ),
+        ("print x*(\nafter=1\n", "print -r -- ${after-unset}"),
+        (
+            "if false; then seen=then; else () { seen=anon }; seen+=after; fi\n",
+            "print -r -- $seen",
+        ),
+    ] {
+        let root = fixture();
+        let part = root.path().join("zsh/parts/50-asks.zsh");
+        fs::write(&part, asks).unwrap();
+        let built = build(root.path(), &[]);
+        assert!(built.success(), "{built:?}");
+        assert!(
+            built
+                .stderr
+                .starts_with(&format!("dot-zsh: {}: a", part.display()))
+                && built.stderr.contains("; left to runtime\n"),
+            "{built:?}"
+        );
+        let bundle = bundle_text(root.path());
+        assert!(
+            !bundle.contains(asks.trim_start().lines().next().unwrap()),
+            "{bundle}"
+        );
+        let sources = shell(root.path(), false, report, &[]);
+        assert_eq!(
+            shell(root.path(), true, report, &[]).stdout,
+            sources.stdout,
+            "{asks}"
+        );
+    }
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/50-asks.zsh"),
+        "asked() { depth=$#funcstack line=$LINENO }\nif [ \"$funcstack[1]\" = \"_asked\" ]; then called=1; fi\nasked\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    assert!(bundle_text(root.path()).contains("\nasked() { depth=$#funcstack line=$LINENO }\n"));
+}
+
+#[test]
+fn a_command_a_function_alias_or_builtin_may_shadow_is_left_to_the_shell() {
+    let report = r#"print -r -- "$folded $(tool_completion 2>/dev/null)""#;
+    for (shadow, expected) in [
+        (
+            "probe() { print -r -- from-function }\n",
+            "from-function completed\n",
+        ),
+        (
+            "alias probe='print -r -- from-alias'\n",
+            "from-alias --value completed\n",
+        ),
+        (
+            "tool() { print -r -- 'tool_completion() { print -r -- wrapped }' }\n",
+            "folded value wrapped\n",
+        ),
+    ] {
+        let root = fixture();
+        fs::write(root.path().join("zsh/parts/25-shadow.zsh"), shadow).unwrap();
+        let built = build(root.path(), &[]);
+        assert!(built.success(), "{built:?}");
+        assert_eq!(same(root.path(), report), expected, "{shadow}");
+    }
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/50-builtin.zsh"),
+        "cached_eval said echo 'said=builtin'\n",
+    )
+    .unwrap();
+    assert!(build(root.path(), &[]).success());
+    let bundle = bundle_text(root.path());
+    assert!(
+        bundle.contains("\ncached_eval said echo 'said=builtin'\n"),
+        "{bundle}"
+    );
+    assert_eq!(same(root.path(), "print -r -- $said"), "builtin\n");
+}
+
+#[test]
+fn a_module_load_stays_in_front_of_the_file_the_build_compiled_behind_it() {
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/loaded.zsh"),
+        "loaded=$modules[zsh/datetime]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("zsh/parts/50-modules.zsh"),
+        "zmodload zsh/datetime && source $CONF/loaded.zsh\nzmodload -e zsh/datetime && tested=1\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(bundle.contains("zmodload zsh/datetime && {\n"), "{bundle}");
+    assert!(!bundle.contains("source $CONF/loaded.zsh"), "{bundle}");
+    assert_eq!(
+        same(root.path(), "print -r -- $loaded $tested"),
+        "loaded 1\n"
+    );
+}
+
+#[test]
+fn code_that_shows_the_command_table_has_every_lookup_left_to_zsh() {
+    let report = r#"print -r -- "$seen|$found|${first:t}|${second-unset}""#;
+    for (shown, expected) in [
+        (
+            "has_cmd probe && seen=${commands[probe]:t}\nsetopt no_hash_list_all\ncheck() { (( $+commands[tool] )) && found=yes || found=no }\ncheck\n",
+            "probe|yes||unset\n",
+        ),
+        (
+            "first=$commands[probe]\nunhash probe\nsecond=$commands[probe]\n",
+            "||probe|\n",
+        ),
+        (
+            "first=$commands[probe]\nhash probe=/nonexistent/probe\nsecond=${commands[probe]:h:t}\n",
+            "||probe|nonexistent\n",
+        ),
+    ] {
+        let root = fixture();
+        fs::write(root.path().join("zsh/parts/50-table.zsh"), shown).unwrap();
+        let built = build(root.path(), &[]);
+        assert!(built.success(), "{built:?}");
+        let bundle = bundle_text(root.path());
+        assert!(bundle.contains(shown.lines().next().unwrap()), "{bundle}");
+        assert!(
+            bundle.contains("\n: ${+commands[:]}\n")
+                && bundle.contains("has_cmd probe && has_probe=yes"),
+            "{bundle}"
+        );
+        assert_eq!(same(root.path(), report), expected, "{shown}");
+    }
+}
+
+// Each printable character but the four a double-quoted word reads otherwise,
+// a few multibyte ones and a space, in a literal the way the build nests one:
+// under every modifier chain and test it leaves around it, in every place a
+// word stands, against a parameter that holds the same text.
+const NESTED: &str = r#"emulate -R zsh
+typeset -a chars ops differ
+for code in {33..126}; do chars+=("${(#)code}"); done
+chars+=(é ø 日 ' ')
+ops=(:A :a :P :h :t :r :e :l :u :A:h :h:A :A:h:h :P:h :a:t :t:r :h:h :A:t:r :-other :+other '')
+for c in $chars; do
+  [[ $c == (\"|\$|\`|\\) ]] && continue
+  v="/tmp/dz${c}x/t${c}l.e${c}t"
+  for op in $ops; do
+    [[ -n $op ]] && { word="\${\${:-\"$v\"}$op}"; held="\${v$op}" } || { word="\${:-\"$v\"}"; held='$v' }
+    for code in 'set -- WORD; out="$#:$*"' 'out="WORD"' 's=WORD; out=$s' 'x=(a WORD b); out="$#x:$x[2]"' \
+      '[[ WORD == /tmp/* ]] && out=yes || out=no; [[ -n WORD ]] && out+=set' 'export DZX=WORD; out=$DZX' \
+      'typeset y=WORD; out=$y'; do
+      out=refused; eval "${code//WORD/$word}" 2>/dev/null; got=$out
+      out=refused; eval "${code//WORD/$held}" 2>/dev/null
+      [[ $got == "$out" && $out != refused ]] || differ+=("$c$op in $code")
+    done
+  done
+done
+print -rl -- $#chars $differ
+"#;
+
+#[test]
+fn a_literal_nested_in_an_expansion_reads_as_the_text_it_holds() {
+    let ran = Bin::new("zsh").args(["-fc", NESTED]).run();
+    assert_eq!(ran.stdout, "98\n", "{ran:?}");
+
+    let root = fixture();
+    let odd = root.path().join("a-b+c@d,e.f_g");
+    fs::create_dir_all(&odd).unwrap();
+    executable(&odd.join("o-d+d@t,o.o_l"), PROBE);
+    fs::write(
+        odd.join("where:it-is.zsh"),
+        "here=${${(%):-%x}:A:h} file=\"${${(%):-%x}:t:r}\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("zsh/parts/50-odd.zsh"),
+        "path=($HOME/a-b+c@d,e.f_g $path)\nreal=${commands[o-d+d@t,o.o_l]:A} home=${commands[o-d+d@t,o.o_l]:A:h:t}\n[[ -x ${commands[o-d+d@t,o.o_l]:P} ]] && runs=yes\nlist=(${commands[o-d+d@t,o.o_l]:t} \"${commands[o-d+d@t,o.o_l]:h:t}\")\nsource $HOME/a-b+c@d,e.f_g/where:it-is.zsh\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(
+        !bundle.contains("$commands[o-d") && !bundle.contains("%x}:A"),
+        "{bundle}"
+    );
+    let report = same(
+        root.path(),
+        r#"print -r -- "${real:t} $home $runs $list ${here:t} $file""#,
+    );
+    assert_eq!(
+        report,
+        "o-d+d@t,o.o_l a-b+c@d,e.f_g yes o-d+d@t,o.o_l a-b+c@d,e.f_g a-b+c@d,e.f_g where:it-is\n"
+    );
+}
+
+#[test]
+fn the_path_of_a_command_is_written_only_from_a_directory_the_config_put_ahead() {
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/50-reads.zsh"),
+        "ahead=$commands[probe] started=$commands[ls] counted=$+commands[ls]\npath+=($HOME/late)\nlate=$commands[after] early=$commands[probe]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.path().join("late")).unwrap();
+    executable(&root.path().join("late/after"), PROBE);
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let probe = root.path().join("bin/probe");
+    let bundle = bundle_text(root.path());
+    let written = format!(
+        "ahead=${{:-\"{0}\"}} started=$commands[ls] counted=${{:-1}}\npath+=($HOME/late)\nlate=$commands[after] early=${{:-\"{0}\"}}\n",
+        probe.display()
+    );
+    assert!(bundle.contains(&written), "{bundle}");
+    let report = r#"print -r -- "$ahead $started $late $early""#;
+    for start in ["/bin", "/usr/bin:/bin"] {
+        let run = |bundle| shell(root.path(), bundle, report, &[("PATH", start)]).stdout;
+        assert_eq!(run(true), run(false), "{start}");
+    }
 }
 
 #[test]
@@ -2990,6 +3567,44 @@ fn a_file_that_asks_how_it_is_being_run_is_answered_as_a_sourced_file() {
     let bundle = shell(root.path(), true, report, &[]);
     assert_eq!(sources.stdout, "sourced=yes\n", "{sources:?}");
     assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+}
+
+#[test]
+fn a_proxy_variable_the_environment_may_hold_is_not_taken_as_unset() {
+    let report = r#"print -r -- "$which""#;
+    for name in ["http_proxy", "https_proxy", "no_proxy"] {
+        let root = fixture();
+        later_choice(
+            root.path(),
+            &format!("if [[ -n ${name} ]]; then\n  dir=$HOME/a\nfi\n"),
+        );
+        assert!(build(root.path(), &[]).success(), "{name}");
+        for (value, which) in [("http://proxy.example:3128", "a\n"), ("", "b\n")] {
+            let sources = shell(root.path(), false, report, &[(name, value)]);
+            let bundle = shell(root.path(), true, report, &[(name, value)]);
+            assert_eq!(sources.stdout, which, "{name}: {sources:?}");
+            assert_eq!(bundle.stdout, sources.stdout, "{name}: {bundle:?}");
+        }
+    }
+}
+
+#[test]
+fn a_return_behind_noglob_or_time_and_a_local_made_with_plus_g_are_followed() {
+    let report = r#"print -r -- "$which""#;
+    for guarded in [
+        "choose() { noglob return; dir=$HOME/a }\nchoose\n",
+        "choose() { time return; dir=$HOME/a }\nchoose\n",
+        "choose() { for pass in 1; do noglob break; dir=$HOME/a; done }\nchoose\n",
+        "choose() { typeset +g dir=$HOME/a }\nchoose\n",
+    ] {
+        let root = fixture();
+        later_choice(root.path(), guarded);
+        assert!(build(root.path(), &[]).success(), "{guarded}");
+        let sources = shell(root.path(), false, report, &[]);
+        let bundle = shell(root.path(), true, report, &[]);
+        assert_eq!(sources.stdout, "b\n", "{guarded}: {sources:?}");
+        assert_eq!(bundle.stdout, sources.stdout, "{guarded}: {bundle:?}");
+    }
 }
 
 #[test]

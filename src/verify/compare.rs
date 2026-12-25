@@ -9,7 +9,7 @@ use glob::Pattern;
 use serde::Serialize;
 use similar::{Algorithm, DiffTag, capture_diff_slices};
 
-use crate::compile::{RESUME, eval_statement};
+use crate::compile::{RESUME, eval_statement, unlisted};
 use crate::diag::DumpIncomplete;
 use crate::integrations::substitutes;
 use crate::syntax::scan::{self, Substitution};
@@ -498,7 +498,7 @@ fn unquoted(body: &str) -> String {
 }
 
 fn unwrap_natives(body: &str) -> String {
-    let mut body = body.to_string();
+    let mut body = unlisted(body);
     for substitute in substitutes::substitutes() {
         let wrapped = (substitute.expansion)("\0");
         let Some((head, tail)) = wrapped.split_once('\0') else {

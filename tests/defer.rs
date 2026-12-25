@@ -1730,9 +1730,8 @@ fn a_unit_that_can_tell_it_was_queued_stays_in_place() {
         ("argv=(a b)\n", "sets the positional parameters"),
         ("shift\n", "sets the positional parameters"),
         ("TRAPEXIT() { : }\n", "TRAPEXIT"),
-        ("late_ctx=$ZSH_EVAL_CONTEXT\n", "reads ZSH_EVAL_CONTEXT"),
-        ("late_stack=$funcstack\n", "reads funcstack"),
-        ("late_line=$LINENO\n", "reads LINENO"),
+        ("late_buf=$BUFFER\n", "reads BUFFER"),
+        ("late_left=$#_defer_queue\n", "reads _defer_queue"),
         ("zle && late_zle=1\n", "reads zle"),
         ("late_flags=$-\n", "reads option monitor"),
         ("late_at=${(%):-%i}\n", "reads %i"),
@@ -1747,6 +1746,19 @@ fn a_unit_that_can_tell_it_was_queued_stays_in_place() {
         let notes = notes(root.path());
         let note = format!("zsh/late.zsh: {reason}; not deferred\n");
         assert!(notes.contains(&note), "{unit}: {notes}");
+    }
+    for unit in [
+        "late_ctx=$ZSH_EVAL_CONTEXT\n",
+        "late_stack=$funcstack\n",
+        "late_line=$LINENO\n",
+    ] {
+        let root = fixture();
+        append(&root.path().join("zsh/late.zsh"), unit);
+        let built = build(root.path());
+        let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+        let sourced = bundle.contains("\nsource \"$CONF/late.zsh\"\n");
+        assert!(built.success() && sourced, "{unit}: {built:?}\n{bundle}");
+        assert!(!bundle.contains("defer 'source"), "{unit}: {bundle}");
     }
     let root = fixture();
     let rc = root.path().join("zsh/rc.zsh");

@@ -2,7 +2,7 @@ use std::ops::{Range, RangeInclusive};
 
 use crate::syntax::{ArmEnd, Case, Command, If, List, Logic, Program, Sublist};
 
-use super::truth::Decide;
+use super::truth::{self, Decide};
 use super::{Compiler, Cx};
 use crate::eval::state::State;
 use crate::syntax::edits::Edits;
@@ -79,6 +79,13 @@ impl Compiler {
                 if let (None, Some(lines)) = (&replacement, fixed) {
                     self.strip_test(script, list, lines, from..before, edits, cx);
                 }
+                let head = script.text.get(from..rest.start);
+                let replacement = match (replacement, head) {
+                    (Some(text), Some(head)) if truth::acts(&sublist.pipe.command) => {
+                        Some(format!("{head}{{\n{text}}}\n"))
+                    }
+                    (replacement, _) => replacement,
+                };
                 (replacement, ends)
             }
             Some(false) => match fixed {

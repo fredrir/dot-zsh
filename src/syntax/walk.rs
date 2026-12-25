@@ -134,6 +134,118 @@ fn command<'a>(cmd: &'a Command, depth: usize, out: &mut Vec<(usize, &'a Command
     }
 }
 
+/// The words of a simple command: its assignments, arguments and redirections.
+pub(crate) fn parts(simple: &Simple) -> Vec<&Word> {
+    let mut out = Vec::new();
+    simple_words(simple, &mut |word| out.push(word));
+    out
+}
+
+/// Every simple command of the lists, those of function bodies and subshells
+/// too; not those inside a command or process substitution.
+pub(crate) fn simples(lists: &[List]) -> Vec<&Simple> {
+    let mut out = Vec::new();
+    for command in every_command(lists) {
+        if let Command::Simple(simple) = command {
+            out.push(simple);
+        }
+    }
+    out
+}
+
+/// Whether the text defines a function under a word zsh reserves, as
+/// `else () { ... }` would. zsh reads no such definition: there the word is
+/// the reserved one and the function has no name.
+pub(crate) fn defines_reserved_word(lists: &[List]) -> bool {
+    const RESERVED: &[&str] = &[
+        "then",
+        "else",
+        "elif",
+        "fi",
+        "do",
+        "done",
+        "esac",
+        "end",
+        "if",
+        "while",
+        "until",
+        "for",
+        "foreach",
+        "case",
+        "select",
+        "repeat",
+        "time",
+        "coproc",
+        "nocorrect",
+        "function",
+        "{",
+        "}",
+        "!",
+        "[[",
+    ];
+    every_command(lists)
+        .into_iter()
+        .any(|command| match command {
+            Command::Function(node) => {
+                let mut names = node.names.iter();
+                names.any(|name| RESERVED.contains(&name.text()))
+            }
+            _ => false,
+        })
+}
+
+fn every_command(lists: &[List]) -> Vec<&Command> {
+    let mut out = Vec::new();
+    gather(lists, &mut out);
+    out
+}
+
+fn gather<'a>(lists: &'a [List], out: &mut Vec<&'a Command>) {
+    for pipe in lists.iter().flat_map(pipes) {
+        gather_command(&pipe.command, out);
+    }
+}
+
+fn gather_command<'a>(cmd: &'a Command, out: &mut Vec<&'a Command>) {
+    out.push(cmd);
+    match cmd {
+        Command::Subshell(body) | Command::Group(body) => gather(&body.lists, out),
+        Command::For(node) => gather(&node.body.lists, out),
+        Command::Repeat(node) => gather(&node.body.lists, out),
+        Command::Function(node) => gather(&node.body.lists, out),
+        Command::While(node) => {
+            gather(&node.cond.lists, out);
+            gather(&node.body.lists, out);
+        }
+        Command::If(node) => {
+            gather(&node.cond.lists, out);
+            gather(&node.then.lists, out);
+            for (cond, body) in &node.elif {
+                gather(&cond.lists, out);
+                gather(&body.lists, out);
+            }
+            if let Some(body) = &node.else_ {
+                gather(&body.lists, out);
+            }
+        }
+        Command::Case(node) => node
+            .arms
+            .iter()
+            .for_each(|arm| gather(&arm.body.lists, out)),
+        Command::Try(node) => {
+            gather(&node.body.lists, out);
+            gather(&node.always.lists, out);
+        }
+        Command::Redirected(inner, _) => gather_command(inner, out),
+        Command::Time(Some(timed)) => {
+            for pipe in sublist_pipes(timed) {
+                gather_command(&pipe.command, out);
+            }
+        }
+        Command::Simple(_) | Command::Time(None) | Command::Cond(_) | Command::Arith(_) => {}
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Return {
     pub depth: Option<usize>,
@@ -511,6 +623,7 @@ pub(crate) fn option_sense(word: &str) -> (String, bool) {
     }
 }
 
+// `nomatch` and `notify` are names of their own, not `match` and `tify` turned off
 pub(crate) fn option_name(name: &str) -> String {
     option_sense(name).0
 }
@@ -559,6 +672,24 @@ pub(crate) fn any_word(lists: &[List], test: &dyn Fn(&str) -> bool) -> bool {
     let mut found = false;
     super::tree::all_words(lists, &mut |word| found |= test(word.text()));
     found
+}
+
+/// Whether a word of a simple command passes the test: one it assigns, one
+/// of its arguments, or what it redirects to. The text of a here-document is
+/// not such a word.
+pub(crate) fn command_word(lists: &[List], test: &dyn Fn(&str) -> bool) -> bool {
+    simples(lists).into_iter().any(|simple| {
+        let assigned = simple
+            .assigns
+            .iter()
+            .flat_map(|assign| match &assign.value {
+                Value::Scalar(word) => std::slice::from_ref(word),
+                Value::Array(words) => words.as_slice(),
+            });
+        let targets = simple.redirects.iter().map(|redirect| &redirect.target);
+        let mut words = assigned.chain(&simple.words).chain(targets);
+        words.any(|word| test(word.text()))
+    })
 }
 
 pub(crate) fn sets_options(lists: &[List]) -> bool {

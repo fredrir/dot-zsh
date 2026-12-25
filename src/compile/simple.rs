@@ -23,11 +23,16 @@ impl Compiler {
         if self.aliased(simple, cx) {
             return (None, false);
         }
-        self.command_may_stop(simple);
+        let refused = self.command_may_stop(simple);
         let expansions = self.record_expansions(simple);
         self.apply(&expansions);
+        // an expansion in front of the refused word has assigned by then
+        if refused && !expansions.is_empty() {
+            self.may_stop();
+        }
         if simple.words.is_empty() {
             for assign in &simple.assigns {
+                self.assignment_may_stop(assign);
                 self.assign(assign, false);
             }
             return (None, false);
@@ -43,6 +48,7 @@ impl Compiler {
             .collect();
         let began = self.progress.ledger.begin();
         for assign in &simple.assigns {
+            self.assignment_may_stop(assign);
             self.assign(assign, false);
         }
         self.progress.ledger.forget_since(began);
@@ -68,6 +74,9 @@ impl Compiler {
         let aliases_applied = invoked.len() == simple.words.len() && self.alias_call(&name, args);
         let callable = self.callable(&name);
         let builtin = callable.is_none() && !self.progress.state.opaque(&name, false);
+        if builtin {
+            self.table_command(&name, args);
+        }
         if builtin && matches!(name.as_str(), "cd" | "chdir" | "pushd" | "popd") {
             self.change_directory(args, cx);
             return (None, false);
@@ -78,7 +87,9 @@ impl Compiler {
         };
         let in_function = cx.mode == Mode::Function || self.progress.state.in_function();
         self.sticky.emulation_changed |= walk::sets_emulation(simple, in_function);
-        let command = Known::parse(&name);
+        // a function the build knows of by the name of one of these builtins is what zsh runs
+        let function = callable.is_some() || self.progress.state.opaque(&name, true);
+        let command = Known::parse(&name).filter(|command| !(function && command.ends_or_reads()));
         self.alias_option(command, args);
         if let Some(helper) = Helper::parse(&name) {
             if self.helper_matches(helper) {
@@ -125,6 +136,9 @@ impl Compiler {
                     None if name == "shift" => self.shift(args, &effects),
                     None => self.builtin(command, args, reserved(simple), &effects),
                 }
+                if command == Some(Known::Trap) && builtin {
+                    self.signal_trap(args, cx);
+                }
                 (None, walk::ends_shell(simple))
             }
         }
@@ -162,11 +176,24 @@ impl Compiler {
             .iter()
             .map_while(|word| expand::arg(word, state).filter(|value| walk::modifies(value)))
             .collect();
-        if modifiers.iter().any(|modifier| modifier == "noglob") {
+        let rest = &simple.words[modifiers.len()..];
+        let unglobbed = modifiers.iter().any(|modifier| modifier == "noglob");
+        if unglobbed && !self.takes_a_number(rest) {
             self.forget(&[List::of(Command::Simple(simple.clone()))]);
             return None;
         }
-        Some(&simple.words[modifiers.len()..])
+        Some(rest)
+    }
+
+    // `return`, `exit`, `break` and `continue` take a number and no pattern: `noglob` changes nothing in them
+    fn takes_a_number(&self, words: &[Word]) -> bool {
+        let name = words
+            .first()
+            .and_then(|word| expand::arg(word, &self.progress.state));
+        matches!(
+            name.as_deref().and_then(Known::parse),
+            Some(Known::Return | Known::Exit | Known::Break | Known::Continue)
+        )
     }
 
     // how many loops `break` and `continue` leave: one, or the count they are given
@@ -246,7 +273,7 @@ impl Compiler {
         rewrite: bool,
         cx: &Cx,
     ) -> (Option<String>, bool) {
-        match helper {
+        let (text, ended) = match helper {
             Helper::CachedEval => rules::cached_eval(self, args, rewrite, cx),
             Helper::AddPath | Helper::AddPluginPath | Helper::AddPlugins | Helper::AddFpath => {
                 rules::helper(self, helper, args, rewrite)
@@ -257,7 +284,15 @@ impl Compiler {
                 (self.queue_source(args, code, rewrite, cx), false)
             }
             Helper::HasCmd => (None, false),
-        }
+        };
+        // the helper's own lookup filled zsh's table of commands
+        let asked = matches!(helper, Helper::CachedEval | Helper::AddPlugins);
+        let filled = self.sticky.table_shown && asked;
+        let text = text.map(|text| match filled {
+            true => format!(": ${{+commands[:]}}\n{text}"),
+            false => text,
+        });
+        (text, ended)
     }
 
     fn track_aliases(&mut self, command: Known, args: &[Word]) {
@@ -552,8 +587,9 @@ impl Compiler {
             }
             return;
         }
-        let global = flags.contains('g') || command == Known::Export;
-        let local = command == Known::Local || (self.progress.state.in_function() && !global);
+        // outside every function `local` is `typeset`: there is no scope to be local to
+        let global = arguments.switched('g') == Some(true) || command == Known::Export;
+        let local = self.progress.state.in_function() && !global;
         if flags.contains('m') {
             self.record_assign(ANY, local);
             self.progress.state.forget_vars();
@@ -591,13 +627,20 @@ impl Compiler {
                 self.progress.state.forget(base);
                 continue;
             }
+            let searched = match value {
+                Some(Var::Unknown) => self.searched_operand(name, operand),
+                _ => None,
+            };
             match value {
                 Some(value) => {
                     self.record_assign(name, local);
                     if local {
                         self.declare_local(name);
                     }
-                    self.progress.state.set(name, value);
+                    match searched {
+                        Some(search) => self.progress.state.set_search(name, search),
+                        None => self.progress.state.set(name, value),
+                    }
                 }
                 None if local => {
                     self.declare_local(name);
@@ -731,6 +774,10 @@ impl Compiler {
             (Some(value), false) => value,
             (Some(value), true) => append(self.progress.state.var(name), value),
         };
+        let searched = match next {
+            Var::Unknown => self.searched(name, &assign.value, assign.append),
+            _ => None,
+        };
         if local {
             self.declare_local(name);
         }
@@ -741,7 +788,10 @@ impl Compiler {
                 self.define_text(function, text);
             }
             _ if !name.contains('[') => {
-                self.progress.state.set(name, next);
+                match searched {
+                    Some(search) => self.progress.state.set_search(name, search),
+                    None => self.progress.state.set(name, next),
+                }
                 if let Some(shape) = shape {
                     self.progress.state.set_shape(name, shape);
                 }
@@ -783,7 +833,7 @@ fn reserved(simple: &Simple) -> bool {
         .is_some_and(Known::declares)
 }
 
-fn append(current: Var, value: Var) -> Var {
+pub(super) fn append(current: Var, value: Var) -> Var {
     match (current, value) {
         (Var::Unknown, _) | (_, Var::Unknown | Var::Unset) => Var::Unknown,
         (Var::Unset, value) => value,

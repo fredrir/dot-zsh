@@ -315,6 +315,8 @@ pub enum Unknowable {
     Output,
     #[error("read otherwise with rc_quotes")]
     RcQuotes,
+    #[error("text zsh reads otherwise")]
+    ReadOtherwise,
     #[error("runs code at points it does not know")]
     Fires,
     #[error("runs code in an expansion")]
@@ -343,6 +345,12 @@ pub enum Declined {
     TopLevelReturn,
     #[error("a command or eval the build cannot read may return")]
     MayReturn,
+    #[error("asks how it is being run")]
+    AsksHowRun,
+    #[error("a word with an open ( that zsh reads on past its line")]
+    ReadsOn,
+    #[error("a reserved word before () that the build reads as a function's name")]
+    ReservedName,
     #[error("prompt file reference not rewritable")]
     PromptReference,
     #[error("$0 reference with no source file")]
@@ -605,6 +613,17 @@ impl Diagnostics {
             _ => None,
         });
         unknown.skip(from).collect()
+    }
+
+    /// Drops the notes of lost knowledge after the first `kept`: those of a
+    /// walk whose end state the build then replaced with one it knows.
+    pub(crate) fn forget_unknown_after(&mut self, kept: usize) {
+        let mut seen = 0;
+        self.warnings.retain(|warning| {
+            let unknown = matches!(warning, Diagnostic::UnknownAfter { .. });
+            seen += usize::from(unknown);
+            !unknown || seen <= kept
+        });
     }
 
     pub(crate) fn unknown_after(&self) -> usize {
