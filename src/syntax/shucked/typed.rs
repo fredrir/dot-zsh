@@ -8,7 +8,9 @@ use shucked_ast::{
     ZshGlobSegment, ZshParameterExpansion, ZshPatternOp, ZshQualifiedGlob,
 };
 
-use crate::syntax::tree::{Brace, BraceKind, Operation, Param, Part, Parts, Shape, Subscript};
+use crate::syntax::tree::{
+    Brace, BraceKind, Index, Operation, Param, Part, Parts, Shape, Subscript,
+};
 
 pub(super) struct Typed<'a> {
     pub text: &'a str,
@@ -150,7 +152,9 @@ impl Typed<'_> {
                 Part::Double(parts.iter().map(|part| self.quoted(part)).collect())
             }
             WordPart::Variable(name) => param(name.as_str(), false, None, Operation::None),
-            WordPart::ArrayAccess(reference) => reference_part(reference, false, Operation::None),
+            WordPart::ArrayAccess(reference) => {
+                self.reference_part(reference, false, Operation::None)
+            }
             WordPart::Parameter(expansion) => self.parameter(expansion),
             _ => Part::Unknown,
         }
@@ -183,9 +187,9 @@ impl Typed<'_> {
             ParameterExpansionSyntax::Zsh(zsh) => {
                 return self.modified(zsh).map_or(
                     Part::Unknown,
-                    |(reference, operation, at_flag)| match reference_part(
-                        reference, true, operation,
-                    ) {
+                    |(reference, operation, at_flag)| match self
+                        .reference_part(reference, true, operation)
+                    {
                         Part::Param(mut param) if at_flag.is_some() => {
                             param.subscript = param.subscript.or(at_flag);
                             Part::Param(param)
@@ -197,8 +201,46 @@ impl Typed<'_> {
             ParameterExpansionSyntax::Bourne(_) => None,
         };
         lowered.map_or(Part::Unknown, |(reference, operation)| {
-            reference_part(reference, true, operation)
+            self.reference_part(reference, true, operation)
         })
+    }
+
+    fn reference_part(&self, reference: &VarRef, braced: bool, operation: Operation) -> Part {
+        let subscript = reference.subscript.as_deref();
+        let (subscript, operation) = match (subscript.map(NodeSubscript::selector), operation) {
+            (None, operation) => (None, operation),
+            (Some(Some(SubscriptSelector::At)), operation) => (Some(Subscript::All), operation),
+            (Some(Some(SubscriptSelector::Star)), operation) => {
+                (Some(Subscript::Joined), operation)
+            }
+            (Some(None), Operation::None) => match subscript.and_then(|node| self.index(node)) {
+                Some(index) => (None, Operation::Index(index)),
+                None => return Part::Unknown,
+            },
+            (Some(None), _) => return Part::Unknown,
+        };
+        param(reference.name.as_str(), braced, subscript, operation)
+    }
+
+    // `[(i)word]` and `[(I)word]`, with `e`: the index of the element that is `word`
+    fn index(&self, subscript: &NodeSubscript) -> Option<Index> {
+        let after = self.text.get(subscript.span().end.offset()..)?;
+        let word = subscript.word_ast().filter(|_| after.starts_with(']'))?;
+        let mut word = self.word_parts(word, word.span.start.offset());
+        let Some(Part::Text { text, at }) = word.first_mut() else {
+            return None;
+        };
+        let (flags, rest) = text.strip_prefix('(')?.split_once(')')?;
+        let (last, exact) = match flags {
+            "i" => (false, false),
+            "I" => (true, false),
+            "ie" | "ei" => (false, true),
+            "Ie" | "eI" => (true, true),
+            _ => return None,
+        };
+        *at += flags.len() + 2;
+        *text = rest.to_string();
+        Some(Index { last, exact, word })
     }
 
     fn operation(
@@ -293,17 +335,6 @@ fn param(name: &str, braced: bool, subscript: Option<Subscript>, operation: Oper
         subscript,
         operation,
     }))
-}
-
-fn reference_part(reference: &VarRef, braced: bool, operation: Operation) -> Part {
-    let selector = reference.subscript.as_deref().map(NodeSubscript::selector);
-    let subscript = match selector {
-        None => None,
-        Some(Some(SubscriptSelector::At)) => Some(Subscript::All),
-        Some(Some(SubscriptSelector::Star)) => Some(Subscript::Joined),
-        Some(None) => return Part::Unknown,
-    };
-    param(reference.name.as_str(), braced, subscript, operation)
 }
 
 // the parser's reading of these quotes is checked; one it may have cooked otherwise is declined

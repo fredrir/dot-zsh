@@ -22,11 +22,12 @@ cached_eval() {
   () {
     local cache=$1 bin=${commands[$2]:-$2} partial=$1.$$
     shift
-    [[ -x $bin ]] || return
+    [[ -f $bin && -x $bin ]] || return
     [[ -f $cache && ! $bin -nt $cache ]] && return
-    command mkdir -p -- "${cache:h}" || return
+    [[ -d ${cache:h} ]] || command mkdir -p -- "${cache:h}" || return
     {
-      "$@" >|"$partial" 2>/dev/null </dev/null && command mv -f -- "$partial" "$cache"
+      "$@" >|"$partial" 2>/dev/null </dev/null || { (($? < 128)) && : >|"$partial" } &&
+        command mv -f -- "$partial" "$cache"
     } always {
       [[ -e $partial ]] && command rm -f -- "$partial"
     }
@@ -817,6 +818,22 @@ fn atuin_uuid_is_left_to_run_when_it_prints_another_form_or_is_missing() {
     }
 }
 
+#[test]
+fn atuin_uuid_on_an_unknown_search_path_is_tried_on_the_builds_own() {
+    for atuin in [Some(ATUIN), None] {
+        let root = session_fixture(atuin);
+        fs::write(
+            root.path().join("zsh/parts/45-path.zsh"),
+            "[[ -n $MAYBE ]] && path+=($HOME/other)\n",
+        )
+        .unwrap();
+        let built = build(root.path(), &[]);
+        assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+        let native = bundle_text(root.path()).contains("_dot_zsh_uuid7");
+        assert_eq!(native, atuin.is_some());
+    }
+}
+
 fn build_log(root: &Path) -> String {
     fs::read_to_string(root.join("build.log")).unwrap_or_default()
 }
@@ -1587,6 +1604,36 @@ fn tests_of_modules_functions_and_chains_are_decided_where_the_build_knows_them(
 }
 
 #[test]
+fn values_the_build_computes_decide_the_tests_that_read_them() {
+    let otherwise = "then\n  d=$CONF/b\nelse\n  eval \"$NOPE\"\nfi";
+    known_after(&[
+        &format!("list=(a $CONF/b)\nif (( ${{list[(Ie)$CONF/b]}} )); {otherwise}"),
+        &format!("list=(a b)\nif (( ! ${{list[(I)$CONF/b]}} )); {otherwise}"),
+        &format!("n=0\nif (( ! ${{n}} )); {otherwise}"),
+        &format!("export out=\"$(probe --value)\"\nif [[ $out == 'folded value' ]]; {otherwise}"),
+        &format!("out=$(probe --value)\nif [[ $out == 'folded value' ]]; {otherwise}"),
+    ]);
+}
+
+#[test]
+fn values_zsh_may_compute_otherwise_are_left_to_it() {
+    let either = "then\n  d=$CONF/a\nelse\n  d=$CONF/b\nfi";
+    picks(&[
+        &format!(
+            "list=(x)\nsetopt ksh_arrays\nif (( ${{list[(Ie)x]}} )); {either}\nunsetopt ksh_arrays"
+        ),
+        &format!("list=('x*')\nif (( ! ${{list[(I)x*]}} )); {either}"),
+        &format!("list=(xy)\nlike='x*'\nif (( ! ${{list[(I)$like]}} )); {either}"),
+        &format!("n=00\nif (( ${{n}} )); {either}"),
+        &format!(
+            "out=\"$(probe --value)$(probe --value)\"\nif [[ $out == 'folded value' ]]; {either}"
+        ),
+        &format!("typeset -u out=\"$(probe --value)\"\nif [[ $out == 'folded value' ]]; {either}"),
+        &format!("typeset -u out='folded value'\nif [[ $out == 'folded value' ]]; {either}"),
+    ]);
+}
+
+#[test]
 fn a_value_arithmetic_reads_as_an_expression_assigns_what_it_names() {
     for case in [
         "e='n=1'\n(( $e ))",
@@ -1686,6 +1733,91 @@ fn code_after_which_the_build_knows_nothing_is_named_with_its_reason() {
             place.display()
         )
     );
+}
+
+fn completer(root: &Path, name: &str) {
+    let body = format!("#!/bin/sh\nprintf '{name}_completion() {{ print -r -- {name} }}\\n'\n");
+    executable(&root.join("tools").join(name), &body);
+}
+
+#[test]
+fn a_loop_over_a_glob_of_commands_compiles_the_commands_there_at_build_time() {
+    let root = fixture();
+    fs::create_dir_all(root.path().join("tools/dir")).unwrap();
+    completer(root.path(), "alpha");
+    executable(&root.path().join("tools/broken"), "#!/bin/sh\nexit 3\n");
+    fs::write(
+        root.path().join("zsh/parts/50-loop.zsh"),
+        "for tool in $HOME/tools/*(N); do\n  cached_eval \"${tool:t}-completion\" \"$tool\" --completions zsh\ndone\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    let tools = root.path().join("tools");
+    assert!(!bundle.contains("for tool in"), "{bundle}");
+    assert!(bundle.contains("alpha_completion() {"), "{bundle}");
+    for left in ["broken", "dir"] {
+        let pass = format!("\ntool={}/{left}\n:\n", tools.display());
+        assert!(bundle.contains(&pass), "{pass}: {bundle}");
+    }
+    let report = r#"print -r -- "$(alpha_completion) ${tool:t} ${+functions[beta_completion]}""#;
+    assert_eq!(same(root.path(), report), "alpha dir 0\n");
+
+    completer(root.path(), "beta");
+    let stale = shell(root.path(), true, report, &[]);
+    assert_eq!(stale.stdout, "alpha dir 0\n", "{stale:?}");
+    let rebuilt = build(root.path(), &[]);
+    assert!(rebuilt.stdout.contains("updated"), "{rebuilt:?}");
+    assert_eq!(same(root.path(), report), "alpha dir 1\n");
+}
+
+#[test]
+fn a_cached_command_looked_up_on_an_unknown_path_is_named_with_its_reason() {
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/35-path.zsh"),
+        "[[ -n $MAYBE ]] && path+=($HOME/other)\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let place = root.path().join("zsh/parts/40-cached.zsh");
+    assert_eq!(
+        built.stderr,
+        format!(
+            "dot-zsh: {}:1: cached_eval: PATH unknown; nothing known after it\n",
+            place.display()
+        )
+    );
+    let bundle = bundle_text(root.path());
+    assert!(
+        bundle.contains("\ncached_eval tool-completion tool"),
+        "{bundle}"
+    );
+    same(root.path(), REPORT);
+}
+
+const SEARCHED: &str = r#"if (( ! ${path[(Ie)$HOME/sbin]} )); then
+  export PATH="$HOME/sbin:$PATH"
+fi
+if (( ! ${path[(Ie)$HOME/sbin]} )); then
+  PATH="$HOME/missing:$PATH"
+fi
+"#;
+
+#[test]
+fn a_test_of_where_a_directory_is_on_the_search_path_keeps_the_path_known() {
+    let root = fixture();
+    fs::write(root.path().join("zsh/parts/35-path.zsh"), SEARCHED).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(!bundle.contains("\ncached_eval "), "{bundle}");
+    assert!(bundle.contains("tool_completion() {"), "{bundle}");
+    let report = same(root.path(), r#"print -r -- "$path[1] $(tool_completion)""#);
+    let sbin = root.path().join("sbin");
+    assert_eq!(report, format!("{} completed\n", sbin.display()));
 }
 
 #[test]

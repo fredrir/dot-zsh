@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use super::{function_call, unfollowed};
 use crate::compile::{Compiler, Cx, HELPERS, Mode, Origin, unique};
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, Unknowable};
 use crate::eval::expand::{self, Env, Var};
 use crate::syntax::script::{self, Script};
 use crate::syntax::{Command, List, Word, quote, walk};
@@ -184,6 +184,7 @@ pub(in crate::compile) fn cached_eval(
     match compiler.progress.state.command(&command[0]) {
         Some(Some(_)) if compiler.progress.state.exports_known() => {}
         Some(None) => return (rewrite.then(|| ":\n".to_string()), false),
+        None if !command[0].contains('/') => return unsearched(compiler),
         _ => return unfollowed(compiler),
     }
     let output = match compiler
@@ -240,6 +241,13 @@ pub(in crate::compile) fn cached_eval(
         text.map(|text| function_call(&text, command))
     });
     (text, false)
+}
+
+// the command is looked up on a search path the build does not know
+fn unsearched(compiler: &mut Compiler) -> (Option<String>, bool) {
+    let reason = Unknowable::Parameter("PATH".into());
+    compiler.lose(Helper::CachedEval.name(), reason);
+    unfollowed(compiler)
 }
 
 pub(in crate::compile) fn helper(

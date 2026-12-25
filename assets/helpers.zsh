@@ -54,11 +54,12 @@ cached_eval() {
   () {
     local cache=$1 bin=${commands[$2]:-$2} partial=$1.$$
     shift
-    [[ -x $bin ]] || return
+    [[ -f $bin && -x $bin ]] || return
     [[ -f $cache && ! $bin -nt $cache ]] && return
-    command mkdir -p -- "${cache:h}" || return
+    [[ -d ${cache:h} ]] || command mkdir -p -- "${cache:h}" || return
     {
-      "$@" >|"$partial" 2>/dev/null </dev/null && command mv -f -- "$partial" "$cache"
+      "$@" >|"$partial" 2>/dev/null </dev/null || { (($? < 128)) && : >|"$partial" } &&
+        command mv -f -- "$partial" "$cache"
     } always {
       [[ -e $partial ]] && command rm -f -- "$partial"
     }
