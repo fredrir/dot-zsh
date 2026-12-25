@@ -1773,6 +1773,32 @@ fn break_and_continue_end_the_pass_of_any_loop() {
 }
 
 #[test]
+fn statements_after_a_return_on_its_line_do_not_run() {
+    let root = fixture();
+    for (name, text) in [
+        ("a/x.zsh", "picked=a\n"),
+        ("b/x.zsh", "picked=b\n"),
+        ("parts/50-return.zsh", "d=$CONF/b; return; d=$CONF/a\n"),
+        (
+            "parts/51-maybe.zsh",
+            "e=$CONF/b; [[ -n $HOME ]] && return; e=$CONF/a\n",
+        ),
+        (
+            "parts/52-after.zsh",
+            "source $d/x.zsh\nfirst=$picked\nsource $e/x.zsh\n",
+        ),
+    ] {
+        let path = root.path().join("zsh").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let report = same(root.path(), r#"print -r -- "$first $picked""#);
+    assert_eq!(report, "b b\n");
+}
+
+#[test]
 fn code_zsh_runs_in_a_subshell_leaves_the_shell_as_it_was() {
     known_after(&[
         "d=$CONF/b\n{ d=x } &\nwait\nd=x | cat\ncoproc { d=x }\n( d=x )\n: $(d=x)\n[[ -n $HOME ]] && d=x | cat",

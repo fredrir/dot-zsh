@@ -147,7 +147,12 @@ impl Compiler {
                         }
                     } else {
                         for list in &lists[range.clone()] {
+                            let skipped = ended.then(|| self.progress.effects());
+                            let cx = if skipped.is_some() { &dead } else { cx };
                             ended |= self.statement(script, list, None, edits, cx).1;
+                            if let Some(effects) = skipped {
+                                self.progress.undo_effects(effects);
+                            }
                         }
                         self.text_layer(script, bytes, line, &lists[range.clone()], edits, cx);
                     }
