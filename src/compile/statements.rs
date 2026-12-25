@@ -248,6 +248,10 @@ impl Compiler {
         cx: &Cx,
     ) -> (Option<String>, bool) {
         if list.background {
+            // `a && b &` runs `a` here and only `b` in the background
+            if let Some(front) = in_front(list) {
+                self.watched(script, &front, None, edits, cx);
+            }
             self.record_reads(std::slice::from_ref(&List {
                 background: false,
                 ..list.clone()
@@ -362,6 +366,21 @@ impl Compiler {
             }
         }
     }
+}
+
+// the chain a background list runs in the shell itself: all but its last pipeline
+fn in_front(list: &List) -> Option<List> {
+    list.sublist.next.as_ref()?;
+    let mut front = List {
+        background: false,
+        ..list.clone()
+    };
+    let mut node = &mut front.sublist;
+    while node.next.as_ref()?.1.next.is_some() {
+        node = &mut node.next.as_mut()?.1;
+    }
+    node.next = None;
+    Some(front)
 }
 
 pub(super) fn placeholder(text: String) -> String {

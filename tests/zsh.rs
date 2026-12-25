@@ -2820,6 +2820,22 @@ fn a_test_of_where_a_directory_is_on_the_search_path_keeps_the_path_known() {
 }
 
 #[test]
+fn a_chain_sent_to_the_background_runs_all_but_its_last_command_in_the_shell() {
+    let root = fixture();
+    fs::create_dir_all(root.path().join("late")).unwrap();
+    executable(&root.path().join("late/after"), PROBE);
+    fs::write(
+        root.path().join("zsh/parts/50-chain.zsh"),
+        "[[ -n $HOME ]] && path+=($HOME/late) && sleep 0 &!\nhas_cmd after && found=1\nfirst=set && : &!\n[[ -n $first ]] && second=1\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    assert!(bundle_text(root.path()).contains("\nfound=1\n"));
+    assert_eq!(same(root.path(), "print -r -- $found $second"), "1 1\n");
+}
+
+#[test]
 fn a_loop_whose_body_leaves_it_by_a_word_it_computes_is_not_unrolled() {
     let root = fixture();
     fs::create_dir_all(root.path().join("zsh/loop")).unwrap();
