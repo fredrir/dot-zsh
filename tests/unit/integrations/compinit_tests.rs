@@ -9,7 +9,7 @@ fn a_call_is_guarded_with_the_options_it_was_given() {
     assert_eq!(
         guarded(&words("compinit -i -d \"$ZSH_COMPDUMP\""), None).unwrap(),
         "if _dot_zsh_dump_current '' '' -i -d \"$ZSH_COMPDUMP\"; then\n\
-         compinit -C -i -d \"$ZSH_COMPDUMP\"\n\
+         compinit -C -i -d \"$ZSH_COMPDUMP\" \"${_dot_zsh_dump_code[@]}\"\n\
          _dot_zsh_audited\n\
          else\n\
          compinit -i -d \"$ZSH_COMPDUMP\"\n\
@@ -155,11 +155,15 @@ fn a_known_section_asks_once_and_keeps_its_own_lines_for_the_full_path() {
     let (loaded, full) = rest.split_once("else\nzcompdump_refresh=0\n").unwrap();
     assert!(!loaded.contains("_omz_compdump_has_metadata;"), "{loaded}");
     assert!(
-        loaded.contains("  compinit -C -i -d \"$ZSH_COMPDUMP\"\n  _dot_zsh_audited\n"),
+        loaded.contains(
+            "  compinit -C -i -d \"$ZSH_COMPDUMP\" \"${_dot_zsh_dump_code[@]}\"\n  _dot_zsh_audited\n"
+        ),
         "{loaded}"
     );
     assert!(
-        loaded.contains("  compinit -C -u -d \"$ZSH_COMPDUMP\"\n  _dot_zsh_audited\nfi\n"),
+        loaded.contains(
+            "  compinit -C -u -d \"$ZSH_COMPDUMP\" \"${_dot_zsh_dump_code[@]}\"\n  _dot_zsh_audited\nfi\n"
+        ),
         "{loaded}"
     );
     let own = KNOWN.split_once("zcompdump_refresh=0\n").unwrap().1;

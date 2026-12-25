@@ -70,6 +70,15 @@ fn an_added_completion_file_refreshes_the_dump() {
     let path = dump(root.path(), 3, &["_a"], "abc");
     fs::write(completions.join("_new"), "").unwrap();
     fs::write(root.path().join(".zcompdump-host-5.9.zwc"), "").unwrap();
+    let code = root.path().join(".zcompdump-host-5.9.fpath.17-4");
+    let compiled = root.path().join(".zcompdump-host-5.9.fpath.17-4.zwc");
+    fs::write(&code, "").unwrap();
+    fs::write(&compiled, "").unwrap();
+    assert_eq!(
+        refresh(root.path(), None, &[], true).unwrap(),
+        vec![path.clone()]
+    );
+    assert!(code.is_file() && compiled.is_file());
     assert_eq!(
         refresh(root.path(), None, &[], false).unwrap(),
         vec![path.clone()]
@@ -77,6 +86,7 @@ fn an_added_completion_file_refreshes_the_dump() {
     assert!(!path.exists());
     assert!(!root.path().join(".zcompdump-host-5.9.zwc").exists());
     assert!(!root.path().join(".zcompdump-host-5.9.fpath").exists());
+    assert!(!code.exists() && !compiled.exists());
 }
 
 #[test]

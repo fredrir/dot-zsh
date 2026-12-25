@@ -20,6 +20,8 @@ const STAMP: &str = "_dot_zsh_dump_stamp";
 
 const AUDITED: &str = "_dot_zsh_audited";
 
+const CODE: &str = "_dot_zsh_dump_code";
+
 const METADATA: &str = "_omz_compdump_has_metadata";
 
 const READ: &str = "\"$zcompdump_revision $zcompdump_fpath\"";
@@ -225,8 +227,9 @@ pub(crate) fn guarded(words: &[String], getent: Option<bool>) -> Option<String> 
     ))
 }
 
+// the guard may name wordcode of the dump to load in its place
 fn loaded(args: &str, indent: &str) -> String {
-    format!("compinit -C{args}\n{indent}{AUDITED}")
+    format!("compinit -C{args} \"${{{CODE}[@]}}\"\n{indent}{AUDITED}")
 }
 
 // `-i`, `-u` and `-d FILE` keep the dump and choose the audit; a call with anything else stays as written
