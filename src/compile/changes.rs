@@ -675,6 +675,9 @@ pub(super) fn parameter_reads(text: &str, arithmetic: bool) -> Vec<(Touch, Key)>
         if name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) {
             let listed = TABLES.contains(&name) || name == COMPS;
             let entry = subscript(&marked[name.len()..]);
+            let after = &marked[name.len() + entry.map_or(0, |entry| entry.len() + 2)..];
+            let braced = text[at + 1..].starts_with('{');
+            names.extend(after_colon(after).filter(|_| braced));
             names.extend(entry.filter(|_| !listed).into_iter().flat_map(index_names));
             let entry = entry.filter(|_| listed);
             names.push(entry.map_or_else(
@@ -716,6 +719,41 @@ fn bare_names(text: &str) -> Vec<String> {
         rest = &tail[end..];
     }
     names
+}
+
+// In braces, `${name:|other}` and its like name an array, and an offset or a length is
+// arithmetic unless it begins with a letter, which zsh reads as a modifier.
+fn after_colon(after: &str) -> impl Iterator<Item = String> {
+    let rest = after.strip_prefix(':').unwrap_or_default();
+    let mut depth = 0usize;
+    let closes = |c: char| match c {
+        '{' => {
+            depth += 1;
+            false
+        }
+        '}' if depth == 0 => true,
+        '}' => {
+            depth -= 1;
+            false
+        }
+        _ => false,
+    };
+    let rest = &rest[..rest.find(closes).unwrap_or(rest.len())];
+    let array = ["^^", "^", "|", "*"]
+        .iter()
+        .find_map(|mark| rest.strip_prefix(mark))
+        .map(|array| name_of(array).to_string());
+    let modified = |part: &&str| part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '&');
+    let counted = match array.is_some() || rest.starts_with(['-', '+', '=', '?', '#']) {
+        true => "",
+        false => rest,
+    };
+    let counted: Vec<String> = counted
+        .split(':')
+        .filter(|part| !modified(part))
+        .flat_map(bare_names)
+        .collect();
+    array.into_iter().chain(counted)
 }
 
 // an array's subscript is arithmetic unless its flags make it a pattern or a key to look for
@@ -1028,16 +1066,9 @@ fn cond_touches(cond: &Cond) -> Vec<(Touch, Key)> {
             out.extend(arithmetic_operand_touches(right));
             out
         }
-        Cond::Binary(left, operator, right) => {
-            let module = match operator.text() {
-                "-regex-match" => Some("zsh/regex"),
-                "-pcre-match" => Some("zsh/pcre"),
-                _ => None,
-            };
-            let module = module.map(|name| (Touch::Call, (Namespace::Module, name.to_string())));
+        Cond::Binary(left, _, right) => {
             let mut out = text_touches(left);
             out.extend(text_touches(right));
-            out.extend(module);
             out
         }
         Cond::Regex(left, right) => {
@@ -1056,6 +1087,15 @@ fn cond_touches(cond: &Cond) -> Vec<(Touch, Key)> {
             out.push((Touch::Call, (Namespace::Module, "zsh/regex".to_string())));
             out
         }
-        Cond::Module(_, operands) => operands.iter().flat_map(text_touches).collect(),
+        Cond::Module(operator, operands) => {
+            let module = match operator.text() {
+                "-regex-match" => "zsh/regex",
+                "-pcre-match" => "zsh/pcre",
+                _ => ANY,
+            };
+            let module = (Touch::Call, (Namespace::Module, module.to_string()));
+            let operands = operands.iter().flat_map(text_touches);
+            operands.chain([module]).collect()
+        }
     }
 }

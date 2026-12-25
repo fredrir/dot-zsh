@@ -805,6 +805,7 @@ impl Compiler {
             || names_word(text, "stty")
             || TERMINAL_TESTS.iter().any(|test| text.contains(test));
         let pushes = text.contains("print -z") || text.contains("print -s");
+        let prompted = prompt_escape(text).map(Undeferred::Reads);
         let warns = self.progress.ledger.warns_of_globals();
         ambient
             .or(option)
@@ -822,8 +823,37 @@ impl Compiler {
             })
             .or_else(|| terminal.then_some(Undeferred::Terminal))
             .or_else(|| pushes.then(|| Undeferred::Unaccounted("print -z or -s".to_string())))
+            .or(prompted)
             .or_else(|| warns.then_some(Undeferred::WarnsOfGlobals))
     }
+}
+
+// What a unit expands as a prompt and that tells where code runs: an escape for the line, the
+// function or the depth, or text that is not written where it is expanded.
+fn prompt_escape(text: &str) -> Option<String> {
+    let told = |text: &str| {
+        let after = text.match_indices('%').map(|(at, _)| &text[at + 1..]);
+        let mut escapes = after.filter_map(|rest| {
+            let escape = rest.trim_start_matches(char::is_numeric).chars().next();
+            escape.filter(|c| "iINe_^".contains(*c))
+        });
+        escapes.next().map(|escape| format!("%{escape}"))
+    };
+    let flagged = text.match_indices("${(").filter_map(|(at, _)| {
+        let (flags, rest) = text[at + 3..].split_once(')')?;
+        flags.contains('%').then_some(rest)
+    });
+    let mut flagged = flagged.map(|rest| match rest.strip_prefix(":-") {
+        Some(written) => told(&written[..written.find('}').unwrap_or(written.len())]),
+        None => Some("a prompt not written where it is expanded".to_string()),
+    });
+    let as_prompt = |word: &str| word.starts_with('-') && word.contains('P');
+    let mut printed = text
+        .lines()
+        .filter(|line| names_word(line, "print") && line.split_whitespace().any(as_prompt));
+    flagged
+        .find_map(|escape| escape)
+        .or_else(|| printed.find_map(told))
 }
 
 fn scope_hazard(names: &Names, lists: &[List]) -> Option<Undeferred> {

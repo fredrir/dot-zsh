@@ -20,9 +20,11 @@ enum Entry {
         global: bool,
     },
     // `returning`: a text the alias may have could run `return`
+    // `words`: the words of the texts it may have, `None` when one of them is not known
     Unknown {
         global: Option<bool>,
         returning: bool,
+        words: Option<BTreeSet<String>>,
     },
 }
 
@@ -38,6 +40,13 @@ impl Entry {
         match self {
             Entry::Known { text, .. } => returns(text),
             Entry::Unknown { returning, .. } => *returning,
+        }
+    }
+
+    fn words(&self) -> Option<BTreeSet<String>> {
+        match self {
+            Entry::Known { text, .. } => Some(words(text).map(str::to_string).collect()),
+            Entry::Unknown { words, .. } => words.clone(),
         }
     }
 }
@@ -62,6 +71,17 @@ impl Default for Table {
 }
 
 const COMMAND_ENDS: [char; 7] = [';', '&', '|', '(', ')', '{', '\n'];
+
+/// Whether the character may stand in the name of an alias as the build reads one out of text.
+pub(crate) fn in_name(c: char) -> bool {
+    c.is_alphanumeric() || "_-.+:@%,".contains(c)
+}
+
+/// The words of a text that may each name an alias.
+pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !in_name(c))
+        .filter(|word| !word.is_empty())
+}
 
 // how many aliases deep the text of one is read for the aliases it uses in turn
 const NESTED: usize = 8;
@@ -105,6 +125,7 @@ impl Table {
             Entry::Unknown {
                 global: Some(global),
                 returning: true,
+                words: None,
             },
             |text| Entry::Known { text, global },
         );
@@ -137,9 +158,14 @@ impl Table {
         let table = self.entries(suffix);
         let known = table
             .get(name)
-            .map(|entry| (entry.global(), entry.returning()));
-        if let Some((global, returning)) = known {
-            put(table, name, Entry::Unknown { global, returning });
+            .map(|entry| (entry.global(), entry.returning(), entry.words()));
+        if let Some((global, returning, words)) = known {
+            let unknown = Entry::Unknown {
+                global,
+                returning,
+                words,
+            };
+            put(table, name, unknown);
         }
     }
 
@@ -147,6 +173,7 @@ impl Table {
         let unknown = Entry::Unknown {
             global: None,
             returning: true,
+            words: None,
         };
         put(&mut self.names, name, unknown.clone());
         put(&mut self.suffixes, name, unknown);
@@ -180,6 +207,43 @@ impl Table {
             }
             Entry::Unknown { returning, .. } => *returning,
         })
+    }
+
+    /// The aliases zsh expands in turn where it reads `word` as one: those its text names, and
+    /// theirs. `None` when the text of one of them is not known.
+    pub(crate) fn named_in_turn(&self, word: &str) -> Option<Vec<String>> {
+        let mut found = BTreeSet::new();
+        let mut pending = vec![word.to_string()];
+        while let Some(word) = pending.pop() {
+            let suffix = word
+                .rsplit_once('.')
+                .and_then(|(_, suffix)| self.suffixes.get(suffix));
+            for entry in self.names.get(&word).into_iter().chain(suffix) {
+                let named = entry.words()?;
+                for next in named.into_iter().filter(|next| self.reads_as_alias(next)) {
+                    if found.insert(next.clone()) {
+                        pending.push(next);
+                    }
+                }
+            }
+        }
+        Some(found.into_iter().collect())
+    }
+
+    fn reads_as_alias(&self, word: &str) -> bool {
+        let suffix = word.rsplit_once('.').map(|(_, suffix)| suffix);
+        self.names.contains_key(word)
+            || suffix.is_some_and(|suffix| self.suffixes.contains_key(suffix))
+    }
+
+    /// The names zsh may expand wherever a word stands: the global aliases, and those of a kind
+    /// the build does not know.
+    pub(crate) fn anywhere(&self) -> impl Iterator<Item = &str> {
+        let global = |(_, entry): &(&String, &Entry)| entry.global() != Some(false);
+        self.names
+            .iter()
+            .filter(global)
+            .map(|(name, _)| name.as_str())
     }
 
     pub(crate) fn expands_at(&self, name: &str, command: bool) -> bool {
@@ -310,7 +374,19 @@ fn merged(one: Option<&Entry>, other: Option<&Entry>) -> Entry {
         _ => None,
     };
     let returning = one.is_some_and(Entry::returning) || other.is_some_and(Entry::returning);
-    Entry::Unknown { global, returning }
+    let words = match (one, other) {
+        (Some(one), Some(other)) => one.words().zip(other.words()).map(|(mut one, other)| {
+            one.extend(other);
+            one
+        }),
+        (Some(entry), None) | (None, Some(entry)) => entry.words(),
+        (None, None) => None,
+    };
+    Entry::Unknown {
+        global,
+        returning,
+        words,
+    }
 }
 
 fn apply_entries(target: &mut Entries, before: &Entries, after: &Entries) {

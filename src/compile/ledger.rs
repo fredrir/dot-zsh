@@ -21,6 +21,7 @@ use super::changes::{
 use super::rules::Helper;
 use super::{Compiler, Cx, bindkey, modules};
 use crate::diag::Undeferred;
+use crate::eval::alias;
 use crate::eval::expand::{self, Env, Opaque, Var};
 use crate::eval::options::Opt;
 use crate::eval::state::Function;
@@ -809,6 +810,12 @@ impl Compiler {
     // the names a touch is recorded under, its own last
     fn keys(&self, touch: Touch, key: Key) -> Vec<Key> {
         let state = &self.progress.state;
+        if (touch, key.0) == (Touch::Call, Namespace::Alias) {
+            let turn = state.alias_table.named_in_turn(&key.1);
+            let turn = turn.unwrap_or_else(|| vec![ANY.to_string()]);
+            let turn = turn.into_iter().map(|name| (Namespace::Alias, name));
+            return turn.chain([key]).collect();
+        }
         if key.0 != Namespace::Var {
             return vec![key];
         }
@@ -974,6 +981,14 @@ impl Compiler {
         for program in substituted.chain(&expansions.processes) {
             self.record_reads(&program.lists);
             forked = true;
+        }
+        match written_process(word) {
+            Some(Ok(program)) => {
+                self.record_reads(&program.lists);
+                forked = true;
+            }
+            Some(Err(())) => drop(self.record_unknown()),
+            None => {}
         }
         if forked {
             self.record(alias_reads(word.text()));
@@ -1354,17 +1369,19 @@ fn printf_reads(values: &[String]) -> Vec<(Touch, Key)> {
 // zsh reads the text of a substitution when it runs it, with the aliases there are then: each
 // plain word of it may be one, or end in the suffix of one, which the build does not expand there
 fn alias_reads(text: &str) -> Vec<(Touch, Key)> {
-    let part = |c: char| c.is_alphanumeric() || "_-.+:@%,".contains(c);
-    let words = text
-        .split(|c: char| !part(c))
-        .filter(|word| !word.is_empty());
-    let named = words.flat_map(|word| {
+    let named = alias::words(text).flat_map(|word| {
         let suffix = word.rsplit_once('.').map(|(_, suffix)| suffix);
         std::iter::once(word).chain(suffix)
     });
     named
         .map(|word| (Touch::Call, (Namespace::Alias, word.to_string())))
         .collect()
+}
+
+// `=(list)` at the start of a word runs the list as any process substitution does
+fn written_process(word: &Word) -> Option<std::result::Result<crate::syntax::Program, ()>> {
+    let list = word.text().strip_prefix("=(")?.strip_suffix(')')?;
+    Some(script::parse(list).map_err(drop))
 }
 
 // `printf` reads the word for a number as arithmetic: a bare name is a parameter
@@ -2107,10 +2124,7 @@ fn read_body_in(lists: &[List], in_function: bool, open: &mut Vec<PathBuf>) -> B
     let mut anonymous = Vec::new();
     let mut functions = BTreeMap::new();
     let mut touches: Vec<(Touch, Key)> = Vec::new();
-    let mut subshells: Vec<Body> = walk::forked(lists)
-        .into_iter()
-        .map(|forked| read_body_in(forked, in_function, open))
-        .collect();
+    let mut subshells = forked_bodies(lists, in_function, open, &mut touches);
     for (_, command) in &commands {
         match command {
             Command::Subshell(body) => {
@@ -2186,6 +2200,28 @@ fn read_body_in(lists: &[List], in_function: bool, open: &mut Vec<PathBuf>) -> B
         functions,
         lists: Rc::default(),
     }
+}
+
+// the code the words of a body run in a shell of their own, and the aliases zsh reads it with
+fn forked_bodies(
+    lists: &[List],
+    in_function: bool,
+    open: &mut Vec<PathBuf>,
+    touches: &mut Vec<(Touch, Key)>,
+) -> Vec<Body> {
+    let mut bodies: Vec<Body> = walk::forked(lists)
+        .into_iter()
+        .map(|forked| read_body_in(forked, in_function, open))
+        .collect();
+    for word in walk::forking(lists) {
+        touches.extend(alias_reads(word.text()));
+        match written_process(word) {
+            Some(Ok(program)) => bodies.push(read_body_in(&program.lists, in_function, open)),
+            Some(Err(())) => touches.extend(unknown()),
+            None => {}
+        }
+    }
+    bodies
 }
 
 // the names a declaration in a function makes local: none with `-g`, `export`, or options the build cannot read

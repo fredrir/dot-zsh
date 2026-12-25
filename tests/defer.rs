@@ -1735,6 +1735,12 @@ fn a_unit_that_can_tell_it_was_queued_stays_in_place() {
         ("late_line=$LINENO\n", "reads LINENO"),
         ("zle && late_zle=1\n", "reads zle"),
         ("late_flags=$-\n", "reads option monitor"),
+        ("late_at=${(%):-%i}\n", "reads %i"),
+        ("print -P '%N' >/dev/null\n", "reads %N"),
+        (
+            "late_shown=${(%)PS4}\n",
+            "reads a prompt not written where it is expanded",
+        ),
     ] {
         let root = fixture();
         append(&root.path().join("zsh/late.zsh"), unit);
@@ -1866,6 +1872,46 @@ fn later_code_that_uses_what_a_unit_leaves_for_it_keeps_the_unit_in_place() {
             "bindkey -N late-map\n",
             "bindkey -A late-map main",
             "bindkey late-map * changed later",
+        ),
+        (
+            "alias late_al='print -r -- aliased'\n",
+            "cat <(late_al) | read seen",
+            "alias late_al changed later",
+        ),
+        (
+            "alias late_al='print -r -- aliased'\n",
+            "alias other_al='late_al'\ntypeset -g seen=$(other_al)",
+            "alias late_al changed later",
+        ),
+        (
+            "alias -g LATE_G='global-value'\n",
+            "typeset -ga seen\nseen=(LATE_G)",
+            "alias LATE_G changed later",
+        ),
+        (
+            "alias -g LATE_G='global-value'\n",
+            "other_fn() { print -r -- x > LATE_G }",
+            "alias LATE_G changed later",
+        ),
+        (
+            "export LATE_ENV=1\n",
+            "typeset -g seen=$(cat =(printenv LATE_ENV))",
+            "exported variable * changed later",
+        ),
+        (
+            "zmodload zsh/regex\n",
+            "[[ $HOME -regex-match / ]] && typeset -g seen=1",
+            "module zsh/regex changed later",
+        ),
+        (
+            "typeset -ga late_out=(b)\n",
+            "typeset -ga seen=(a b)\nseen=(${seen:|late_out})",
+            "var late_out changed later",
+        ),
+        (
+            "typeset -g late_n=1\n",
+            "typeset -g seen=abc\nseen=${seen:0:(late_n)}",
+            "var late_n changed later",
         ),
     ] {
         let root = fixture();

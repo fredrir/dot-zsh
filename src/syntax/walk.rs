@@ -534,6 +534,20 @@ pub(crate) fn forked(lists: &[List]) -> Vec<&[List]> {
     out
 }
 
+/// The words outside function bodies that run code of their own: one holding a substitution,
+/// and one that begins `=(`, which the parser leaves a word.
+pub(crate) fn forking(lists: &[List]) -> Vec<&Word> {
+    let mut out = Vec::new();
+    super::tree::words_outside_functions(lists, &mut |word| {
+        let expansions = word.expansions();
+        let forks = !expansions.substitutions.is_empty() || !expansions.processes.is_empty();
+        if forks || word.text().starts_with("=(") {
+            out.push(word);
+        }
+    });
+    out
+}
+
 pub(crate) fn any_word(lists: &[List], test: &dyn Fn(&str) -> bool) -> bool {
     let mut found = false;
     super::tree::all_words(lists, &mut |word| found |= test(word.text()));
