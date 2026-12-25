@@ -6,8 +6,11 @@ use std::time::Duration;
 
 use super::cache::{self, Cache, Key, Outcome};
 use super::env::{Inherited, Vars};
+use super::observe;
 use crate::diag::Result;
 use crate::eval::state::State;
+
+const FORM: &str = "output-form";
 
 pub(crate) struct Folder {
     allowed: Vec<Vec<String>>,
@@ -56,6 +59,34 @@ impl Folder {
 
     pub(crate) fn run_cached(&mut self, argv: &[String], state: &State) -> Result<Outcome> {
         self.output(argv, state, true)
+    }
+
+    /// Whether the command prints what `form` accepts. A yes is kept as the
+    /// command's output would be; a no is asked again by the next build.
+    pub(crate) fn prints(
+        &mut self,
+        argv: &[String],
+        state: &State,
+        form: fn(&str) -> bool,
+    ) -> bool {
+        let Some(Some(program)) = state.command(&argv[0]) else {
+            return false;
+        };
+        let identity: Vec<String> = [FORM.to_string()]
+            .into_iter()
+            .chain(argv.iter().cloned())
+            .collect();
+        let key = Key::new(&identity, &program, &self.inherited.command(state));
+        if key.as_ref().is_some_and(|key| self.cache.confirmed(key)) {
+            return true;
+        }
+        let printed =
+            observe::aside(|| matches!(self.run(argv, state), Ok(Ok(output)) if form(&output)));
+        match (printed, key) {
+            (true, Some(key)) => self.cache.confirm(key),
+            _ => observe::volatile(),
+        }
+        printed
     }
 
     fn output(&mut self, argv: &[String], state: &State, keep: bool) -> Result<Outcome> {

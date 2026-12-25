@@ -837,16 +837,15 @@ fn command_output_is_kept_until_the_program_or_its_checkout_changes() {
     fs::remove_file(&log).unwrap();
     let again = build(root.path(), &[]);
     assert!(again.stdout.contains("current"), "{}", again.stdout);
-    assert_eq!(build_log(root.path()), "atuin\n");
+    assert_eq!(build_log(root.path()), "");
 
-    fs::remove_file(&log).unwrap();
     executable(
         &root.path().join("bin/tool"),
         &TOOL.replace("tool_zero", "tool_zero2"),
     );
     let changed = build(root.path(), &[]);
     assert!(changed.stdout.contains("updated"), "{}", changed.stdout);
-    assert_eq!(build_log(root.path()), "tool\natuin\n");
+    assert_eq!(build_log(root.path()), "tool\n");
 
     fs::remove_file(&log).unwrap();
     fs::write(&head, "def\n").unwrap();

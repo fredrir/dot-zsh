@@ -122,6 +122,23 @@ impl Cache {
         Ok(outcome)
     }
 
+    /// Whether `key` holds a yes from an earlier build or this one.
+    pub(crate) fn confirmed(&mut self, key: &Key) -> bool {
+        let known = self.used.get(key).or_else(|| self.stored.get(key)).cloned();
+        match known {
+            Some(yes @ Ok(_)) => {
+                self.used.insert(key.clone(), yes);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn confirm(&mut self, key: Key) {
+        self.ran = true;
+        self.used.insert(key, Ok(String::new()));
+    }
+
     pub(crate) fn save(&self) -> Result<bool> {
         let Some(path) = &self.path else {
             return Ok(false);
