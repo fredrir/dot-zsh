@@ -581,9 +581,9 @@ fn failure(error: &io::Error) -> u64 {
         .finish()
 }
 
-/// This program's file, as named and as `stat` gives it.
+/// This program's file, links resolved, and what `stat` gives for it.
 pub(crate) fn program() -> Option<(PathBuf, Sig)> {
-    let path = std::env::current_exe().ok()?;
+    let path = fs::canonicalize(std::env::current_exe().ok()?).ok()?;
     let sig = Sig::of(&fs::metadata(&path).ok()?);
     Some((path, sig))
 }

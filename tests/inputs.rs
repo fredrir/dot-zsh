@@ -305,6 +305,38 @@ fn a_build_that_fails_leaves_no_record() {
 }
 
 #[test]
+fn a_record_that_cannot_be_written_or_removed_fails_no_build() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = marked();
+    let read_only = |ran: fn(&Path) -> Ran| {
+        let output = output(home.path());
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o500)).unwrap();
+        let ran = ran(home.path());
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o700)).unwrap();
+        ran
+    };
+    fs::write(home.path().join("conf/unrelated"), "").unwrap();
+    assert!(from_record(&read_only(build)));
+
+    let kept = read_only(|home| {
+        let path = format!(
+            "{}:{}:/usr/bin:/bin",
+            home.join("bin").display(),
+            home.join("empty").display()
+        );
+        dot_zsh(home).env("PATH", path).run()
+    });
+    assert!(kept.success() && !from_record(&kept), "{kept:?}");
+    assert!(kept.stdout.contains("  current  "), "{kept:?}");
+    assert!(from_record(&build(home.path())));
+
+    fs::remove_file(record(home.path())).unwrap();
+    let unwritten = read_only(build);
+    assert!(unwritten.stdout.contains("  current  "), "{unwritten:?}");
+    assert!(!record(home.path()).exists());
+}
+
+#[test]
 fn a_build_that_ran_a_command_its_cache_does_not_keep_leaves_no_record() {
     let home = tree_pairs(&[
         ("zdot/.zshrc", "export ATUIN_SESSION=$(atuin uuid)\n"),

@@ -43,7 +43,7 @@ fn a_record_gives_back_what_a_build_would_print_while_its_answers_hold() {
     let source = root.path().join("rc.zsh");
     fs::write(&source, "one").unwrap();
     let before = environment("value");
-    save(root.path(), None, recorded(&source, &before), &built()).unwrap();
+    save(root.path(), None, recorded(&source, &before), &built());
 
     let unchanged: Vec<Built> = built().iter().map(Built::unchanged).collect();
     assert!(!unchanged[0].changed && unchanged[0].refreshed.is_empty());
@@ -64,7 +64,7 @@ fn a_record_from_another_program_or_version_is_not_trusted() {
     let source = root.path().join("rc.zsh");
     fs::write(&source, "one").unwrap();
     let environment = environment("value");
-    save(root.path(), None, recorded(&source, &environment), &built()).unwrap();
+    save(root.path(), None, recorded(&source, &environment), &built());
     let file = root.path().join(FILE);
     let text = fs::read_to_string(&file).unwrap();
     let record: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -93,13 +93,13 @@ fn a_volatile_record_is_not_saved_and_forgetting_one_removes_it() {
     let environment = environment("value");
     let mut trace = recorded(&source, &environment);
     trace.volatile = true;
-    save(root.path(), None, trace, &built()).unwrap();
+    save(root.path(), None, trace, &built());
     assert!(!root.path().join(FILE).exists());
 
-    save(root.path(), None, recorded(&source, &environment), &built()).unwrap();
+    save(root.path(), None, recorded(&source, &environment), &built());
     assert!(root.path().join(FILE).exists());
-    forget(root.path()).unwrap();
+    forget(root.path());
     assert!(!root.path().join(FILE).exists());
-    forget(root.path()).unwrap();
+    forget(root.path());
     assert!(current(root.path(), None, &environment).is_none());
 }

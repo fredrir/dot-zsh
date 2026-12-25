@@ -3,6 +3,9 @@
 //! a build prints the same lines and writes nothing, so it is skipped. The
 //! record is written only by a build that found nothing left to change, by a
 //! check after its last write, and is removed before a build writes anything.
+//!
+//! The record only saves work, and the outputs it vouches for are among its
+//! questions, so one that cannot be written or removed is no error.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,7 +13,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{Built, Environment};
-use crate::diag::{Action, IoContext, Result};
 use crate::exec;
 use crate::exec::observe::{self, Question, Sig, Trace};
 
@@ -43,22 +45,13 @@ pub(super) fn current(
     (same && holds()).then_some(manifest.built)
 }
 
-pub(super) fn forget(output: &Path) -> Result<()> {
-    let path = output.join(FILE);
-    match std::fs::remove_file(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        removed => removed.context(Action::Remove, &path),
-    }
+pub(super) fn forget(output: &Path) {
+    let _ = std::fs::remove_file(output.join(FILE));
 }
 
-pub(super) fn save(
-    output: &Path,
-    config: Option<&Path>,
-    trace: Trace,
-    built: &[Built],
-) -> Result<()> {
+pub(super) fn save(output: &Path, config: Option<&Path>, trace: Trace, built: &[Built]) {
     let Some(program) = observe::program().filter(|_| !trace.volatile) else {
-        return Ok(());
+        return;
     };
     let manifest = Manifest {
         version: VERSION.to_string(),
@@ -67,20 +60,14 @@ pub(super) fn save(
         built: built.iter().map(Built::unchanged).collect(),
         seen: trace.seen.into_iter().collect(),
     };
-    let Ok(text) = serde_json::to_vec(&manifest) else {
-        return Ok(());
-    };
     let path = output.join(FILE);
-    let mut staged = exec::staging(&path, ".tmp")?;
-    staged
-        .as_file_mut()
-        .write_all(&text)
-        .context(Action::Write, &path)?;
-    staged
-        .persist(&path)
-        .map_err(|error| error.error)
-        .context(Action::Write, &path)?;
-    Ok(())
+    let (Ok(text), Ok(mut staged)) = (serde_json::to_vec(&manifest), exec::staging(&path, ".tmp"))
+    else {
+        return;
+    };
+    if staged.as_file_mut().write_all(&text).is_ok() {
+        let _ = staged.persist(&path);
+    }
 }
 
 #[cfg(test)]

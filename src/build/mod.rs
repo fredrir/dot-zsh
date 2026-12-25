@@ -63,7 +63,7 @@ pub fn build(options: &Options) -> Result<Vec<Built>> {
             return Ok(built);
         }
         if !options.dry_run {
-            manifest::forget(output)?;
+            manifest::forget(output);
         }
     }
     let (ran, trace) = observe::record(|| {
@@ -73,7 +73,7 @@ pub fn build(options: &Options) -> Result<Vec<Built>> {
     });
     let (ran, output) = ran?;
     if ran.settled {
-        manifest::save(&output, config, trace, &ran.built)?;
+        manifest::save(&output, config, trace, &ran.built);
     }
     Ok(ran.built)
 }
