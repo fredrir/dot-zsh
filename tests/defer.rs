@@ -1328,6 +1328,10 @@ fn later_code_that_uses_what_a_unit_loads_copies_or_names_keeps_the_unit_in_plac
             "typeset -g late_at=2\n",
             "late_arr=(a b c); typeset -g picked=$late_arr[late_at]",
         ),
+        (
+            "path=($HOME/tools $path)\n",
+            "has_cmd $SOME_TOOL && typeset -g found=1",
+        ),
     ] {
         let root = fixture();
         append(&root.path().join("zsh/late.zsh"), unit);
