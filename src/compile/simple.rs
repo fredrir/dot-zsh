@@ -114,6 +114,7 @@ impl Compiler {
                 false,
             ),
             Some(Known::Compinit) if callable.is_none() => {
+                self.sticky.dumps.extend(self.dump_place(args));
                 self.builtin(command, args, reserved(simple), &effects);
                 (self.checked_compinit(simple, rewrite, cx), false)
             }

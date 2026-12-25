@@ -1,6 +1,7 @@
 //! Runs a command in its own process group and captures bounded output; the
 //! group is killed once the command exits, so descendants holding its pipes
-//! cannot stall the read, and when the timeout passes.
+//! cannot stall the read, and when the timeout passes. A command closes its
+//! pipes a moment before it can be reaped, so that wait starts short.
 
 use std::io::{self, ErrorKind, Read};
 use std::os::fd::AsFd;
@@ -14,10 +15,14 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 
+use super::observe;
+
 const STDOUT_LIMIT: usize = 1024 * 1024;
 const STDERR_LIMIT: usize = 64 * 1024;
 
 const TICK: Duration = Duration::from_millis(5);
+
+const REAP: Duration = Duration::from_micros(20);
 
 #[derive(Debug)]
 pub(crate) struct Captured {
@@ -28,6 +33,7 @@ pub(crate) struct Captured {
 }
 
 pub(crate) fn output(command: &mut Command, timeout: Duration) -> io::Result<Captured> {
+    observe::volatile();
     if timeout.is_zero() {
         return Err(io::Error::new(ErrorKind::TimedOut, "command timed out"));
     }
@@ -37,6 +43,7 @@ pub(crate) fn output(command: &mut Command, timeout: Duration) -> io::Result<Cap
     let mut stdout = Pipe::new(group.child.stdout.take(), STDOUT_LIMIT)?;
     let mut stderr = Pipe::new(group.child.stderr.take(), STDERR_LIMIT)?;
     let mut status = None;
+    let mut reap = REAP;
     loop {
         let progress = stdout.drain()? | stderr.drain()?;
         if status.is_none() {
@@ -60,7 +67,10 @@ pub(crate) fn output(command: &mut Command, timeout: Duration) -> io::Result<Cap
         if remaining.is_zero() {
             return Err(io::Error::new(ErrorKind::TimedOut, "command timed out"));
         }
-        if !progress {
+        if stdout.ended && stderr.ended {
+            std::thread::sleep(reap.min(remaining));
+            reap = (reap * 2).min(TICK);
+        } else if !progress {
             let mut ready: Vec<PollFd> = [
                 (!stdout.ended).then(|| stdout.reader.as_fd()),
                 (!stderr.ended).then(|| stderr.reader.as_fd()),
@@ -84,6 +94,7 @@ struct Group {
 }
 
 impl Group {
+    #[expect(clippy::disallowed_methods, reason = "the one place a command starts")]
     fn spawn(command: &mut Command) -> io::Result<Self> {
         Ok(Self {
             child: command.process_group(0).spawn()?,

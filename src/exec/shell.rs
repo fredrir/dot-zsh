@@ -4,6 +4,11 @@
 //! shell. Whatever is left in the shell's session, or carries its marker
 //! variable, is killed with it.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "reads its own scratch directories; a build that runs it is volatile unless its cache keeps the run"
+)]
+
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read};
 use std::os::fd::AsFd;
@@ -18,6 +23,7 @@ use pty_process::Size;
 use pty_process::blocking::{Command, Pty, open};
 
 use super::env::{self, Vars};
+use super::observe;
 use super::session::Session;
 use crate::diag::{Action, Error, IoContext, Result};
 use crate::emit::compdump;
@@ -98,6 +104,7 @@ pub(crate) fn run(
     hook: &str,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
+    observe::volatile();
     let label = startup.label();
     let zdotdir = prepare(launch, scratch, startup, hook).map_err(|source| Error::Prepare {
         label,

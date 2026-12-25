@@ -52,6 +52,38 @@ fn a_call_the_build_cannot_read_is_not_guarded() {
     }
 }
 
+// `?` stands for a word the build does not know
+fn dump_of(args: &str) -> Option<Dumped> {
+    let args: Vec<Option<String>> = args
+        .split_whitespace()
+        .map(|arg| (arg != "?").then(|| arg.to_string()))
+        .collect();
+    dumped(&args)
+}
+
+#[test]
+fn the_dump_is_the_word_after_d_as_compinit_reads_its_options() {
+    assert_eq!(dump_of(""), Some(Dumped::Default));
+    assert_eq!(dump_of("-i -u -C -w -D"), Some(Dumped::Default));
+    assert_eq!(dump_of("-d"), Some(Dumped::Default));
+    assert_eq!(dump_of("-d file"), Some(Dumped::Word(1)));
+    assert_eq!(dump_of("-u -d ? -i"), Some(Dumped::Word(2)));
+    assert_eq!(dump_of("-d one -d two"), Some(Dumped::Word(3)));
+    assert_eq!(dump_of("-d -C"), Some(Dumped::Default));
+    assert_eq!(dump_of("-d -Q"), Some(Dumped::Default));
+    assert_eq!(dump_of("-d -i"), Some(Dumped::Word(1)));
+    assert_eq!(dump_of("-D -d file"), Some(Dumped::Word(2)));
+    assert_eq!(dump_of("file -d other"), Some(Dumped::Default));
+    assert_eq!(dump_of("-d one rest -d two"), Some(Dumped::Word(1)));
+}
+
+#[test]
+fn an_option_the_build_does_not_know_leaves_the_dump_unknown() {
+    assert_eq!(dump_of("?"), None);
+    assert_eq!(dump_of("-u ? -d file"), None);
+    assert_eq!(dump_of("-d file ?"), None);
+}
+
 fn found(text: &str) -> Option<Found> {
     let script = Script::parse(text.to_string()).unwrap();
     let lists = &script.program.lists;

@@ -3,10 +3,11 @@
 //! that binding defines, and emits it as code that runs while the widgets and
 //! the plugin's settings are what they were then; otherwise the plugin binds them.
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use crate::diag::{Declined, Error, Result};
 use crate::exec::cache::{Cache, Key, Outcome};
+use crate::exec::observe;
 use crate::exec::shell::{self, Startup};
 use crate::syntax::quote;
 use crate::syntax::script;
@@ -123,9 +124,8 @@ impl Binding {
 pub(crate) fn binding(
     cache: &mut Cache,
     launch: &shell::Launch,
-    bundle: &Path,
     text: &str,
-    prepare: impl FnOnce() -> Result<()>,
+    prepare: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<Binding, Declined> {
     let hook = format!("{KEY}{HOOK}");
     let identity = [
@@ -136,15 +136,12 @@ pub(crate) fn binding(
     let key = Key::new(&identity, launch.zsh, &launch.env);
     let dump = cache
         .get_or_run(key, || -> Result<Outcome> {
-            prepare()?;
-            let scratch = tempfile::Builder::new()
-                .prefix("dot-zsh-autosuggest.")
-                .tempdir()
-                .map_err(Error::Scratch)?;
+            let bundle = prepare()?;
+            let scratch = observe::scratch("dot-zsh-autosuggest.").map_err(Error::Scratch)?;
             let dump = shell::run(
                 launch,
                 scratch.path(),
-                &Startup::Bundle(&[], Some(bundle)),
+                &Startup::Bundle(&[], Some(&bundle)),
                 &hook,
                 shell::TIMEOUT,
             )?;

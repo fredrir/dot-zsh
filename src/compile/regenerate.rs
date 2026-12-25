@@ -16,6 +16,7 @@ use crate::diag::{Action, Declined, Error, IoContext, Result};
 use crate::eval::expand::{Env, Var};
 use crate::exec::cache::{Key, Outcome};
 use crate::exec::env::Vars;
+use crate::exec::observe;
 use crate::syntax::quote;
 use crate::syntax::script::{self, Script};
 
@@ -101,7 +102,7 @@ impl Compiler {
     pub(super) fn overlay_regenerated(&mut self) -> bool {
         let mut changed = false;
         for generated in &self.progress.generated {
-            let read = || std::fs::read_to_string(&generated.path).ok();
+            let read = || observe::read_to_string(&generated.path).ok();
             if self.sticky.regenerated.contains_key(&generated.path)
                 || read().as_deref() == Some(generated.text.as_str())
             {
@@ -147,10 +148,7 @@ fn sandbox(origin: &Path, zsh: &Var, job: &str) -> Option<String> {
 }
 
 fn run(zsh: &Path, code: &str, name: &str, env: &Vars) -> Result<Outcome> {
-    let scratch = tempfile::Builder::new()
-        .prefix("dot-zsh-completion.")
-        .tempdir()
-        .map_err(Error::Scratch)?;
+    let scratch = observe::scratch("dot-zsh-completion.").map_err(Error::Scratch)?;
     let completions = scratch.path().join("completions");
     std::fs::create_dir_all(&completions).context(Action::Create, &completions)?;
     let mut command = Command::new(zsh);
@@ -163,7 +161,7 @@ fn run(zsh: &Path, code: &str, name: &str, env: &Vars) -> Result<Outcome> {
         .stdin(Stdio::null());
     let captured = output(&mut command, TIMEOUT).map_err(Error::Job)?;
     let file = completions.join(format!("_{name}"));
-    Ok(match std::fs::read_to_string(&file) {
+    Ok(match observe::read_to_string(&file) {
         Ok(text) if !text.trim().is_empty() => Ok(text),
         _ if !captured.status.success() => Err(format!("job failed: {}", captured.status)),
         _ => Err("job wrote no file".to_string()),
