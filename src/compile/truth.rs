@@ -222,6 +222,9 @@ impl Compiler {
 
     fn arithmetic_truth(&self, expr: &str, decide: Decide) -> Option<bool> {
         let expr = expr.trim();
+        if binds_looser(expr) {
+            return None;
+        }
         for operator in ["||", "&&"] {
             if let Some((left, right)) = split_at_last_top_level(expr, operator) {
                 let left = self.arithmetic_truth(left, decide);
@@ -372,6 +375,32 @@ const PARAMETER_MODULE: &[&str] = &[
     "userdirs",
     "usergroups",
 ];
+
+// An operator zsh applies after `||` and `&&`, outside every bracket: `,`,
+// `? :`, `^^` or an assignment. The expression is then not its parts at `||`
+// and `&&`, and the build does not decide it.
+fn binds_looser(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut depth = 0usize;
+    bytes.iter().enumerate().any(|(at, byte)| {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        let before = at.checked_sub(1).and_then(|at| bytes.get(at));
+        let after = bytes.get(at + 1);
+        depth == 0
+            && match byte {
+                b',' | b'?' | b':' => true,
+                b'^' => after == Some(&b'^'),
+                b'=' => {
+                    !matches!(before, Some(b'=' | b'!' | b'<' | b'>')) && after != Some(&b'=')
+                }
+                _ => false,
+            }
+    })
+}
 
 fn split_at_last_top_level<'a>(expr: &'a str, operator: &str) -> Option<(&'a str, &'a str)> {
     let mut depth = 0usize;
