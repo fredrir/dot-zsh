@@ -113,10 +113,12 @@ impl Folder {
             Some(None) => return Ok(Err(format!("{}: not found", argv[0]))),
             None => return Ok(Err(format!("{}: search path unknown", argv[0]))),
         };
-        let key = keep.then(|| Key::new(argv, &program, env)).flatten();
         let timeout = self.timeout;
-        self.cache
-            .get_or_run(key, || cache::run(argv, &program, env, timeout))
+        let run = || cache::run(argv, &program, env, timeout);
+        match keep.then(|| Key::new(argv, &program, env)).flatten() {
+            Some(key) => self.cache.get_or_run(Some(key), run),
+            None => self.cache.run_unkept(argv, &program, env, run),
+        }
     }
 }
 

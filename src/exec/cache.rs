@@ -1,17 +1,21 @@
 //! Command output kept between builds. Like `cached_eval`'s runtime cache,
 //! an entry holds until the program changes, and also until its environment does.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::process::output;
 use serde::{Deserialize, Serialize};
 
+use super::ahead::Ahead;
 use super::env::Vars;
 use super::git;
 use super::observe;
+use super::probe::Check;
 use crate::diag::{Error, Result};
 use crate::syntax::script;
 
@@ -63,6 +67,9 @@ fn is_script(program: &Path) -> bool {
 
 pub(crate) type Outcome = Result<String, String>;
 
+/// A command the cache does not keep: its words, program and environment.
+type Unkept = (Vec<String>, PathBuf, Vars);
+
 #[derive(Serialize, Deserialize)]
 struct Entry {
     key: Key,
@@ -74,6 +81,10 @@ pub(crate) struct Cache {
     path: Option<PathBuf>,
     stored: BTreeMap<Key, Outcome>,
     used: BTreeMap<Key, Outcome>,
+    found: BTreeMap<Key, Outcome>,
+    unkept: BTreeMap<Unkept, Outcome>,
+    found_unkept: BTreeMap<Unkept, Outcome>,
+    ahead: Option<Ahead>,
 }
 
 impl Cache {
@@ -91,8 +102,108 @@ impl Cache {
         Self {
             path: Some(path),
             stored,
-            used: BTreeMap::new(),
+            ..Self::default()
         }
+    }
+
+    /// This cache for a compile that takes for granted what `ahead` describes.
+    pub(crate) fn ahead(mut self, taken: &Rc<Cell<bool>>) -> Self {
+        self.ahead = Some(Ahead::new(taken));
+        self
+    }
+
+    /// This cache as it is now, for a compile that starts over.
+    pub(crate) fn again(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            stored: self.stored.clone(),
+            used: self.used.clone(),
+            found: self.found.clone(),
+            unkept: BTreeMap::new(),
+            found_unkept: self.found_unkept.clone(),
+            ahead: None,
+        }
+    }
+
+    /// What `dropped`, the cache of a compile that was dropped, ran or looked
+    /// up need not be run again: it is found as if it had just been run.
+    pub(crate) fn knowing(mut self, dropped: Option<Cache>) -> Self {
+        if let Some(dropped) = dropped {
+            self.found.extend(dropped.used);
+            self.found_unkept.extend(dropped.unkept);
+        }
+        self
+    }
+
+    /// Runs a command the cache does not keep, unless a compile of this build
+    /// that was dropped ran it.
+    pub(crate) fn run_unkept<E>(
+        &mut self,
+        argv: &[String],
+        program: &Path,
+        env: &Vars,
+        run: impl FnOnce() -> Result<Outcome, E>,
+    ) -> Result<Outcome, E> {
+        observe::volatile();
+        let name = (argv.to_vec(), program.to_path_buf(), env.clone());
+        if let Some(outcome) = self.found_unkept.get(&name) {
+            return Ok(outcome.clone());
+        }
+        let outcome = run()?;
+        if self.ahead.is_some() {
+            self.unkept.insert(name, outcome.clone());
+        }
+        Ok(outcome)
+    }
+
+    fn known(&self, key: &Key) -> Option<&Outcome> {
+        let kept = self.used.get(key).or_else(|| self.stored.get(key));
+        kept.or_else(|| self.found.get(key))
+    }
+
+    /// Whether `key`, whose answer is not known, is taken to have the answer
+    /// `check` passes with; zsh is asked when the compile is done.
+    pub(crate) fn assume(&mut self, key: &Key, check: impl FnOnce() -> Check) -> bool {
+        self.known(key).is_none()
+            && self
+                .ahead
+                .as_mut()
+                .is_some_and(|ahead| ahead.assume(key, check))
+    }
+
+    /// Whether `job`, whose outcome is not known, now runs beside the compile
+    /// and is taken to end well.
+    pub(crate) fn start(
+        &mut self,
+        key: &Key,
+        job: impl FnOnce() -> Option<Outcome> + Send + 'static,
+    ) -> bool {
+        self.known(key).is_none()
+            && self
+                .ahead
+                .as_mut()
+                .is_some_and(|ahead| ahead.start(key, job))
+    }
+
+    /// Waits for the jobs started; what each wrote is then as if run in turn.
+    pub(crate) fn join(&mut self) {
+        let wrote = self.ahead.as_mut().map(Ahead::join);
+        self.used.extend(wrote.into_iter().flatten());
+    }
+
+    /// The outcome of a job that was started and has been waited for.
+    pub(crate) fn wrote(&self, key: &Key) -> Option<&String> {
+        self.used.get(key).and_then(|outcome| outcome.as_ref().ok())
+    }
+
+    /// Asks what was taken for granted; whether all of it held.
+    pub(crate) fn settle(&mut self) -> bool {
+        let Some(ahead) = self.ahead.take() else {
+            return true;
+        };
+        let (held, answers) = ahead.settle();
+        self.used.extend(answers);
+        held
     }
 
     pub(crate) fn get_or_run<E>(
@@ -104,7 +215,7 @@ impl Cache {
             observe::volatile();
             return run();
         };
-        if let Some(outcome) = self.used.get(&key).or_else(|| self.stored.get(&key)) {
+        if let Some(outcome) = self.known(&key) {
             let outcome = outcome.clone();
             self.used.insert(key, outcome.clone());
             return Ok(outcome);
@@ -116,8 +227,7 @@ impl Cache {
 
     /// Whether `key` holds a yes from an earlier build or this one.
     pub(crate) fn confirmed(&mut self, key: &Key) -> bool {
-        let known = self.used.get(key).or_else(|| self.stored.get(key)).cloned();
-        match known {
+        match self.known(key).cloned() {
             Some(yes @ Ok(_)) => {
                 self.used.insert(key.clone(), yes);
                 true

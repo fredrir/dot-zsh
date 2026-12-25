@@ -1,3 +1,9 @@
+//! Compiles one target. The compile first takes for granted what
+//! `exec::ahead` describes; when that did not hold it is dropped, with every
+//! question it asked, and the target is compiled again waiting for each answer.
+
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use super::artifacts::{File, Guard};
@@ -11,6 +17,7 @@ use crate::emit;
 use crate::eval::state::State;
 use crate::exec::cache::Cache;
 use crate::exec::fold::Folder;
+use crate::exec::observe;
 
 pub(super) struct Compiled {
     pub output: Output,
@@ -37,6 +44,26 @@ impl Compiled {
 }
 
 pub(super) fn compile(plan: &Plan, target: &Target, cache: Cache) -> Result<Compiled> {
+    let (again, taken) = (cache.again(), Rc::new(Cell::new(false)));
+    let mut dropped = None;
+    let ahead = observe::attempt(|| match once(plan, target, cache.ahead(&taken)) {
+        Ok(mut compiled) => match compiled.output.cache.settle() {
+            true => Some(Ok(compiled)),
+            false => {
+                dropped = Some(compiled.output.cache);
+                None
+            }
+        },
+        Err(error) if !taken.get() => Some(Err(error)),
+        Err(_) => None,
+    });
+    match ahead {
+        Some(compiled) => compiled,
+        None => once(plan, target, again.knowing(dropped)),
+    }
+}
+
+fn once(plan: &Plan, target: &Target, cache: Cache) -> Result<Compiled> {
     let mut compiler = Compiler::new(settings(plan, target, cache)?);
     let (section, aliases) = match &target.system {
         Some(system) => {

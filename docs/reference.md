@@ -204,6 +204,8 @@ The build compiles the wordcode file (`.zwc`) with `$SHELL` if that is zsh, else
 
 A command that exits with an error is kept as a failure, like output. A command that could not start or finish is not kept; `cached_eval` of it is left to run. A command run only to read `ZDOTDIR` from `~/.zshenv` is kept like the rest.
 
+Two kinds of entry the cache does not hold yet are not waited for while a target compiles. zsh's checks of alias expansions are asked together once the target is compiled: a few zsh processes, each running its checks in turn, every check in a subshell of its own, so none sees what another did. Completion-file jobs run beside the compile. The compile goes on as if zsh read each expansion as the build does and each job wrote its file. When all of that held, each answer is kept as it would be had the build waited for it. When any did not, the build drops that compile, with every question it asked, and compiles the target again, waiting for each answer. Nothing the dropped compile ran is run again, with two exceptions: a job that failed, which runs a second time on its own, and a job whose command is not kept.
+
 ### Unchanged inputs
 
 `inputs.json` holds every question the last build asked outside itself, each with a 64-bit digest of the answer, and the line and notes that build printed for each target. The questions are:
@@ -318,7 +320,7 @@ A call the build cannot compile stays as written and is [code the build cannot r
 | `$(command -v name)` | Path on the build search path; kept for functions, aliases, builtins, function bodies, and loops. |
 | `compinit [-i] [-u] [-d FILE]` | `compinit -C` while the dump's stamp holds; see [Completion dump](#completion-dump). |
 | `command rm -f FILE...` | Runs `rm` only when a file is there; `FILE` is plain, or double-quoted with only `$`, `{`, `}` expansions. |
-| Background job writing `"$ZSH_CACHE_DIR/completions/_NAME"` | Run once by the build against a scratch cache, with `NAME` on the search path; its file is written by the build, and a `source` of it compiles the text written; the bundle runs the job only when the file is missing. Kept when it reads a zstyle set before it. |
+| Background job writing `"$ZSH_CACHE_DIR/completions/_NAME"` | Run once by the build against a scratch cache, with `NAME` on the search path, beside the rest of the compile and any other such job; its file is written by the build, and a `source` of it compiles the text written; the bundle runs the job only when the file is missing. A job that writes no file is run a second time on its own before it is left to runtime (see [Build cache](#build-cache)). Kept when it reads a zstyle set before it. |
 
 ### Build-time decisions
 

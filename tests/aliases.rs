@@ -522,3 +522,59 @@ fn an_alias_set_before_a_return_that_never_runs_stays_known() {
         shell(root.path(), false, None, DUMP)
     );
 }
+
+#[test]
+fn an_expansion_zsh_reads_otherwise_is_left_and_the_rest_are_kept_as_asked_alone() {
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/use.zsh"),
+        "f_first() { ll }\nf_always() { { ll } always { ll } }\nf_last() { e ll; grep x }\n",
+    )
+    .unwrap();
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert_eq!(
+        built.stderr.lines().collect::<Vec<_>>(),
+        [format!(
+            "dot-zsh: {}: aliases: zsh reads the expansion otherwise; not expanded",
+            root.path().join("zsh/use.zsh:2").display()
+        )]
+    );
+    let text = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert!(text.contains("f_first() { ls -F -l }"), "{text}");
+    assert!(
+        text.contains("f_always() { { ll } always { ll } }"),
+        "{text}"
+    );
+    assert!(
+        text.contains("f_last() { print -r -- E  ls -F -l; grep --color=auto x }"),
+        "{text}"
+    );
+    let expanded = |bundle| {
+        let functions = functions(root.path(), bundle);
+        let (_, rest) = functions.split_once("f_first: ").unwrap();
+        unquoted(rest)
+    };
+    assert_eq!(expanded(true), expanded(false));
+
+    let kept = fs::read_to_string(root.path().join(".cache/build/commands.json")).unwrap();
+    let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
+    let checks: Vec<&serde_json::Value> = kept
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["key"]["argv"][1] == "alias-expansion")
+        .map(|entry| &entry["outcome"])
+        .collect();
+    let same = checks.iter().filter(|outcome| outcome["Ok"] == "same\n");
+    assert_eq!((checks.len(), same.count()), (3, 2), "{checks:?}");
+    let other = checks.iter().find_map(|outcome| outcome["Err"].as_str());
+    assert!(
+        other.is_some_and(|text| text.ends_with(": exit status: 1")),
+        "{checks:?}"
+    );
+
+    let again = build(root.path());
+    assert!(again.stdout.contains("  current  "), "{again:?}");
+    assert_eq!(again.stderr, built.stderr);
+}

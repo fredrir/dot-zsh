@@ -74,7 +74,7 @@ impl Sig {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Trace {
     pub seen: BTreeMap<Question, u64>,
     pub volatile: bool,
@@ -133,6 +133,17 @@ pub(crate) fn record<T>(run: impl FnOnce() -> T) -> (T, Trace) {
     let value = run();
     let trace = RECORD.take().map(|record| record.trace).unwrap_or_default();
     (value, trace)
+}
+
+/// Runs `run`, and when it comes back with nothing forgets every question
+/// it asked, as if it had not run.
+pub(crate) fn attempt<T>(run: impl FnOnce() -> Option<T>) -> Option<T> {
+    let before = RECORD.with_borrow(|record| record.as_ref().map(|record| record.trace.clone()));
+    let value = run();
+    if let (None, Some(before)) = (&value, before) {
+        with(|record| record.trace = before);
+    }
+    value
 }
 
 /// Runs `run` unrecorded: what it reads is its own, as a kept command's
