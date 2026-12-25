@@ -203,6 +203,13 @@ pub(super) struct Sticky {
     pub dumps: BTreeSet<crate::emit::compdump::Place>,
 }
 
+impl Sticky {
+    // how many places the passes so far gave a reason to compile the target again
+    pub(super) fn recorded(&self) -> usize {
+        self.in_place.len() + self.trims.len() + self.regenerated.len()
+    }
+}
+
 // the statements at the head of a compinit section an earlier pass found it had to leave in place
 pub(super) struct Trim {
     pub lists: usize,

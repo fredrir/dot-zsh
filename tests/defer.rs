@@ -1313,6 +1313,37 @@ fn a_unit_kept_in_place_is_compiled_as_code_no_one_selected() {
 }
 
 #[test]
+fn what_a_dropped_pass_learned_of_the_mode_does_not_reach_the_next_pass() {
+    let selected = fixture();
+    let plain = fixture();
+    for root in [&selected, &plain] {
+        append(&root.path().join("zsh/late.zsh"), "late_var=1\n");
+        fs::write(root.path().join("zsh/extra.zsh"), "extra=1\n").unwrap();
+        append(
+            &root.path().join("zsh/after.zsh"),
+            "dir=$CONF\n[[ \"$(emulate)\" = zsh ]] || dir=/none\nsource $dir/extra.zsh\nafter_mode() { emulate sh }\nprint -r -- $late_var > /dev/null\n",
+        );
+    }
+    let config = plain.path().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("\"zsh/late.zsh\", ", "")).unwrap();
+    let bundle = |root: &Path| {
+        let text = fs::read_to_string(root.join(".cache/build/zshrc.zsh")).unwrap();
+        let body: Vec<&str> = text.lines().skip(2).collect();
+        body.join("\n").replace(&root.display().to_string(), "~")
+    };
+    let kept = notes(selected.path());
+    assert!(
+        kept.contains("zsh/late.zsh: var late_var changed later"),
+        "{kept}"
+    );
+    notes(plain.path());
+    let plain = bundle(plain.path());
+    assert!(!plain.contains("source $dir/extra.zsh"), "{plain}");
+    assert_eq!(bundle(selected.path()), plain);
+}
+
+#[test]
 fn a_unit_whose_status_the_next_statement_reads_stays_in_place() {
     let root = fixture();
     append(&root.path().join("zsh/late.zsh"), "false\n");

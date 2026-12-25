@@ -65,19 +65,35 @@ pub(super) fn compile(plan: &Plan, target: &Target, cache: Cache) -> Result<Comp
 
 fn once(plan: &Plan, target: &Target, cache: Cache) -> Result<Compiled> {
     let mut compiler = Compiler::new(settings(plan, target, cache)?);
-    let (section, aliases) = match &target.system {
-        Some(system) => {
-            let (section, aliases) = startup(&mut compiler, plan, target, system)?;
-            (Some(section), Some(aliases))
-        }
-        None => (None, None),
-    };
+    let (section, text) = compiler.passes(|compiler| pass(compiler, plan, target))?;
     let system = section
         .as_ref()
         .map(|section| matches!(section, Section::Compiled { .. }));
-    let (text, guard) = match section {
-        Some(Section::Compiled { text, guard }) => (text, Some(guard)),
-        _ => (String::new(), None),
+    let guard = match section {
+        Some(Section::Compiled { guard, .. }) => Some(guard),
+        _ => None,
+    };
+    let mut output = compiler.finish(text)?;
+    place_completions(&mut output);
+    Ok(Compiled {
+        output,
+        guard,
+        system,
+    })
+}
+
+// one pass over the target: its global startup files, then its own, as one text
+fn pass(
+    compiler: &mut Compiler,
+    plan: &Plan,
+    target: &Target,
+) -> Result<(Option<Section>, String)> {
+    let (section, aliases) = match &target.system {
+        Some(system) => {
+            let (section, aliases) = startup(compiler, plan, target, system)?;
+            (Some(section), Some(aliases))
+        }
+        None => (None, None),
     };
     if let Some(aliases) = &aliases {
         compiler.apply_aliases(&aliases.zshenv);
@@ -89,13 +105,11 @@ fn once(plan: &Plan, target: &Target, cache: Cache) -> Result<Compiled> {
         compiler.apply_aliases(&aliases.rcs);
     }
     let body = compiler.root(&target.entry)?;
-    let mut output = compiler.finish(text + &body)?;
-    place_completions(&mut output);
-    Ok(Compiled {
-        output,
-        guard,
-        system,
-    })
+    let text = match &section {
+        Some(Section::Compiled { text, .. }) => format!("{text}{body}"),
+        _ => body,
+    };
+    Ok((section, text))
 }
 
 fn settings(plan: &Plan, target: &Target, cache: Cache) -> Result<Settings> {

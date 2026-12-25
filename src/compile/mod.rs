@@ -186,23 +186,45 @@ impl Compiler {
             ..Cx::top(&parse)
         };
         let file = cx.open_file(path);
+        self.compile(&script, &cx.in_file(&file), false)
+            .map(|text| self.compile_queued(text, &cx))
+            .map_err(|reason| Error::Script {
+                path: path.to_path_buf(),
+                reason,
+            })
+    }
+
+    /// Runs `pass` over the target, global startup files included, until a pass
+    /// leaves no unit to compile in place and no completion file to read anew.
+    /// `pass` gives the text of the whole target beside what it made.
+    ///
+    /// A pass is run again only for a place it was the first to record: a unit
+    /// to keep in place, a compinit section to cut short, a completion file.
+    /// A place is recorded once and a recorded place is never a unit again, so
+    /// there is at most one more pass than there are places. A pass that asks
+    /// for another and recorded none is an error and not another pass.
+    pub(crate) fn passes<T>(
+        &mut self,
+        mut pass: impl FnMut(&mut Self) -> Result<(T, String)>,
+    ) -> Result<(T, String)> {
         loop {
             let mark = self.progress.mark();
-            let text = self
-                .compile(&script, &cx.in_file(&file), false)
-                .map(|text| self.compile_queued(text, &cx));
-            let again = match &text {
-                Ok(text) => self.overlay_regenerated() | self.units_refused(text),
+            let recorded = self.sticky.recorded();
+            let emulation_changed = self.sticky.emulation_changed;
+            let done = pass(self);
+            let again = match &done {
+                Ok((_, text)) => self.overlay_regenerated() | self.units_refused(text),
                 Err(_) => false,
             };
             if !again {
                 self.note_refused();
-                return text.map_err(|reason| Error::Script {
-                    path: path.to_path_buf(),
-                    reason,
-                });
+                return done;
+            }
+            if self.sticky.recorded() <= recorded {
+                return Err(Error::Unsettled);
             }
             self.progress.rewind(mark);
+            self.sticky.emulation_changed = emulation_changed;
         }
     }
 

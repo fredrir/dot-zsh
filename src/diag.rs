@@ -42,6 +42,8 @@ pub enum Error {
     Script { path: PathBuf, reason: Declined },
     #[error("{}", lines(.0))]
     Redefined(Vec<Redefinition>),
+    #[error("deferred code did not settle: a pass asked for another and recorded no place")]
+    Unsettled,
     #[error("{}: unsupported characters in output path", .0.display())]
     OutputPath(PathBuf),
     #[error("{}: not UTF-8", .0.display())]

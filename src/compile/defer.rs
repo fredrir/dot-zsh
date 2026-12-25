@@ -2,6 +2,7 @@
 //! plugins, `cached_eval` output, sourced files and oh-my-zsh's compinit
 //! section, each wrapped in a function and queued at its original place.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
@@ -159,14 +160,14 @@ impl Compiler {
         false
     }
 
-    // what was compiled as a unit differs from the same code compiled in place, so the target is compiled again
+    // what was compiled as a unit differs from the same code compiled in place, so the target is
+    // compiled again: once for a place, which is no unit from then on
     fn refuse(&mut self, place: &Path, window: bool, reason: Undeferred, settled: bool) {
-        let kept = Kept { reason, settled };
-        self.sticky
-            .in_place
-            .entry((place.to_path_buf(), window))
-            .or_insert(kept);
-        self.sticky.recompile = true;
+        let entry = self.sticky.in_place.entry((place.to_path_buf(), window));
+        if let Entry::Vacant(place) = entry {
+            place.insert(Kept { reason, settled });
+            self.sticky.recompile = true;
+        }
     }
 
     pub(super) fn nest_parts(&mut self, deeper: bool) {
