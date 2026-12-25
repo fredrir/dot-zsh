@@ -132,7 +132,7 @@ impl Compiler {
             }
             return;
         }
-        if let Some(lines) = lines {
+        if let Some(lines) = lines.filter(|_| !node.prompted_from_outside()) {
             edits.functions.push(script.byte_range(lines));
         }
         let owned = lines.is_some() && !names_file(&node.body.lists);

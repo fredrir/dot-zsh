@@ -476,6 +476,13 @@ impl Function {
         self.arguments.is_some()
     }
 
+    /// Whether an argument of an anonymous function may ask the prompt for a name:
+    /// zsh expands it where the function stands, not inside it.
+    pub(crate) fn prompted_from_outside(&self) -> bool {
+        let arguments = self.arguments.iter().flatten();
+        arguments.into_iter().any(|word| word.text().contains('%'))
+    }
+
     pub(crate) fn fingerprint(&self) -> u64 {
         fingerprint(&self.body.lists)
     }

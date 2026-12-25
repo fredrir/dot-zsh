@@ -33,9 +33,15 @@ impl Compiler {
         if cx.analysis {
             return;
         }
-        let definition =
-            lists.len() == 1 && matches!(walk::sole(&lists[0]), Some(Command::Function(_)));
-        if definition {
+        let function = match lists {
+            [list] => walk::sole(list).and_then(|command| match command {
+                Command::Function(node) => Some(node),
+                _ => None,
+            }),
+            _ => None,
+        };
+        let definition = function.is_some();
+        if function.is_some_and(|node| !node.prompted_from_outside()) {
             edits.functions.push(range.clone());
         }
         let layer = Layer {

@@ -1184,6 +1184,25 @@ fn an_anonymous_function_in_front_of_a_chain_has_its_lines_compiled() {
 }
 
 #[test]
+fn a_name_the_arguments_of_an_anonymous_function_ask_of_the_prompt_is_the_files() {
+    let root = fixture();
+    let part = "() {\n  typeset -g passed=$1 inside=${(%):-%N}\n} \"${(%):-%N}\"\n";
+    fs::write(root.path().join("zsh/parts/50-argued.zsh"), part).unwrap();
+    let plain = "() {\n  typeset -g plain=$1 within=${(%):-%N}\n} word\n";
+    fs::write(root.path().join("zsh/parts/51-plain.zsh"), plain).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let left = "50-argued.zsh: prompt file reference not rewritable; left to runtime";
+    assert!(built.stderr.contains(left), "{built:?}");
+    assert!(!built.stderr.contains("51-plain.zsh"), "{built:?}");
+    let report = r#"print -r -- "${passed:t} $inside $plain $within""#;
+    let sources = shell(root.path(), false, report, &[]);
+    let bundle = shell(root.path(), true, report, &[]);
+    assert_eq!(bundle.stdout, sources.stdout);
+    assert_eq!(sources.stdout, "50-argued.zsh (anon) word (anon)\n");
+}
+
+#[test]
 fn the_command_table_is_empty_until_something_left_in_the_bundle_reads_it() {
     let root = fixture();
     fs::write(root.path().join("zsh/parts/50-reads.zsh"), READS).unwrap();
