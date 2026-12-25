@@ -20,17 +20,14 @@ add_path() {
 }
 cached_eval() {
   () {
-    local cache=$1 bin=${commands[$2]:-$2} partial=$1.$$
+    local cache=$1 bin=$2 output
     shift
+    [[ $bin == */* ]] || bin=${commands[$bin]-}
     [[ -f $bin && -x $bin ]] || return
     [[ -f $cache && ! $bin -nt $cache ]] && return
+    output=$("$@" 2>/dev/null </dev/null) || return
     [[ -d ${cache:h} ]] || command mkdir -p -- "${cache:h}" || return
-    {
-      "$@" >|"$partial" 2>/dev/null </dev/null || { (($? < 128)) && : >|"$partial" } &&
-        command mv -f -- "$partial" "$cache"
-    } always {
-      [[ -e $partial ]] && command rm -f -- "$partial"
-    }
+    print -r -- "$output" >|"$cache.$$" && command mv -f -- "$cache.$$" "$cache"
   } "${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/eval/$1.zsh" "${@:2}" || return 0
   source "${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/eval/$1.zsh" "${@:2}"
 }
