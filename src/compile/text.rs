@@ -124,6 +124,11 @@ impl Compiler {
             } else if let Some((replacement, helper)) =
                 rules::substitute(self, inner, original, place)
             {
+                // text standing for a substitution inside `${...}` would be read as a name there
+                let replacement = match (substitution.in_param, helper) {
+                    (true, None) => quote::held(&replacement),
+                    _ => replacement,
+                };
                 let range = substitution.range.clone();
                 candidates
                     .edits

@@ -318,7 +318,7 @@ A call the build cannot compile stays as written and is [code the build cannot r
 | `$(atuin uuid)` | Native UUIDv7; runs `atuin uuid` when `/dev/urandom` or `epochtime` fails; kept when its output changes form. |
 | `$(locale LC_CTYPE)` | `${langinfo[CODESET]}`; runs `locale` when `zsh/langinfo` fails; kept when `locale` prints more than the codeset. |
 | `$(emulate)` | `zsh` at top level; kept once compiled code may change the emulation. |
-| `$(command -v name)` | Path on the build search path; kept for functions, aliases, builtins, function bodies, and loops. |
+| `$(command -v name)` | Path on the build search path; kept for functions, aliases, builtins, function bodies, and loops. Inside `${...}`, where bare text would be read as a parameter's name, this and `$(emulate)` become `${:-"text"}`. |
 | `$(alias ...)`, `$(bindkey ...)`, `$(zle -l ...)` that only list | The builtin runs in the shell that asks, not in a fork of it; see [Listings](#listings). |
 | `compinit [-i] [-u] [-d FILE]` | `compinit -C` while the dump's stamp holds; see [Completion dump](#completion-dump). |
 | `command rm -f FILE...` | Runs `rm` only when a file is there; `FILE` is plain, or double-quoted with only `$`, `{`, `}` expansions. |
