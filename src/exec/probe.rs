@@ -222,6 +222,28 @@ pub(crate) fn loads_module(zsh: &Path, module: &str, folder: &mut Folder) -> boo
     )
 }
 
+/// The file `autoload` reads function `name` from in a zsh that has read no
+/// startup file, when there is one.
+pub(crate) fn autoloads(zsh: &Path, name: &str, folder: &mut Folder) -> Option<String> {
+    let program = zsh.to_string_lossy().into_owned();
+    let identity = [program.clone(), "autoload".to_string(), name.to_string()];
+    let argv = [
+        program,
+        "-fc".to_string(),
+        "autoload -Uz +X -- \"$1\" 2>/dev/null && print -r -- $functions_source[$1]".to_string(),
+        "zsh".to_string(),
+        name.to_string(),
+    ];
+    let env = folder.inherited.zsh();
+    let found = folder.cache.get_or_run(Key::new(&identity, zsh, &env), || {
+        cache::run(&argv, zsh, &env, TIMEOUT)
+    });
+    match found {
+        Ok(Ok(output)) => Some(output.trim().to_string()).filter(|file| file.starts_with('/')),
+        _ => None,
+    }
+}
+
 pub(crate) fn shell(login: Option<&Path>, search: &State) -> Option<PathBuf> {
     login
         .filter(|shell| {

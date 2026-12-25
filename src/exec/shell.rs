@@ -51,7 +51,8 @@ const COMPDUMP: &str = "__dzv_compdump() {\n\
                         \\builtin functions -c __dzv_compdump compdump\n\
                         return __dzv_status\n\
                         }\n\
-                        \\builtin functions -c __dzv_compdump compdump\n";
+                        \\builtin functions -c __dzv_compdump compdump\n\
+                        \\builtin typeset -g _dot_zsh_dump_root=@SCRATCH@\n";
 
 const RESTORE: &str = "if (( __dzv_zdotdir_set )); then ZDOTDIR=$__dzv_zdotdir; else \\builtin unset ZDOTDIR; fi\n\
                        [[ $__dzv_global_rcs == on ]] && \\builtin setopt global_rcs\n";
