@@ -1,6 +1,11 @@
 //! `dot-zsh verify`: a login zsh from the bundle and one from the sources,
 //! on a pty, compared once each has run its deferred queue after the first
 //! prompt. Uses the bundle as built and runs no command line.
+//!
+//! The shells compared start one after the other from one scratch directory,
+//! so that its path is the same in both. A side's first start may write its
+//! completion dump and is then started again; for the sources that first
+//! start runs beside the bundle's, in a scratch directory of its own.
 
 pub mod compare;
 
@@ -12,7 +17,7 @@ use crate::build::{self, Environment, Layout};
 use crate::diag::{Action, Error, IoContext, Result, ZshError};
 use crate::emit::{compdump, wordcode};
 use crate::eval::state::State;
-use crate::exec::cache::Cache;
+use crate::exec::cache::{self, Cache};
 use crate::exec::observe;
 use crate::exec::probe;
 use crate::exec::shell::{self, Launch, Startup};
@@ -46,7 +51,8 @@ pub fn verify(config: Option<&Path>, direct: bool) -> Result<Verified> {
     let zdotdir = layout.zdotdir.clone().ok_or(Error::NoHome)?;
     let system_dir = layout.system_dir.clone();
     let zsh = shell_path(&environment)?;
-    let version = probe::shell_version(&zsh, &mut Cache::default(), &environment.inherited())?;
+    let mut kept = Cache::load(layout.output.join(cache::FILE));
+    let version = probe::shell_version(&zsh, &mut kept, &environment.inherited())?;
     for bundle in &bundles {
         let wordcode = wordcode::path(bundle);
         if !observe::is_file(bundle) {
@@ -115,7 +121,7 @@ impl Sides<'_> {
         let compare = |bundle_first: bool| -> Result<Vec<Difference>> {
             let (bundle, sources) = match bundle_first {
                 true => (
-                    self.settled(&self.bundle, &self.bundled)?,
+                    self.bundle_beside_warming_sources()?,
                     self.settled(&self.sources, &Startup::Sources)?,
                 ),
                 false => {
@@ -146,6 +152,19 @@ impl Sides<'_> {
         Ok(differences)
     }
 
+    fn bundle_beside_warming_sources(&self) -> Result<Dump> {
+        let cold = self
+            .sources
+            .kept
+            .is_some_and(|kept| shell::files(kept).is_ok_and(|files| files.is_empty()));
+        std::thread::scope(|scope| {
+            if cold {
+                scope.spawn(|| warm(&self.sources, &Startup::Sources));
+            }
+            self.settled(&self.bundle, &self.bundled)
+        })
+    }
+
     fn settled(&self, side: &Launch, startup: &Startup) -> Result<Dump> {
         let kept = side.kept.map(written).transpose()?;
         let first = self.dump(side, startup)?;
@@ -162,6 +181,15 @@ impl Sides<'_> {
             source,
         })
     }
+}
+
+// what this start dumps is dropped, and so is its failure: the start that is
+// compared fails the same way
+fn warm(side: &Launch, startup: &Startup) {
+    let Ok(scratch) = tempfile::Builder::new().prefix("dot-zsh-verify.").tempdir() else {
+        return;
+    };
+    let _ = shell::run(side, scratch.path(), startup, HOOK, shell::TIMEOUT);
 }
 
 type Stamp = Option<(SystemTime, u64)>;

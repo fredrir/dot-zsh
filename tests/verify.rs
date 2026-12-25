@@ -438,6 +438,42 @@ fn completion_dumps_stay_in_the_scratch_dir() {
 }
 
 #[test]
+fn the_sources_first_start_writes_its_dump_beside_the_bundles() {
+    let root = fixture();
+    append(
+        &root.path().join("zsh/rc.zsh"),
+        "print -r -- ${${DOT_ZSH_SKIP:+sources}:-bundle} >>$HOME/starts\n\
+         autoload -Uz compinit\ncompinit -d $ZSH_COMPDUMP\n",
+    );
+    let built = dot_zsh(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let verified = dot_zsh(root.path(), &["verify"]);
+    assert_eq!(verified.stdout, "bundle matches sources\n", "{verified:?}");
+    let starts = fs::read_to_string(root.path().join("starts")).unwrap();
+    let mut starts: Vec<&str> = starts.lines().collect();
+    assert_eq!(starts.len(), 4, "{starts:?}");
+    starts[..2].sort_unstable();
+    assert_eq!(starts, ["bundle", "sources", "bundle", "sources"]);
+}
+
+#[test]
+fn a_start_that_writes_nothing_is_the_one_compared() {
+    let root = fixture();
+    append(
+        &root.path().join("zsh/rc.zsh"),
+        "print -r -- ${${DOT_ZSH_SKIP:+sources}:-bundle} >>$HOME/starts\n",
+    );
+    let built = dot_zsh(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let verified = dot_zsh(root.path(), &["verify"]);
+    assert_eq!(verified.stdout, "bundle matches sources\n", "{verified:?}");
+    let starts = fs::read_to_string(root.path().join("starts")).unwrap();
+    let mut starts: Vec<&str> = starts.lines().collect();
+    starts[..2].sort_unstable();
+    assert_eq!(starts, ["bundle", "sources", "sources"]);
+}
+
+#[test]
 fn startup_files_that_read_zdotdir_find_the_users() {
     let root = fixture();
     let zdotdir = root.path().join("zdot");
