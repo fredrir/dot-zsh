@@ -3169,6 +3169,35 @@ fn an_option_whose_name_begins_with_no_is_known_by_that_name() {
 }
 
 #[test]
+fn an_anonymous_function_right_after_then_else_or_do_is_compiled() {
+    for (text, expected) in [
+        (
+            "if false; then seen=then; else () { seen=anon }; seen+=after; fi\n",
+            "anonafter",
+        ),
+        ("if true; then () { seen=anon }; fi\n", "anon"),
+        (
+            "while [[ -z ${seen-} ]]; do () { seen=loop }; done\n",
+            "loop",
+        ),
+    ] {
+        let root = fixture();
+        fs::write(root.path().join("zsh/parts/50-anon.zsh"), text).unwrap();
+        let built = build(root.path(), &[]);
+        assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+        assert!(bundle_text(root.path()).contains("seen="), "{text}");
+        let report = "print -r -- ${seen-unset}";
+        let bundle = shell(root.path(), true, report, &[]);
+        assert_eq!(bundle.stdout, format!("{expected}\n"), "{text}");
+        assert_eq!(
+            bundle.stdout,
+            shell(root.path(), false, report, &[]).stdout,
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn a_file_that_asks_for_its_frames_or_line_stays_a_source() {
     for (asks, report) in [
         ("top=${funcstack[1]:t}\n", "print -r -- $top"),
@@ -3177,10 +3206,6 @@ fn a_file_that_asks_for_its_frames_or_line_stays_a_source() {
             "print -r -- $line $where",
         ),
         ("print x*(\nafter=1\n", "print -r -- ${after-unset}"),
-        (
-            "if false; then seen=then; else () { seen=anon }; seen+=after; fi\n",
-            "print -r -- $seen",
-        ),
     ] {
         let root = fixture();
         let part = root.path().join("zsh/parts/50-asks.zsh");
