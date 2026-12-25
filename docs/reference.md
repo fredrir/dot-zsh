@@ -22,6 +22,7 @@ Install with `cargo install --locked --git https://github.com/fredrir/dot-zsh`.
 - [Build output](#build-output)
   - [Wordcode](#wordcode)
   - [Build cache](#build-cache)
+  - [Unchanged inputs](#unchanged-inputs)
   - [Completion dump](#completion-dump)
 - [Compilation model](#compilation-model)
   - [Build order](#build-order)
@@ -81,7 +82,7 @@ Building prints one line per target:
 
 `<status>` is `current`, `would update` (with `--dry-run`), or `updated`. When the target sets `system = true`, `  system compiled` or `  system left to zsh` is appended. Each refreshed completion dump adds a line `<path>  completion dump refreshed`. Warnings and skipped notes go to stderr as `dot-zsh: <note>`.
 
-With `--dry-run` the status, notes, and refreshed dumps are what the build would report, except what only writing finds: a failed write or `zcompile`. A dry run still runs every build command whose output is not in the [build cache](#build-cache), side effects included: folded and `cached_eval` commands, completion jobs, and the zsh-autosuggestions recording shell.
+With `--dry-run` the status, notes, and refreshed dumps are what the build would report, except what only writing finds: a failed write or `zcompile`. A dry run still runs every build command whose output is not in the [build cache](#build-cache), side effects included: folded and `cached_eval` commands, completion jobs, and the zsh-autosuggestions recording shell. When [nothing the last build read has changed](#unchanged-inputs), a build, a dry run and `--json` print what that build recorded, and run nothing.
 
 A note about the user's own file is a warning; any other is a skipped note. A file in a git checkout is own when a target's `source`, `env`, or `profile` file, symlinks resolved, is in the same checkout. A `.git` file with a `gitdir:` line, as in a submodule or a linked worktree, makes its directory a checkout of its own. A file in no checkout is own when it is under the config file's directory or a target file's directory.
 
@@ -178,6 +179,7 @@ The `output` key in the config sets the build directory; the paths here use the 
 | `~/.cache/dot-zsh/zshrc.origins` | Function name to defining `file:line`; read by `dot-zsh where` and the bundle's `type`/`whence`. |
 | `~/.cache/dot-zsh/zshrc.completions/` | `cached_eval` output that is an autoloadable `#compdef` script; first in `fpath` at a deferred `compinit`, loaded on the first Tab. |
 | `~/.cache/dot-zsh/commands.json` | Build cache; see [Build cache](#build-cache). |
+| `~/.cache/dot-zsh/inputs.json` | What the last build read and what it printed; see [Unchanged inputs](#unchanged-inputs). |
 | `~/.cache/dot-zsh/zshrc.rcs.zsh` | Guard sourced by `~/.zshenv`; written only when every global startup file compiled. |
 | `~/.local/share/dot-zsh/helpers.zsh` | The [helpers](#helpers); written when missing or different. Its directory is `${XDG_DATA_HOME:-$HOME/.local/share}/dot-zsh`, not `output`. |
 | `$ZSH_CACHE_DIR/completions/_NAME` | Completion file an oh-my-zsh plugin's background job rewrites on each start; written by the build. |
@@ -195,10 +197,34 @@ The build compiles the wordcode file (`.zwc`) with `$SHELL` if that is zsh, else
 - the program: its resolved path, mtime, size, or the environment it runs with;
 - a `#!` script: also until its git checkout's commit changes; outside a git checkout it is not kept;
 - zsh's check of respelled generated code: until zsh changes;
+- that `atuin uuid` or `locale LC_CTYPE` prints the form its native rewrite needs: kept when it does, until the program changes; when it does not, every build runs the command again;
 - completion files plugin jobs write: until the command changes;
 - zsh-autosuggestions' recorded binding: until the bundle or the environment of the shell that records it changes.
 
 A command that could not start or finish is not kept; `cached_eval` of it is left to run.
+
+### Unchanged inputs
+
+`inputs.json` holds every question the last build asked outside itself, each with a 64-bit digest of the answer, and the line and notes that build printed for each target. The questions are:
+
+- the content of each file read: the config, the startup files, each inlined or analyzed file, the build cache, and each output as the build left it;
+- each test of a path: whether it exists, what it is, whether it can be read, written or run, its size and timestamp where the build reads them, and what a link resolves to;
+- each directory listing, as the names that match what the build looked for, and each glob;
+- each environment variable read, the variables build commands are run with, and the hostname;
+- the working directory, when `--config` names a relative path.
+
+A build first asks each question again. When every answer is the same, `--config` is as given before, and `dot-zsh` is the same file (resolved path, size, timestamps), it prints what the record holds and stops: no startup file is parsed, no command runs, and nothing is written. Otherwise it builds in full, and unless it is a dry run it removes the record first. `verify` asks the record the same way before it works out whether a bundle is stale.
+
+File content is compared and timestamps are not, so a file saved without a change is unchanged, and a file changed within the same second is changed. A timestamp is an answer only where the build reads it: for the program in a [build cache](#build-cache) key and for the [wordcode](#wordcode).
+
+A build writes the record after its last write, from a check that reads every output again and finds nothing left to change. What that check read is in the record, so a bundle, `.zwc`, origins file, guard, completion file, helpers file or `commands.json` that is later edited or removed is a changed answer. No record is written by:
+
+- a dry run;
+- a build that ran a command the build cache does not keep, such as a `#!` script outside a git checkout or a command that failed;
+- a build that read the clock, as for a `compdump` staging file;
+- a build that got two answers to one question, as when a file changed while it ran.
+
+What a build command read is not in the record; the [build cache](#build-cache) decides when it runs again, as before. Removing `inputs.json` makes the next build read everything. A record that cannot be written or removed is not an error.
 
 ### Completion dump
 
@@ -210,10 +236,12 @@ The compiler walks each target's startup code in execution order and tracks the 
 
 ### Build order
 
-1. Read the config, ambient variables, hostname, `PATH`, and the build cache; find the zsh used for wordcode.
-2. Compute the login block when `system = true`; the `env` files are analyzed so their aliases are known while the global files are analyzed. Then compile the target's `source`.
-3. Place completion scripts, record the zsh-autosuggestions binding, and emit the bundle.
-4. Unless `--dry-run`, write the bundle, completion files, wordcode, origins, and guard; refresh completion dumps; write the helpers file; save the cache. A file is written only when its text changes, to a hidden staging file in its directory that is synced to disk and then renamed over it.
+1. When [nothing the last build read has changed](#unchanged-inputs), print what it printed and stop.
+2. Read the config, ambient variables, hostname, `PATH`, and the build cache; find the zsh used for wordcode.
+3. Compute the login block when `system = true`; the `env` files are analyzed so their aliases are known while the global files are analyzed. Then compile the target's `source`.
+4. Place completion scripts, record the zsh-autosuggestions binding, and emit the bundle.
+5. Unless `--dry-run`, write the bundle, completion files, wordcode, origins, and guard; refresh completion dumps; write the helpers file; save the cache. A file is written only when its text changes, to a hidden staging file in its directory that is synced to disk and then renamed over it.
+6. Unless `--dry-run`, read each output again and, when nothing is left to change, write `inputs.json`.
 
 ### Bundle layout
 
@@ -458,7 +486,7 @@ Left to the plugin when:
 
 | Run | Behavior |
 | --- | --- |
-| Shells | `-zsh` on a pty, bundle then sources (`DOT_ZSH_SKIP=1`); when they differ, sources then bundle again, and a difference is reported only when both runs show it. Each side keeps the files its shells write to the scratch `ZDOTDIR`, such as completion dumps, for the whole `verify`; a side whose shell changed them starts once more, so each side is compared as a second start of that side finds them. |
+| Shells | `-zsh` on a pty, bundle then sources (`DOT_ZSH_SKIP=1`); when they differ, sources then bundle again, and a difference is reported only when both runs show it. Each side keeps the files its shells write to the scratch `ZDOTDIR`, such as completion dumps, for the whole `verify`; a side whose shell changed them starts once more, so each side is compared as a second start of that side finds them. While the bundle's first shell runs, a sources shell that has nothing kept yet starts beside it from a scratch dir of its own, to write those files; it is not compared. |
 | `--direct` | The bundle shell sources the first target's bundle in place of `.zshrc`. |
 | `ZDOTDIR`, cwd | Scratch dir whose startup files source `~/.zshenv` if it exists, else `${ZDOTDIR:-$HOME}/.zshenv`, then the global `zprofile`, `zshrc`, `zlogin` from `[system].dir` and `.zprofile`, `.zshrc`, `.zlogin` from `${ZDOTDIR:-$HOME}`, as zsh reads them; the dump hook after `.zshrc`. |
 | `$ZDOTDIR` | What a login shell has while each of those files runs and after: unset at first, unless `ZDOTDIR` names a directory other than `$HOME` and `~/.zshenv` does not exist; then what the files set. The scratch dir only while `/etc/zshenv` runs. |
@@ -475,7 +503,7 @@ Stops and warnings:
 | Bundle not built | Stops. |
 | `.zshrc` does not load the bundle | Stops. |
 | Bundle loaded with `DOT_ZSH_SKIP=1` | Stops. |
-| A bundle a build would rewrite | Warns with `<bundle>: stale` on stderr and compares it as built. |
+| A bundle a build would rewrite | Warns with `<bundle>: stale` on stderr and compares it as built. Answered from [`inputs.json`](#unchanged-inputs) when nothing the last build read has changed. |
 
 Tolerated differences:
 
