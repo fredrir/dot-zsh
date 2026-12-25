@@ -1230,6 +1230,50 @@ fn code_after_a_file_or_function_that_may_return_early_starts_from_either_place(
     assert_eq!(same(root.path(), report), "a\n");
 }
 
+const ZSH_GUARDS: &str = r#"[ -n "$ZSH_VERSION" ] || { print no zsh; return 1 }
+[[ -n $ZSH_VERSION ]] || return 1
+[ -z "${ZSH_VERSION:-}" ] && return 1
+[[ "$(emulate)" = zsh ]] || {
+  print emulated
+  return 1
+}
+dir=$HOME/a
+"#;
+
+const UNDECIDED_GUARDS: &[&str] = &[
+    "ZSH_VERSION=$UNKNOWN\n[ -n \"$ZSH_VERSION\" ] || return 1\ndir=$HOME/a\n",
+    "[[ -n ${ZSH_VERSION:+$UNKNOWN} ]] || return 1\ndir=$HOME/a\n",
+    "[ -n $UNKNOWN ] || return 1\ndir=$HOME/a\n",
+    "emulate sh\n[[ \"$(emulate)\" = zsh ]] || return 1\ndir=$HOME/a\n",
+    "guard() { [[ \"$(emulate)\" = zsh ]] || return 1; dir=$HOME/a }\nguard\n",
+];
+
+#[test]
+fn a_test_of_zshs_own_version_or_mode_is_decided_until_code_may_change_them() {
+    let root = fixture();
+    later_choice(root.path(), ZSH_GUARDS);
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(bundle.contains("\nwhich=a\n"), "{bundle}");
+    assert!(!bundle.contains("source $dir/x.zsh"), "{bundle}");
+    assert_eq!(same(root.path(), r#"print -r -- "$which""#), "a\n");
+    for guarded in UNDECIDED_GUARDS {
+        let root = fixture();
+        later_choice(root.path(), guarded);
+        assert!(build(root.path(), &[]).success());
+        let bundle = bundle_text(root.path());
+        assert!(bundle.contains("source $dir/x.zsh"), "{guarded}: {bundle}");
+        for unknown in ["", "set"] {
+            let extra = [("UNKNOWN", unknown)];
+            let report = r#"print -r -- "$which""#;
+            let sources = shell(root.path(), false, report, &extra);
+            let bundle = shell(root.path(), true, report, &extra);
+            assert_eq!(bundle.stdout, sources.stdout, "{guarded} {unknown}");
+        }
+    }
+}
+
 const HIDDEN_RETURNS: &[(&str, &str)] = &[
     (
         "k=return\nseen=1\n$k\nmissed=1\n",

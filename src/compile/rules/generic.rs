@@ -297,6 +297,21 @@ impl Compiler {
             })
     }
 
+    /// What `$(emulate)` prints, where the build knows: outside every
+    /// function, in a shell no code has moved out of zsh's own mode.
+    pub(in crate::compile) fn mode_printed(&self, word: &Word) -> Option<&'static str> {
+        let text = word.text();
+        let unquoted = text
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .unwrap_or(text);
+        let inner = unquoted.strip_prefix("$(")?.strip_suffix(')')?;
+        let known = substituted(self, inner)? == ["emulate"]
+            && !self.progress.state.in_function()
+            && self.emulation_is_zsh();
+        known.then_some("zsh")
+    }
+
     fn emulation_is_zsh(&self) -> bool {
         !self.sticky.emulation_changed
             && self.progress.state.options.known()

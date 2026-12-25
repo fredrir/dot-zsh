@@ -376,6 +376,9 @@ What the build knows after code runs, for the decisions above:
 | A `source` path with unknown parts | Each file on disk it can name, read for what it sets. |
 | `eval` of text, a `source` of a path or file, or a call of a function the build cannot read | Nothing; see [Code the build cannot read](#code-the-build-cannot-read). |
 | `zmodload` of a module, and `$+name` of a parameter zsh/parameter provides | Decided by whether the build's zsh loads it. |
+| `-n` and `-z` of `$ZSH_VERSION`, in `[[ ]]` or `[ ]`, also as `"$ZSH_VERSION"`, `${ZSH_VERSION:-}` and `${ZSH_VERSION-}` | zsh starts with its version there, so the value is taken as not empty until code the build follows assigns, declares or unsets `ZSH_VERSION`, or code it cannot read runs. |
+| `[[ "$(emulate)" = zsh ]]` and other comparisons of `$(emulate)` | `zsh` outside every function, until compiled code may change the emulation or a function or alias may be named `emulate`. |
+| `[ -n word ]`, `[ -z word ]` | Decided when `word` expands to exactly one word; `[` drops a word that expands to nothing and tests the operator instead. |
 | An option that changes how words expand (`sh_word_split`, `glob_dots`, `ksh_arrays`, ...), set or not known | Words are left to runtime. |
 | `setopt all_export` | Parameters assigned while it is on are exported to build commands; while it is not known, no build command runs. |
 | Functions zsh ships | `compinit`, `add-zsh-hook`, `add-zle-hook-widget`, `bashcompinit`, `colors`, `is-at-least`, `regexp-replace`, `select-word-style` and `zrecompile` as zsh ships them. |

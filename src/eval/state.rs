@@ -411,6 +411,11 @@ impl State {
         !self.forgotten
     }
 
+    /// Whether nothing the build followed has assigned or unset the parameter since zsh started.
+    pub(crate) fn untouched(&self, name: &str) -> bool {
+        !self.forgotten && !self.vars.contains_key(name)
+    }
+
     pub(crate) fn forget_vars(&mut self) {
         self.vars.clear();
         self.shapes.clear();
