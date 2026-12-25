@@ -233,3 +233,18 @@ fn a_pattern_left_open_at_the_end_of_a_file_ends_only_that_file() {
     assert_eq!(sources, "which=b\n");
     assert_eq!(bundle, sources);
 }
+
+// main has this one too: a pattern that ends in `/` names each directory with
+// the slash, and the build's expansion of it drops the slash.
+#[test]
+fn a_glob_that_ends_in_a_slash_keeps_the_slash() {
+    let part = "for plugin in $HOME/plugins/*/(N); do\n  source ${plugin}init.zsh\ndone\n";
+    let root = fixture(part);
+    fs::create_dir_all(root.path().join("plugins/one")).unwrap();
+    fs::write(root.path().join("plugins/one/init.zsh"), "dir=$HOME/a\n").unwrap();
+    assert!(build(root.path()).success());
+    let bundle = shell(root.path(), true, WHICH, &[]).stdout;
+    let sources = shell(root.path(), false, WHICH, &[]).stdout;
+    assert_eq!(sources, "which=a\n");
+    assert_eq!(bundle, sources);
+}
