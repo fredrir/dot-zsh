@@ -85,7 +85,9 @@ impl Compiler {
         };
         let in_function = cx.mode == Mode::Function || self.progress.state.in_function();
         self.sticky.emulation_changed |= walk::sets_emulation(simple, in_function);
-        let command = Known::parse(&name);
+        // a function the build knows of by the name of one of these builtins is what zsh runs
+        let function = callable.is_some() || self.progress.state.opaque(&name, true);
+        let command = Known::parse(&name).filter(|command| !(function && command.ends_or_reads()));
         self.alias_option(command, args);
         if let Some(helper) = Helper::parse(&name) {
             if self.helper_matches(helper) {
