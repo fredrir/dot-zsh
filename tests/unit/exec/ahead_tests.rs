@@ -96,7 +96,7 @@ fn a_job_runs_beside_and_what_it_wrote_is_kept_as_run_in_turn() {
     assert!(taken.get());
     assert_eq!(cache.wrote(&key("job")), None);
     cache.join();
-    assert_eq!(cache.wrote(&key("job")).map(String::as_str), Some("text"));
+    assert_eq!(cache.wrote(&key("job")).as_deref(), Some("text"));
     assert!(cache.settle());
     assert_eq!(ran(&mut cache, "job"), (Ok("text".to_string()), false));
 }

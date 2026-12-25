@@ -9,6 +9,7 @@ use std::time::Duration;
 use super::cache::{self, Cache, Key};
 use super::env::{Inherited, Vars};
 use super::fold::Folder;
+use super::observe;
 use crate::diag::ZshError;
 use crate::eval::state::State;
 use crate::syntax::script;
@@ -128,7 +129,10 @@ pub(super) fn same_expansions(checks: &[Check]) -> Vec<Option<String>> {
     let mut printed = vec![None; checks.len()];
     let answers = thread::scope(|scope| {
         let others: Vec<_> = (1..processors.min(batches.len()))
-            .filter_map(|_| thread::Builder::new().spawn_scoped(scope, asked).ok())
+            .filter_map(|_| {
+                let apart = || observe::aside(asked);
+                thread::Builder::new().spawn_scoped(scope, apart).ok()
+            })
             .collect();
         let mut answers = asked();
         let others = others.into_iter().filter_map(|worker| worker.join().ok());

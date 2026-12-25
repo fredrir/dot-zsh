@@ -181,30 +181,6 @@ fn a_listing_is_the_names_that_match_and_no_others() {
 }
 
 #[test]
-fn a_glob_is_run_again_and_gives_what_the_library_gives() {
-    let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("10-a.zsh"), "").unwrap();
-    let pattern = format!("{}/[1-9][0-9]-*.zsh", root.path().display());
-    let options = MatchOptions::new();
-    let seen = asked(|| {
-        let found: Vec<PathBuf> = glob_with(&pattern, options)
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(found, [root.path().join("10-a.zsh")]);
-        assert!(glob_with("[", options).is_err());
-    });
-    assert_eq!(first_changed(&seen), None);
-    fs::write(root.path().join("05-b.zsh"), "").unwrap();
-    assert_eq!(first_changed(&seen), None);
-    fs::write(root.path().join("20-c.zsh"), "").unwrap();
-    assert_eq!(
-        first_changed(&seen),
-        Some(Question::Glob(pattern, [true, false, false]))
-    );
-}
-
-#[test]
 fn what_runs_aside_is_not_recorded() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("file");
@@ -395,4 +371,115 @@ fn an_attempt_that_comes_back_with_nothing_asked_nothing() {
     });
     assert!(trace.volatile && kept == Some(2));
     assert_eq!(attempt(|| Some(1)), Some(1));
+}
+
+#[test]
+fn a_read_on_a_thread_that_did_not_set_it_aside_leaves_the_record_volatile() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("file");
+    let beside = |own: bool| {
+        let file = file.clone();
+        let read = move || match own {
+            true => aside(|| exists(&file)),
+            false => exists(&file),
+        };
+        std::thread::spawn(read).join().unwrap()
+    };
+
+    let (found, trace) = record(|| beside(true));
+    assert!(!found && !trace.volatile && trace.seen.is_empty());
+    let (found, trace) = record(|| beside(false));
+    assert!(!found && trace.volatile && trace.seen.is_empty());
+    let (found, trace) = record(|| exists(&file));
+    assert!(!found && !trace.volatile && trace.seen.len() == 1);
+
+    assert!(!beside(false));
+    let ((), trace) = record(|| ());
+    assert!(!trace.volatile);
+    let ((), trace) = record(|| {
+        let clock = std::thread::spawn(now);
+        clock.join().unwrap();
+    });
+    assert!(trace.volatile);
+}
+
+#[test]
+fn a_file_is_executable_when_this_user_may_run_it_as_zsh_asks() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("tool");
+    fs::write(&file, "#!/bin/sh\n").unwrap();
+    let zsh = |mode: u32| {
+        set_mode(&file, mode);
+        let test =
+            "[[ -x $1 ]] && print -n test; path=(${1:h}); (( $+commands[tool] )) && print -n found";
+        let ran = std::process::Command::new("zsh")
+            .args(["-fc", test, "zsh"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        String::from_utf8(ran.stdout).unwrap()
+    };
+    for mode in [0o755, 0o700, 0o100, 0o644, 0o011, 0o066, 0o411, 0o000] {
+        let runs = zsh(mode) == "testfound";
+        assert_eq!(is_executable(&file), runs, "{mode:o}");
+    }
+    set_mode(&file, 0o755);
+    assert!(!is_executable(root.path()));
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(is_executable(&link));
+}
+
+#[test]
+fn a_directory_is_read_once_for_all_a_compile_asks_of_it_until_something_may_change_it() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().to_path_buf();
+    for name in ["one", "two.zsh", "Three"] {
+        fs::write(dir.join(name), "").unwrap();
+    }
+    let names = |pattern: &str| -> Vec<String> {
+        let found = read_dir_matching(&dir, pattern).unwrap();
+        let mut names: Vec<String> = found
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let ((), trace) = record(|| {
+        assert_eq!(names("one"), ["one"]);
+        assert_eq!(names("three"), Vec::<String>::new());
+        assert_eq!(names("*.zsh"), ["two.zsh"]);
+        assert_eq!(names("*"), ["Three", "one", "two.zsh"]);
+        fs::write(dir.join("late.zsh"), "").unwrap();
+        assert_eq!(names("*.zsh"), ["two.zsh"]);
+        assert_eq!(names("late.zsh"), Vec::<String>::new());
+
+        aside(|| assert_eq!(names("*.zsh"), ["late.zsh", "two.zsh"]));
+        assert_eq!(names("late.zsh"), ["late.zsh"]);
+        fs::write(dir.join("last.zsh"), "").unwrap();
+        assert_eq!(names("last.zsh"), Vec::<String>::new());
+        crate::exec::process::output(
+            &mut std::process::Command::new("true"),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(names("last.zsh"), ["last.zsh"]);
+        fs::remove_file(dir.join("last.zsh")).unwrap();
+        wrote(&dir.join("one"), b"");
+        assert_eq!(names("last.zsh"), Vec::<String>::new());
+        assert!(read_dir_matching(&dir.join("none"), "x").is_err());
+    });
+    assert!(trace.volatile);
+
+    let kept: Vec<(Question, u64)> = record(|| drop(names("one"))).1.seen.into_iter().collect();
+    let again = record(|| {
+        drop(names("one"));
+        drop(names("two.zsh"));
+    });
+    let asked = |question: &Question| again.1.seen.get(question).copied();
+    assert_eq!(asked(&kept[0].0), Some(kept[0].1));
+    assert_eq!(first_changed(&kept), None);
+    fs::remove_file(dir.join("one")).unwrap();
+    assert_eq!(first_changed(&kept), Some(kept[0].0.clone()));
+    assert_eq!(names("one"), Vec::<String>::new());
 }

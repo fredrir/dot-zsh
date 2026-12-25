@@ -213,7 +213,7 @@ impl Compiler {
         for generated in &mut self.progress.generated {
             let key = generated.running.take();
             if let Some(text) = key.and_then(|key| self.folder.cache.wrote(&key)) {
-                generated.text.clone_from(text);
+                generated.text = text;
             }
         }
     }

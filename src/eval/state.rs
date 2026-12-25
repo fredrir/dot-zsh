@@ -174,6 +174,23 @@ fn empty<T: Default + PartialEq>(shared: &mut Shared<T>) {
     }
 }
 
+fn forget_name(names: &mut Shared<BTreeSet<String>>, name: &str) {
+    if names.contains(name) {
+        names.remove(name);
+    }
+}
+
+// every name of `other` is added to `names`
+fn join(names: &mut Shared<BTreeSet<String>>, other: &Shared<BTreeSet<String>>) {
+    if names.same(other) {
+        return;
+    }
+    let missing: Vec<&String> = other.iter().filter(|name| !names.contains(*name)).collect();
+    for name in missing {
+        names.insert(name.clone());
+    }
+}
+
 fn forget_key<V: Clone>(map: &mut Shared<BTreeMap<String, V>>, name: &str) {
     if map.contains_key(name) {
         map.remove(name);
@@ -211,6 +228,8 @@ struct Saved {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Frame {
     locals: BTreeMap<String, Saved>,
+    // names local on one path only, or saved from other values on each
+    partly: BTreeSet<String>,
     positional: Option<Vec<String>>,
     zero: Option<String>,
 }
@@ -224,14 +243,19 @@ pub(crate) struct State {
     ambient: Shared<BTreeMap<String, Option<String>>>,
     forgotten: bool,
     exported: Names,
+    // names exported on one path and not on another
+    perhaps_exported: Shared<BTreeSet<String>>,
     attributes: Shared<BTreeMap<String, Attribute>>,
     pub options: Options,
     host: Shared<String>,
     path: Option<Search>,
     pub functions: Shared<BTreeMap<String, Function>>,
     opaque: Names,
+    // names that are functions on one path and not on another
+    perhaps: Shared<BTreeSet<String>>,
     // the statement after which any name may be a function
     any_function_since: Option<String>,
+    // the names that are aliases on every path; `alias_table` has the rest
     pub aliases: Shared<BTreeSet<String>>,
     pub alias_table: super::alias::Table,
     pub omz_alias_styles: bool,
@@ -257,6 +281,7 @@ impl State {
                 .filter(|(_, value)| value.is_some())
                 .map(|(name, _)| name.clone())
                 .collect(),
+            perhaps_exported: Shared::default(),
             attributes: Shared::default(),
             options: Options::default(),
             ambient: ambient.into(),
@@ -264,6 +289,7 @@ impl State {
             path: Some(Search::started(path)),
             functions: Shared::default(),
             opaque: Names::default(),
+            perhaps: Shared::default(),
             any_function_since: None,
             aliases: Shared::default(),
             alias_table: super::alias::Table::default(),
@@ -284,12 +310,10 @@ impl State {
         let value = self.stored(name, value);
         match self.options.get(Opt::AllExport) {
             _ if value == Var::Unset => {
-                self.exported.remove(name);
+                self.export(name, false);
                 forget_key(&mut self.attributes, name);
             }
-            Some(true) => {
-                self.exported.insert(name.to_string());
-            }
+            Some(true) => self.export(name, true),
             Some(false) => {}
             None => self.exported.any = true,
         }
@@ -363,14 +387,20 @@ impl State {
             true => self.exported.insert(name.to_string()),
             false => self.exported.remove(name),
         };
+        forget_name(&mut self.perhaps_exported, name);
     }
 
+    /// The names that are or may be exported.
     pub(crate) fn exported(&self) -> impl Iterator<Item = &str> {
         self.exported.iter().map(String::as_str)
     }
 
+    /// Whether the build knows what a command started here would be given:
+    /// a name exported on one path only is no matter while it has no value
+    /// the build would pass on.
     pub(crate) fn exports_known(&self) -> bool {
-        !self.exported.any
+        let passed = |name: &String| matches!(self.var(name), Var::Scalar(_));
+        !self.exported.any && !self.perhaps_exported.iter().any(passed)
     }
 
     pub(crate) fn forget(&mut self, name: &str) {
@@ -466,17 +496,29 @@ impl State {
 
     pub(crate) fn define_function(&mut self, name: &str, function: Function) {
         self.opaque.remove(name);
+        forget_name(&mut self.perhaps, name);
         self.functions.insert(name.to_string(), function);
     }
 
     pub(crate) fn define_opaque(&mut self, name: &str) {
         forget_key(&mut self.functions, name);
+        forget_name(&mut self.perhaps, name);
         self.opaque.insert(name.to_string());
     }
 
     pub(crate) fn remove_function(&mut self, name: &str) {
         forget_key(&mut self.functions, name);
+        forget_name(&mut self.perhaps, name);
         self.opaque.remove(name);
+    }
+
+    // a function on one path only: neither known to be one nor known not to be
+    fn define_perhaps(&mut self, name: &str) {
+        forget_key(&mut self.functions, name);
+        self.opaque.remove(name);
+        if !self.perhaps.contains(name) {
+            self.perhaps.insert(name.to_string());
+        }
     }
 
     pub(crate) fn forget_functions(&mut self) {
@@ -484,11 +526,14 @@ impl State {
             self.functions = Shared::default();
         }
         self.opaque.clear();
+        empty(&mut self.perhaps);
         self.opaque.any = true;
     }
 
+    /// Whether `name` is a function the build has not read. With `read`,
+    /// only when it is one on every path; without, also when it may be one.
     pub(crate) fn opaque(&self, name: &str, read: bool) -> bool {
-        self.opaque.contains(name) || (!read && self.opaque.any)
+        self.opaque.contains(name) || (!read && (self.opaque.any || self.perhaps.contains(name)))
     }
 
     pub(crate) fn any_function(&self) -> bool {
@@ -599,6 +644,7 @@ impl State {
     pub(crate) fn push_frame(&mut self) {
         self.frames.push(Frame {
             locals: BTreeMap::new(),
+            partly: BTreeSet::new(),
             positional: None,
             zero: self.zero.take(),
         });
@@ -639,7 +685,7 @@ impl State {
         };
         if let Some(frame) = self.frames.last_mut() {
             frame.locals.entry(name.to_string()).or_insert(saved);
-            self.exported.remove(name);
+            self.export(name, false);
             forget_key(&mut self.attributes, name);
         }
     }
@@ -648,10 +694,10 @@ impl State {
         !self.frames.is_empty()
     }
 
+    /// Whether `name` is local to a function being run, on every path.
     pub(crate) fn is_local(&self, name: &str) -> bool {
-        self.frames
-            .iter()
-            .any(|frame| frame.locals.contains_key(name))
+        let local = |frame: &Frame| frame.locals.contains_key(name) && !frame.partly.contains(name);
+        self.frames.iter().any(local)
     }
 
     pub(crate) fn pop_frame(&mut self) {
@@ -660,6 +706,10 @@ impl State {
         };
         self.zero = frame.zero;
         for (name, saved) in frame.locals {
+            if frame.partly.contains(&name) {
+                self.end_partly_local(&name, &saved);
+                continue;
+            }
             match saved.attribute {
                 Some(attribute) => put(&mut self.attributes, &name, attribute),
                 None => forget_key(&mut self.attributes, &name),
@@ -670,6 +720,19 @@ impl State {
         self.options.pop_frame();
     }
 
+    // where the name was local the caller's comes back, elsewhere the
+    // caller's is what the function left: which, the build does not know
+    fn end_partly_local(&mut self, name: &str, saved: &Saved) {
+        if self.attributes.get(name).copied() != saved.attribute {
+            put(&mut self.attributes, name, Attribute::Transformed);
+        }
+        self.restore(name, Var::Unknown);
+        if self.exported.contains(name) != saved.exported {
+            self.exported.insert(name.to_string());
+            self.perhaps_exported.insert(name.to_string());
+        }
+    }
+
     pub(crate) fn merge(&mut self, other: &State) {
         if self.forgotten != other.forgotten {
             self.forget_vars();
@@ -678,6 +741,7 @@ impl State {
             if frame.positional != other.positional {
                 frame.positional = None;
             }
+            frame.merge_locals(other);
         }
         if self.zero != other.zero {
             self.zero = None;
@@ -691,11 +755,10 @@ impl State {
                 _ => None,
             };
         }
-        self.exported.merge(&other.exported);
+        self.merge_exported(other);
         self.merge_attributes(other);
         self.options.merge(&other.options);
         self.merge_functions(other);
-        self.opaque.merge(&other.opaque);
         if self.any_function_since.is_none() {
             self.any_function_since
                 .clone_from(&other.any_function_since);
@@ -764,28 +827,119 @@ impl State {
         put(&mut self.vars, name, Var::Unknown);
     }
 
+    // a name exported on one path only is exported for all the build knows
+    fn merge_exported(&mut self, other: &State) {
+        if !self.exported.names.same(&other.exported.names) {
+            let mine = self
+                .exported
+                .iter()
+                .filter(|name| !other.exported.contains(name));
+            let theirs = other
+                .exported
+                .iter()
+                .filter(|name| !self.exported.contains(name));
+            let one_path: Vec<String> = mine.chain(theirs).cloned().collect();
+            for name in one_path {
+                self.perhaps_exported.insert(name);
+            }
+        }
+        self.exported.merge(&other.exported);
+        join(&mut self.perhaps_exported, &other.perhaps_exported);
+    }
+
+    // an attribute the paths do not agree on changes values in a way the
+    // build does not know
     fn merge_attributes(&mut self, other: &State) {
-        for (name, attribute) in &other.attributes {
-            let strongest = strongest(self.attributes.get(name).copied(), *attribute);
-            put(&mut self.attributes, name, strongest);
+        if self.attributes.same(&other.attributes) {
+            return;
+        }
+        let differs = |(name, mine): (&String, &Attribute)| {
+            (other.attributes.get(name) != Some(mine)).then(|| name.clone())
+        };
+        let theirs = other.attributes.keys();
+        let only_theirs = theirs.filter(|name| !self.attributes.contains_key(*name));
+        let differing: Vec<String> = self
+            .attributes
+            .iter()
+            .filter_map(differs)
+            .chain(only_theirs.cloned())
+            .collect();
+        for name in differing {
+            put(&mut self.attributes, &name, Attribute::Transformed);
         }
     }
 
+    // a function both paths define alike stays; one they define otherwise is
+    // a function the build has not read; one a path lacks may be one
     fn merge_functions(&mut self, other: &State) {
-        if self.functions.same(&other.functions) {
+        let same = self.functions.same(&other.functions)
+            && self.opaque.names.same(&other.opaque.names)
+            && self.perhaps.same(&other.perhaps);
+        if !same {
+            for name in self.unlike_functions(other) {
+                match self.is_function(&name) && other.is_function(&name) {
+                    true => self.define_opaque(&name),
+                    false => self.define_perhaps(&name),
+                }
+            }
+        }
+        self.opaque.any |= other.opaque.any;
+    }
+
+    fn is_function(&self, name: &str) -> bool {
+        self.functions.contains_key(name) || self.opaque.contains(name)
+    }
+
+    // the names the two states do not hold as one function read alike, or
+    // alike as one not read, or alike as one that may be
+    fn unlike_functions(&self, other: &State) -> Vec<String> {
+        let read = |mine: &State, theirs: &State| -> Vec<String> {
+            let unlike = mine
+                .functions
+                .iter()
+                .filter(|(name, function)| theirs.functions.get(*name) != Some(*function));
+            unlike.map(|(name, _)| name.clone()).collect()
+        };
+        let rest = |mine: &State, theirs: &State| -> Vec<String> {
+            let unread = mine
+                .opaque
+                .iter()
+                .filter(|name| !theirs.opaque.contains(name));
+            let may_be = mine
+                .perhaps
+                .iter()
+                .filter(|name| !theirs.perhaps.contains(*name));
+            unread.chain(may_be).cloned().collect()
+        };
+        let mut names = match self.functions.same(&other.functions) {
+            true => Vec::new(),
+            false => [read(self, other), read(other, self)].concat(),
+        };
+        names.extend(rest(self, other));
+        names.extend(rest(other, self));
+        names
+    }
+}
+
+impl Frame {
+    // a name one path made local, or that each saved another value for, is
+    // local for the build only in part
+    fn merge_locals(&mut self, other: &Frame) {
+        if self.locals == other.locals && self.partly == other.partly {
             return;
         }
-        let theirs = |name: &String| other.functions.get(name);
-        let redefined: Vec<String> = self
-            .functions
-            .iter()
-            .filter(|(name, function)| theirs(name).is_some_and(|other| other != *function))
-            .map(|(name, _)| name.clone())
-            .collect();
-        keep_where(&mut self.functions, |name, function| {
-            theirs(name) == Some(function)
-        });
-        self.opaque.extend(redefined);
+        let unlike = |(name, saved): (&String, &Saved)| {
+            (other.locals.get(name) != Some(saved)).then(|| name.clone())
+        };
+        let mut partly: Vec<String> = self.locals.iter().filter_map(unlike).collect();
+        for (name, saved) in &other.locals {
+            if !self.locals.contains_key(name) {
+                self.locals.insert(name.clone(), saved.clone());
+                partly.push(name.clone());
+            }
+        }
+        self.partly.extend(partly);
+        self.partly.extend(other.partly.iter().cloned());
     }
 }
 

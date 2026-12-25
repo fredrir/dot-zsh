@@ -2838,6 +2838,197 @@ fn a_loop_over_a_glob_of_commands_compiles_the_commands_there_at_build_time() {
 }
 
 #[test]
+fn a_bundle_zsh_cannot_parse_never_replaces_the_one_that_is_there() {
+    let root = fixture();
+    let part = root.path().join("zsh/parts/50-late.zsh");
+    fs::write(&part, "late=first\n").unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let output = root.path().join(".cache/build");
+    let kept = |name: &str| fs::read(output.join(name)).unwrap();
+    let before = (kept("zshrc.zsh"), kept("zshrc.zsh.zwc"));
+    let stamp = fs::metadata(output.join("zshrc.zsh.zwc"))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    fs::write(&part, "late=second\nbroken=1 &\n").unwrap();
+    let failed = build(root.path(), &[]);
+    assert!(!failed.success() && failed.stdout.is_empty(), "{failed:?}");
+    let bundle = output.join("zshrc.zsh").display().to_string();
+    let told = failed.stderr.trim_end();
+    assert!(
+        told.starts_with(&format!("dot-zsh: {bundle}:"))
+            && told.ends_with(": zsh cannot parse the bundle near `&': broken=1 &; not written, the bundle there is as it was"),
+        "{failed:?}"
+    );
+    assert_eq!((kept("zshrc.zsh"), kept("zshrc.zsh.zwc")), before);
+    let unchanged = fs::metadata(output.join("zshrc.zsh.zwc"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(unchanged, stamp);
+    let left: Vec<String> = fs::read_dir(&output)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with('.'))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    let old = shell(root.path(), true, "print -r -- $late", &[]);
+    assert_eq!(old.stdout, "first\n", "{old:?}");
+    let dry = build(root.path(), &["--dry-run"]);
+    assert!(
+        dry.success() && dry.stdout.contains("would update"),
+        "{dry:?}"
+    );
+
+    fs::write(&part, "late=third\n").unwrap();
+    let rebuilt = build(root.path(), &[]);
+    assert!(
+        rebuilt.success() && rebuilt.stdout.contains("updated"),
+        "{rebuilt:?}"
+    );
+    assert_eq!(same(root.path(), "print -r -- $late"), "third\n");
+}
+
+#[test]
+fn a_loop_over_files_whose_names_begin_with_a_dot_reads_them() {
+    let root = fixture();
+    fs::write(root.path().join(".zsh_local"), "local_one=1\n").unwrap();
+    fs::write(root.path().join(".zsh_more"), "local_two=$local_one\n").unwrap();
+    fs::write(
+        root.path().join("zsh/parts/50-dots.zsh"),
+        "for file in $HOME/.zsh_*(N); do\n  source $file\ndone\ndotted=($HOME/.zsh_l*)\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(!bundle.contains("for file in"), "{bundle}");
+    assert!(bundle.contains("local_two=$local_one"), "{bundle}");
+    let report = r#"print -r -- "$local_one $local_two ${dotted:t}""#;
+    assert_eq!(same(root.path(), report), "1 1 .zsh_local\n");
+}
+
+#[test]
+fn a_loop_over_a_pattern_keeps_the_slashes_the_pattern_has() {
+    let root = fixture();
+    for name in ["one", "two"] {
+        let dir = root.path().join("plug").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{name}-load.zsh")), format!("{name}=$0\n")).unwrap();
+    }
+    fs::write(root.path().join("plug/file"), "").unwrap();
+    std::os::unix::fs::symlink("nowhere", root.path().join("plug/dangling")).unwrap();
+    fs::create_dir_all(root.path().join("zsh/extra")).unwrap();
+    fs::write(root.path().join("zsh/extra/a.zsh"), "extra+=($0)\n").unwrap();
+    fs::write(
+        root.path().join("zsh/parts/50-plug.zsh"),
+        "() {\n  local dir\n  for dir in $HOME/plug/*/; do\n    source $dir${dir:t}-load.zsh\n    seen+=($dir)\n  done\n}\n\
+         extra_dir=$CONF/extra/\nfor file in $extra_dir/*.zsh; do\n  source $file\n  short+=(${file#$extra_dir/})\ndone\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let plug = root.path().join("plug");
+    let bundle = bundle_text(root.path());
+    assert!(
+        bundle.contains(&format!("dir={}/one/\n", plug.display()))
+            && !bundle.contains("source $dir")
+            && !bundle.contains("source $file"),
+        "{bundle}"
+    );
+    assert_eq!(
+        same(root.path(), "print -rl -- $one $two $seen $short $extra"),
+        format!(
+            "{0}/one/one-load.zsh\n{0}/two/two-load.zsh\n{0}/one/\n{0}/two/\na.zsh\n{1}/zsh/extra//a.zsh\n",
+            plug.display(),
+            root.path().display()
+        )
+    );
+}
+
+// whether this system has a locale that puts `a` before `B`, as C does not
+fn locales_disagree() -> Option<&'static str> {
+    let order = |locale: &str| {
+        Bin::new("zsh")
+            .args(["-fc", "names=(a B); print -r -- ${(o)names}"])
+            .env("LC_ALL", locale)
+            .run()
+            .stdout
+    };
+    ["en_US.UTF-8", "en_US.utf8"]
+        .into_iter()
+        .find(|locale| order(locale) == "a B\n" && order("C") == "B a\n")
+}
+
+#[test]
+fn a_loop_whose_order_is_the_locales_stays_a_loop_until_the_locale_is_known() {
+    let root = fixture();
+    fs::create_dir_all(root.path().join("zsh/mixed")).unwrap();
+    for name in ["a", "B"] {
+        let file = root.path().join(format!("zsh/mixed/{name}.zsh"));
+        fs::write(file, format!("order+={name}\n")).unwrap();
+    }
+    fs::write(
+        root.path().join("zsh/parts/50-mixed.zsh"),
+        "for file in $CONF/mixed/*.zsh; do\n  source $file\ndone\n",
+    )
+    .unwrap();
+    let report = r#"print -r -- "$order""#;
+    let other = locales_disagree();
+    let both = |locale: &str| {
+        let sources = shell(root.path(), false, report, &[("LC_ALL", locale)]).stdout;
+        let bundle = shell(root.path(), true, report, &[("LC_ALL", locale)]).stdout;
+        assert_eq!(bundle, sources, "{locale}");
+        sources
+    };
+
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    assert_eq!(
+        bundle_text(root.path()).contains("for file in"),
+        other.is_some()
+    );
+    let note = format!(
+        "dot-zsh: {}/zsh/mixed/*.zsh(N): the order of these files is the locale's; left to zsh unless LANG, LC_ALL, LC_COLLATE and LC_CTYPE are in ambient\n",
+        root.path().display()
+    );
+    assert_eq!(built.stderr.contains(&note), other.is_some(), "{built:?}");
+    assert_eq!(both("C"), "Ba\n");
+    if let Some(other) = other {
+        assert_eq!(both(other), "aB\n");
+    }
+
+    let config = root.path().join("config.toml");
+    let named = fs::read_to_string(&config).unwrap().replace(
+        "ambient = [",
+        "ambient = [\"LANG\", \"LC_ALL\", \"LC_COLLATE\", \"LC_CTYPE\", ",
+    );
+    fs::write(&config, named).unwrap();
+    for (locale, order) in [Some("C"), other]
+        .into_iter()
+        .flatten()
+        .zip(["Ba\n", "aB\n"])
+    {
+        let built = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
+            .arg("--config")
+            .arg(&config)
+            .home(root.path())
+            .env("PATH", path(root.path()))
+            .env("PROBE_LOG", root.path().join("build.log"))
+            .env("LC_ALL", locale)
+            .run();
+        assert!(built.success(), "{built:?}");
+        assert!(
+            !bundle_text(root.path()).contains("for file in"),
+            "{locale}"
+        );
+        assert_eq!(both(locale), order);
+    }
+}
+
+#[test]
 fn a_cached_command_looked_up_on_an_unknown_path_is_named_with_its_reason() {
     let root = fixture();
     fs::write(

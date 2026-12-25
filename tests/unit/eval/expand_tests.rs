@@ -202,7 +202,14 @@ fn a_pattern_that_ends_in_a_slash_matches_directories_and_keeps_the_slash() {
         ])
     );
     assert_eq!(args(&format!("{base}/none*/(N)")), Some(Vec::new()));
-    assert_eq!(args(&format!("{base}/*//")), None);
+    assert_eq!(
+        args(&format!("{base}/*//")),
+        Some(vec![
+            format!("{base}/a//"),
+            format!("{base}/c//"),
+            format!("{base}/link//"),
+        ])
+    );
     std::fs::create_dir(root.path().join("a-b")).unwrap();
     assert_eq!(args(&format!("{base}/*/")), None);
 }
@@ -224,13 +231,6 @@ fn globs_need_an_absolute_pattern_and_an_order_every_locale_agrees_on() {
     );
     std::fs::write(root.path().join("B.zsh"), "").unwrap();
     assert_eq!(args(&format!("{base}/*.zsh")), None);
-    assert!(collates("02-utils.zsh", "10-history.zsh"));
-    assert!(collates("96-dev-hooks.zsh", "96-git-hooks.zsh"));
-    assert!(!collates("a-b.zsh", "a_b.zsh"));
-    assert_eq!(
-        collates("cli.zsh", "clipboard.zsh"),
-        cfg!(target_os = "macos")
-    );
     assert_eq!(args("["), Some(vec!["[".into()]));
 }
 

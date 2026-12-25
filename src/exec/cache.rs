@@ -1,8 +1,9 @@
 //! Command output kept between builds. Like `cached_eval`'s runtime cache,
 //! an entry holds until the program changes, and also until its environment does.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -85,7 +86,7 @@ struct Entry {
 }
 
 #[derive(Default)]
-pub(crate) struct Cache {
+struct Kept {
     path: Option<PathBuf>,
     stored: BTreeMap<Key, Outcome>,
     used: BTreeMap<Key, Outcome>,
@@ -94,6 +95,19 @@ pub(crate) struct Cache {
     found_unkept: BTreeMap<Unkept, Outcome>,
     ahead: Option<Ahead>,
 }
+
+impl Kept {
+    fn known(&self, key: &Key) -> Option<&Outcome> {
+        let kept = self.used.get(key).or_else(|| self.stored.get(key));
+        kept.or_else(|| self.found.get(key))
+    }
+}
+
+/// A handle on the kept commands of one compile; its clones are the same
+/// cache, so that code the compiler calls without handing it the cache can
+/// keep its answers there too.
+#[derive(Default, Clone)]
+pub(crate) struct Cache(Rc<RefCell<Kept>>);
 
 impl Cache {
     pub(crate) fn load(path: PathBuf) -> Self {
@@ -107,38 +121,49 @@ impl Cache {
                     .collect()
             })
             .unwrap_or_default();
-        Self {
+        Self::of(Kept {
             path: Some(path),
             stored,
-            ..Self::default()
-        }
+            ..Kept::default()
+        })
+    }
+
+    fn of(kept: Kept) -> Self {
+        Self(Rc::new(RefCell::new(kept)))
     }
 
     /// This cache for a compile that takes for granted what `ahead` describes.
-    pub(crate) fn ahead(mut self, taken: &Rc<Cell<bool>>) -> Self {
-        self.ahead = Some(Ahead::new(taken));
+    pub(crate) fn ahead(self, taken: &Rc<Cell<bool>>) -> Self {
+        self.0.borrow_mut().ahead = Some(Ahead::new(taken));
         self
     }
 
-    /// This cache as it is now, for a compile that starts over.
+    /// A cache of its own that holds what this one holds now, for a compile
+    /// that starts over.
     pub(crate) fn again(&self) -> Self {
-        Self {
-            path: self.path.clone(),
-            stored: self.stored.clone(),
-            used: self.used.clone(),
-            found: self.found.clone(),
+        let kept = self.0.borrow();
+        Self::of(Kept {
+            path: kept.path.clone(),
+            stored: kept.stored.clone(),
+            used: kept.used.clone(),
+            found: kept.found.clone(),
             unkept: BTreeMap::new(),
-            found_unkept: self.found_unkept.clone(),
+            found_unkept: kept.found_unkept.clone(),
             ahead: None,
-        }
+        })
     }
 
     /// What `dropped`, the cache of a compile that was dropped, ran or looked
     /// up need not be run again: it is found as if it had just been run.
-    pub(crate) fn knowing(mut self, dropped: Option<Cache>) -> Self {
-        if let Some(dropped) = dropped {
-            self.found.extend(dropped.used);
-            self.found_unkept.extend(dropped.unkept);
+    /// Whatever that compile left running is waited for first.
+    pub(crate) fn knowing(self, dropped: Option<Cache>) -> Self {
+        if let Some(mut dropped) = dropped {
+            dropped.join();
+            let mut dropped = dropped.0.borrow_mut();
+            let mut kept = self.0.borrow_mut();
+            kept.found.extend(std::mem::take(&mut dropped.used));
+            kept.found_unkept
+                .extend(std::mem::take(&mut dropped.unkept));
         }
         self
     }
@@ -151,26 +176,27 @@ impl Cache {
         run: impl FnOnce() -> Result<Outcome, E>,
     ) -> Result<Outcome, E> {
         observe::volatile();
-        if let Some(outcome) = self.found_unkept.get(&command) {
+        if let Some(outcome) = self.0.borrow().found_unkept.get(&command) {
             return Ok(outcome.clone());
         }
         let outcome = run()?;
-        if self.ahead.is_some() {
-            self.unkept.insert(command, outcome.clone());
+        let mut kept = self.0.borrow_mut();
+        if kept.ahead.is_some() {
+            kept.unkept.insert(command, outcome.clone());
         }
         Ok(outcome)
     }
 
-    fn known(&self, key: &Key) -> Option<&Outcome> {
-        let kept = self.used.get(key).or_else(|| self.stored.get(key));
-        kept.or_else(|| self.found.get(key))
+    fn known(&self, key: &Key) -> Option<Outcome> {
+        self.0.borrow().known(key).cloned()
     }
 
     /// Whether `key`, whose answer is not known, is taken to have the answer
     /// `check` passes with; zsh is asked when the compile is done.
     pub(crate) fn assume(&mut self, key: &Key, check: impl FnOnce() -> Check) -> bool {
-        self.known(key).is_none()
-            && self
+        let mut kept = self.0.borrow_mut();
+        kept.known(key).is_none()
+            && kept
                 .ahead
                 .as_mut()
                 .is_some_and(|ahead| ahead.assume(key, check))
@@ -183,8 +209,9 @@ impl Cache {
         key: &Key,
         job: impl FnOnce() -> Option<Outcome> + Send + 'static,
     ) -> bool {
-        self.known(key).is_none()
-            && self
+        let mut kept = self.0.borrow_mut();
+        kept.known(key).is_none()
+            && kept
                 .ahead
                 .as_mut()
                 .is_some_and(|ahead| ahead.start(key, job))
@@ -192,22 +219,30 @@ impl Cache {
 
     /// Waits for the jobs started; what each wrote is then as if run in turn.
     pub(crate) fn join(&mut self) {
-        let wrote = self.ahead.as_mut().map(Ahead::join);
-        self.used.extend(wrote.into_iter().flatten());
+        let ahead = self.0.borrow_mut().ahead.take();
+        let Some(mut ahead) = ahead else {
+            return;
+        };
+        let wrote = ahead.join();
+        let mut kept = self.0.borrow_mut();
+        kept.used.extend(wrote);
+        kept.ahead = Some(ahead);
     }
 
     /// The outcome of a job that was started and has been waited for.
-    pub(crate) fn wrote(&self, key: &Key) -> Option<&String> {
-        self.used.get(key).and_then(|outcome| outcome.as_ref().ok())
+    pub(crate) fn wrote(&self, key: &Key) -> Option<String> {
+        let kept = self.0.borrow();
+        kept.used.get(key).and_then(|outcome| outcome.clone().ok())
     }
 
     /// Asks what was taken for granted; whether all of it held.
     pub(crate) fn settle(&mut self) -> bool {
-        let Some(ahead) = self.ahead.take() else {
+        let ahead = self.0.borrow_mut().ahead.take();
+        let Some(ahead) = ahead else {
             return true;
         };
         let (held, answers) = ahead.settle();
-        self.used.extend(answers);
+        self.0.borrow_mut().used.extend(answers);
         held
     }
 
@@ -221,20 +256,19 @@ impl Cache {
             return run();
         };
         if let Some(outcome) = self.known(&key) {
-            let outcome = outcome.clone();
-            self.used.insert(key, outcome.clone());
+            self.0.borrow_mut().used.insert(key, outcome.clone());
             return Ok(outcome);
         }
         let outcome = observe::aside(run).inspect_err(|_| observe::volatile())?;
-        self.used.insert(key, outcome.clone());
+        self.0.borrow_mut().used.insert(key, outcome.clone());
         Ok(outcome)
     }
 
     /// Whether `key` holds a yes from an earlier build or this one.
     pub(crate) fn confirmed(&mut self, key: &Key) -> bool {
-        match self.known(key).cloned() {
+        match self.known(key) {
             Some(yes @ Ok(_)) => {
-                self.used.insert(key.clone(), yes);
+                self.0.borrow_mut().used.insert(key.clone(), yes);
                 true
             }
             _ => false,
@@ -242,17 +276,18 @@ impl Cache {
     }
 
     pub(crate) fn confirm(&mut self, key: Key) {
-        self.used.insert(key, Ok(String::new()));
+        self.0.borrow_mut().used.insert(key, Ok(String::new()));
     }
 
     pub(crate) fn save(&self) -> Result<bool> {
-        let Some(path) = &self.path else {
+        let kept = self.0.borrow();
+        let Some(path) = &kept.path else {
             return Ok(false);
         };
-        if self.used == self.stored {
+        if kept.used == kept.stored {
             return Ok(false);
         }
-        let entries: Vec<Entry> = self
+        let entries: Vec<Entry> = kept
             .used
             .iter()
             .map(|(key, outcome)| Entry {
@@ -287,13 +322,41 @@ pub(super) fn run(
         command: shown.clone(),
         source,
     })?;
-    if !captured.status.success() {
-        return Ok(Err(format!("{shown}: {}", captured.status)));
+    match captured.status.code() {
+        Some(0) => {}
+        Some(code) if code < UNFINISHED => {
+            return Ok(Err(format!("{shown}: {}", captured.status)));
+        }
+        _ => {
+            let source = io::Error::other(format!("ended by {}", captured.status));
+            return Err(Error::Run {
+                command: shown,
+                source,
+            });
+        }
     }
     if captured.stdout_truncated {
-        return Ok(Err(format!("{shown}: output too large")));
+        return Ok(Err(format!("{shown}: {TOO_LARGE}")));
     }
-    Ok(String::from_utf8(captured.stdout).map_err(|_| format!("{shown}: output not UTF-8")))
+    Ok(String::from_utf8(captured.stdout).map_err(|_| format!("{shown}: {NOT_TEXT}")))
+}
+
+// a status from here up is a signal's, or the shell's for a command it could not run
+const UNFINISHED: i32 = 128;
+
+const TOO_LARGE: &str = "output too large";
+
+const NOT_TEXT: &str = "output not UTF-8";
+
+/// Why the build could not hold what a command printed, when that is the
+/// failure kept for it: the command itself did not fail.
+pub(crate) fn unheld(failure: &str) -> Option<&'static str> {
+    let reasons = [TOO_LARGE, NOT_TEXT].into_iter();
+    let mut held = reasons.filter(|reason| {
+        let command = failure.strip_suffix(reason);
+        command.is_some_and(|command| command.ends_with(": "))
+    });
+    held.next()
 }
 
 #[cfg(test)]

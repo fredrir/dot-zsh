@@ -6,7 +6,7 @@ use super::{function_call, unfollowed};
 use crate::compile::{Compiler, Cx, HELPERS, Mode, Origin, unique};
 use crate::diag::{Diagnostic, Unknowable};
 use crate::eval::expand::{self, Env, Var};
-use crate::exec::observe;
+use crate::exec::{cache, observe};
 use crate::syntax::script::{self, Script};
 use crate::syntax::{Command, List, Word, quote, walk};
 
@@ -199,7 +199,15 @@ pub(in crate::compile) fn cached_eval(
         .run_cached(command, &compiler.progress.state)
     {
         Ok(Ok(output)) => output,
-        Ok(Err(_)) => return (rewrite.then(|| ":\n".to_string()), false),
+        Ok(Err(failure)) => match cache::unheld(&failure) {
+            Some(reason) => {
+                let command = command.to_vec();
+                let unheld = Diagnostic::CachedEvalUnheld { command, reason };
+                compiler.progress.diagnostics.warn(unheld);
+                return unfollowed(compiler);
+            }
+            None => return (rewrite.then(|| ":\n".to_string()), false),
+        },
         Err(_) => return unfollowed(compiler),
     };
     let Ok(script) = Script::parse(output) else {
