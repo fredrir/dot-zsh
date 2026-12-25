@@ -19,6 +19,20 @@ impl Compiler {
         edits: &mut Edits,
         cx: &Cx,
     ) -> (Option<String>, bool) {
+        let from = lines.map_or(list.span.start, |lines| script.byte_range(lines).start);
+        self.chain_from(script, list, lines, from, edits, cx)
+    }
+
+    // `from` is where the text of this chain starts once the tests before it are cut
+    fn chain_from(
+        &mut self,
+        script: &Script,
+        list: &List,
+        lines: Option<&RangeInclusive<usize>>,
+        from: usize,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) -> (Option<String>, bool) {
         let sublist = &list.sublist;
         let simple_chain = sublist.pipe.next.is_none()
             && sublist.next.as_ref().is_some_and(|(_, rest)| {
@@ -26,7 +40,8 @@ impl Compiler {
             });
         let Some((operator, rest)) = sublist.next.as_ref().filter(|_| simple_chain) else {
             self.probe_modules(std::slice::from_ref(list));
-            return (None, self.follow_chain(script, sublist, edits, cx));
+            let led = lines.and_then(|lines| self.led_chain(script, list, lines, from, edits, cx));
+            return led.unwrap_or_else(|| (None, self.follow_chain(script, sublist, edits, cx)));
         };
         self.probe_modules(std::slice::from_ref(list));
         let truth = self
@@ -56,7 +71,7 @@ impl Compiler {
                 let (replacement, ends) =
                     self.command(script, &rest.pipe.command, lines, edits, cx);
                 if let (None, Some(lines)) = (&replacement, fixed) {
-                    self.strip_test(script, list, lines, before, edits, cx);
+                    self.strip_test(script, list, lines, from..before, edits, cx);
                 }
                 (replacement, ends)
             }
@@ -82,6 +97,42 @@ impl Compiler {
                 (None, false)
             }
         }
+    }
+
+    // Three or more commands behind a first test the build fixes. When the test
+    // lets the next command run, the chain is what follows the test. When it
+    // does not and every later command hangs on the same answer, none of it runs.
+    fn led_chain(
+        &mut self,
+        script: &Script,
+        list: &List,
+        lines: &RangeInclusive<usize>,
+        from: usize,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) -> Option<(Option<String>, bool)> {
+        let sublist = &list.sublist;
+        let (operator, rest) = sublist.next.as_ref().filter(|_| cx.eliminates())?;
+        let truth = self.pipe_truth(sublist, Decide::Commands)?;
+        if truth != (*operator == Logic::And) {
+            let hangs = std::iter::successors(rest.next.as_ref(), |(_, next)| next.next.as_ref())
+                .all(|(later, _)| later == operator);
+            let dropped = tail(list, rest, list.line);
+            let returns = dropped_returns(std::slice::from_ref(&dropped), cx);
+            return hangs.then(|| {
+                drop_code(script, script.byte_range(lines), None, returns, edits);
+                let status = if truth { ":\n" } else { "! :\n" };
+                (Some(status.to_string()), false)
+            });
+        }
+        let command = chained(script, list, lines)?;
+        let before = edits.len();
+        let start = command.span.start;
+        let (replacement, ends) = self.chain_from(script, &command, Some(lines), start, edits, cx);
+        if replacement.is_none() {
+            self.strip_test(script, list, lines, from..before, edits, cx);
+        }
+        Some((replacement, ends))
     }
 
     fn follow_chain(
@@ -323,12 +374,13 @@ impl Compiler {
         })
     }
 
+    // `cut` is where the test's text starts and how many edits there were before its command
     fn strip_test(
         &mut self,
         script: &Script,
         list: &List,
         lines: &RangeInclusive<usize>,
-        before: usize,
+        cut: Range<usize>,
         edits: &mut Edits,
         cx: &Cx,
     ) {
@@ -337,15 +389,15 @@ impl Compiler {
         };
         let range = script.byte_range(lines);
         let start = command.span.start;
-        if edits.len() == before {
+        if edits.len() == cut.end {
             let commands = std::slice::from_ref(&command);
             self.text_layer(script, start..range.end, command.line, commands, edits, cx);
         }
-        edits.replace_bytes(range.start..start, String::new());
+        edits.replace_bytes(cut.start..start, String::new());
     }
 }
 
-// the command a test guards, when the test can be cut from in front of it
+// the commands a test guards, when the test can be cut from in front of them
 fn chained(script: &Script, list: &List, lines: &RangeInclusive<usize>) -> Option<List> {
     let (_, rest) = list.sublist.next.as_ref()?;
     let range = script.byte_range(lines);
@@ -354,14 +406,19 @@ fn chained(script: &Script, list: &List, lines: &RangeInclusive<usize>) -> Optio
         .start
         .checked_sub(range.start)
         .filter(|split| *split <= text.len())?;
-    let command = List {
-        sublist: (**rest).clone(),
+    let line = *lines.start() + text[..split].matches('\n').count();
+    let command = tail(list, rest, line);
+    (!walk::reads_status(&command)).then_some(command)
+}
+
+fn tail(list: &List, rest: &Sublist, line: usize) -> List {
+    List {
+        sublist: rest.clone(),
         background: list.background,
         disown: list.disown,
         span: rest.start..list.span.end,
-        line: *lines.start() + text[..split].matches('\n').count(),
-    };
-    (!walk::reads_status(&command)).then_some(command)
+        line,
+    }
 }
 
 struct Kept {

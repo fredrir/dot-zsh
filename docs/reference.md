@@ -326,6 +326,7 @@ A call the build cannot compile stays as written and is [code the build cannot r
 | --- | --- |
 | `if` chain | Only the arm that runs; `:` when none does. |
 | `test && cmd`, `test \|\| cmd` | `cmd`; `:` or `! :` (same status) when it never runs. |
+| `test && test && cmd` and longer | The tests in front are decided one after another, each leaving what follows it. A test that stops the chain leaves `:` or `! :` when every later operator is the same; with another operator later the chain is kept from that test on. |
 | Tests | `has_cmd name`, `(( $+commands[name] ))`, `true`, `false`, `[[ ]]` on constants; with `!`, `&&`, `\|\|`. |
 | Words | Expanded with the options set before them; kept when an option, value, or file name order they depend on is not known. |
 | `for name in words` | One `name=value` and the body for each word, `:` for no words. Only for a loop on lines of its own with one name, when the build expands the words and the body is simple commands without `break` or `continue`, one of them a `source` or a helper the build evaluates. A glob among the words is the files it names at build time; see [What a build fixes](#what-a-build-fixes). |

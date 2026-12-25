@@ -942,6 +942,45 @@ fn command_tests_decided_at_build_time_leave_only_the_code_that_runs() {
     );
 }
 
+const CHAINS: &str = r"has_cmd probe && has_cmd tool && both() {
+  print -r -- both
+}
+has_cmd probe && has_cmd absent && never=1
+and_status=$?
+has_cmd probe || has_cmd nowhere || never=1
+or_status=$?
+has_cmd probe && ! has_cmd absent && [[ -n $HOME ]] && by_var=1
+has_cmd absent || has_cmd probe && mixed=1
+has_cmd probe && has_cmd absent || other=1
+has_cmd absent && never=1 || fallback=1
+has_cmd probe && has_cmd tool && seen=$?
+";
+
+#[test]
+fn tests_that_lead_a_longer_chain_are_decided_one_after_another() {
+    let root = fixture();
+    fs::write(root.path().join("zsh/parts/50-chains.zsh"), CHAINS).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    for kept in [
+        "\nboth() {\n  print -r -- both\n}\n! :\nand_status=$?\n:\nor_status=$?\n",
+        "\n[[ -n $HOME ]] && by_var=1\nmixed=1\nother=1\n",
+        "\nhas_cmd absent && never=1 || fallback=1\n",
+        "\nhas_cmd probe && has_cmd tool && seen=$?\n",
+    ] {
+        assert!(bundle.contains(kept), "{kept}: {bundle}");
+    }
+    let report = same(
+        root.path(),
+        r#"print -r -- "$(both) never=${never-no} $and_status $or_status by_var=$by_var mixed=$mixed other=$other fallback=$fallback seen=$seen""#,
+    );
+    assert!(
+        report.contains("both never=no 1 0 by_var=1 mixed=1 other=1 fallback=1 seen=0"),
+        "{report}"
+    );
+}
+
 const LISTED: &str = r#"has_cmd plain && plain=1
 (( $+commands[folder] )) && folder=1
 has_cmd behind && behind=1
