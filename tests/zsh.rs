@@ -2820,6 +2820,25 @@ fn a_test_of_where_a_directory_is_on_the_search_path_keeps_the_path_known() {
 }
 
 #[test]
+fn a_loop_whose_body_leaves_it_by_a_word_it_computes_is_not_unrolled() {
+    let root = fixture();
+    fs::create_dir_all(root.path().join("zsh/loop")).unwrap();
+    for name in ["one", "two"] {
+        let file = root.path().join(format!("zsh/loop/{name}.zsh"));
+        fs::write(file, format!("looped+=({name})\n")).unwrap();
+    }
+    fs::write(
+        root.path().join("zsh/parts/50-loop.zsh"),
+        "leave=break\nfor file in $CONF/loop/one.zsh $CONF/loop/two.zsh; do\n  source $file\n  $leave\ndone\nafter_loop=1\n",
+    )
+    .unwrap();
+    assert!(build(root.path(), &[]).success());
+    assert!(bundle_text(root.path()).contains("\nfor file in $CONF/loop/one.zsh"));
+    let report = r#"print -r -- "looped=$looped after=${after_loop-unset}""#;
+    assert_eq!(same(root.path(), report), "looped=one after=1\n");
+}
+
+#[test]
 fn an_option_whose_name_begins_with_no_is_known_by_that_name() {
     let report = r#"print -r -- "$which""#;
     for switched in [
