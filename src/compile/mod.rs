@@ -2,6 +2,7 @@
 //! rewrites what that state decides: sources, helpers and folded commands.
 
 mod aliases;
+mod arguments;
 mod bindkey;
 mod branches;
 mod changes;
@@ -111,7 +112,7 @@ pub(crate) struct Compiler {
     ended_shell: bool,
     place: Option<String>,
     dead: bool,
-    loops: Vec<Option<loops::Exits>>,
+    loops: Vec<loops::Frame>,
 }
 
 impl Compiler {

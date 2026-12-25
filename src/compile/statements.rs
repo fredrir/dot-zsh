@@ -167,7 +167,12 @@ impl Compiler {
                         }
                     } else {
                         for list in &lists[range.clone()] {
+                            let skipped = ended.then(|| self.progress.effects());
+                            let cx = if skipped.is_some() { &dead } else { cx };
                             ended |= self.statement(script, list, None, edits, cx).1;
+                            if let Some(effects) = skipped {
+                                self.progress.undo_effects(effects);
+                            }
                         }
                         self.text_layer(script, bytes, line, &lists[range.clone()], edits, cx);
                     }
@@ -285,7 +290,9 @@ impl Compiler {
                 (None, false)
             }
             Command::Try(node) => {
-                let ends = self.lists(script, &node.body.lists, false, edits, cx);
+                let ends = self.without_loop_control(|this| {
+                    this.lists(script, &node.body.lists, false, edits, cx)
+                });
                 (
                     None,
                     self.lists(script, &node.always.lists, false, edits, cx) || ends,
