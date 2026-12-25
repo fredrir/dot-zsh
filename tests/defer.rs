@@ -1328,10 +1328,6 @@ fn later_code_that_uses_what_a_unit_loads_copies_or_names_keeps_the_unit_in_plac
             "typeset -g late_at=2\n",
             "late_arr=(a b c); typeset -g picked=$late_arr[late_at]",
         ),
-        (
-            "path=($HOME/tools $path)\n",
-            "has_cmd $SOME_TOOL && typeset -g found=1",
-        ),
     ] {
         let root = fixture();
         append(&root.path().join("zsh/late.zsh"), unit);
@@ -1450,4 +1446,29 @@ fn a_second_deferred_compinit_sees_fpath_as_of_its_own_place() {
         "{sources:?}"
     );
     assert_eq!(typed(root.path(), &[], check), sources);
+}
+
+#[test]
+fn has_cmd_of_a_name_the_build_does_not_know_reads_the_search_path() {
+    for test in ["(( $+commands[$SOME_TOOL] ))", "has_cmd $SOME_TOOL"] {
+        let root = fixture();
+        let rc = root.path().join("zsh/rc.zsh");
+        let text = fs::read_to_string(&rc)
+            .unwrap()
+            .replace("[[ -n $SLOW_START ]] && sleep $SLOW_START\n", "");
+        fs::write(&rc, text).unwrap();
+        append(
+            &root.path().join("zsh/late.zsh"),
+            "path=($HOME/tools $path)\n",
+        );
+        append(
+            &root.path().join("zsh/after.zsh"),
+            &format!("{test} && typeset -g found=1\n"),
+        );
+        let notes = notes(root.path());
+        assert!(
+            notes.contains("zsh/late.zsh: var path changed later; not deferred"),
+            "{test}: {notes}"
+        );
+    }
 }
