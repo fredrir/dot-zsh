@@ -2700,3 +2700,41 @@ fn a_module_load_the_build_decides_still_loads_the_module() {
         "{report}"
     );
 }
+
+const ONE_PATH_ONLY: &[&str] = &[
+    "[[ -n $UNKNOWN ]] && choose() { dir=$HOME/a }\n(( $+functions[choose] )) && choose\n",
+    "if [[ -n $UNKNOWN ]]; then\n  choose() { dir=$HOME/a }\nfi\nif (( ${+functions[choose]} )); then\n  choose\nfi\n",
+    "choose() { dir=$HOME/a }\n[[ -n $UNKNOWN ]] || unfunction choose\n(( $+functions[choose] )) && choose\n",
+    "dir=$HOME/b\nchoose() {\n  [[ -z $UNKNOWN ]] && local dir\n  dir=$HOME/a\n}\nchoose\n",
+    "dir=$HOME/b\nchoose() {\n  if [[ -n $UNKNOWN ]]; then\n    dir=$HOME/a\n    return\n  fi\n  local dir=$HOME/c\n}\nchoose\n",
+];
+
+#[test]
+fn what_only_one_path_defines_or_makes_local_is_not_known_where_the_paths_join() {
+    let report = r#"print -r -- "$which""#;
+    for part in ONE_PATH_ONLY {
+        let root = fixture();
+        later_choice(root.path(), part);
+        assert!(build(root.path(), &[]).success());
+        let run = |bundle: bool, unknown: &str| {
+            shell(root.path(), bundle, report, &[("UNKNOWN", unknown)]).stdout
+        };
+        assert_eq!(run(true, ""), run(false, ""), "{part}");
+        assert_eq!(run(true, "set"), run(false, "set"), "{part}");
+        assert_ne!(run(false, ""), run(false, "set"), "{part}");
+    }
+}
+
+#[test]
+fn an_alias_that_names_a_returning_alias_on_one_path_leaves_only_its_file() {
+    let root = fixture();
+    let part = "seen=1\nalias inner=return\n[[ -n $seen ]] && alias maybe=inner\n[[ -n $NOPE ]] && alias maybe=true\nmaybe\nmissed=1\n";
+    fs::write(root.path().join("zsh/parts/50-hidden.zsh"), part).unwrap();
+    fs::write(root.path().join("zsh/parts/60-later.zsh"), "later=1\n").unwrap();
+    assert!(build(root.path(), &[]).success());
+    let report = r#"print -r -- "seen=$seen missed=${missed-unset} later=${later-unset}""#;
+    let sources = shell(root.path(), false, report, &[]);
+    let bundle = shell(root.path(), true, report, &[]);
+    assert_eq!(sources.stdout, "seen=1 missed=unset later=1\n");
+    assert_eq!(bundle.stdout, sources.stdout);
+}
