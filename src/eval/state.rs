@@ -89,6 +89,10 @@ const ENVIRONMENT: &[&str] = &[
     "no_proxy",
 ];
 
+/// The arrays of functions zsh calls while startup code runs: a change of
+/// directory runs those `chpwd_functions` names.
+pub(crate) const HOOK_ARRAYS: &[&str] = &["chpwd_functions"];
+
 const TIED: &[(&str, &str)] = &[
     ("CDPATH", "cdpath"),
     ("FIGNORE", "fignore"),
@@ -272,6 +276,8 @@ pub(crate) struct State {
     shapes: Shared<BTreeMap<String, String>>,
     snapshots: Shared<BTreeMap<String, Snapshot>>,
     causes: Shared<BTreeMap<String, BTreeSet<String>>>,
+    // every word a hook array may hold, where its value is not known
+    members: Shared<BTreeMap<String, BTreeSet<String>>>,
     ambient: Shared<BTreeMap<String, Option<String>>>,
     forgotten: bool,
     exported: Names,
@@ -307,6 +313,7 @@ impl State {
             shapes: Shared::default(),
             snapshots: Shared::default(),
             causes: Shared::default(),
+            members: Shared::default(),
             forgotten: false,
             exported: ambient
                 .iter()
@@ -336,6 +343,7 @@ impl State {
         forget_key(&mut self.shapes, name);
         forget_key(&mut self.snapshots, name);
         forget_key(&mut self.causes, name);
+        forget_key(&mut self.members, name);
         if name == "argv" {
             self.set_positional(None);
         }
@@ -408,6 +416,7 @@ impl State {
     fn restore(&mut self, name: &str, value: Var) {
         forget_key(&mut self.snapshots, name);
         forget_key(&mut self.causes, name);
+        forget_key(&mut self.members, name);
         match name {
             "PATH" | "path" => self.path = Search::whole(&value),
             _ => put(&mut self.vars, name, value),
@@ -433,6 +442,27 @@ impl State {
     pub(crate) fn exports_known(&self) -> bool {
         let passed = |name: &String| matches!(self.var(name), Var::Scalar(_));
         !self.exported.any && !self.perhaps_exported.iter().any(passed)
+    }
+
+    /// Every word a hook array may hold: the words of its value, or where
+    /// the build does not know the value, the words of every value the
+    /// paths that lead here gave it. None where code the build did not
+    /// follow may have added to it.
+    pub(crate) fn members(&self, name: &str) -> Option<BTreeSet<String>> {
+        match self.var(name) {
+            Var::Array(words) => Some(words.into_iter().collect()),
+            Var::Scalar(word) => Some(BTreeSet::from([word])),
+            Var::Unset => Some(BTreeSet::new()),
+            Var::Unknown => self.members.get(name).cloned(),
+        }
+    }
+
+    /// Notes what a hook array may hold behind an assignment that left its
+    /// value unknown.
+    pub(crate) fn hold(&mut self, name: &str, members: BTreeSet<String>) {
+        if HOOK_ARRAYS.contains(&name) && self.vars.get(name) == Some(&Var::Unknown) {
+            put(&mut self.members, name, members);
+        }
     }
 
     pub(crate) fn forget(&mut self, name: &str) {
@@ -520,6 +550,7 @@ impl State {
         empty(&mut self.shapes);
         empty(&mut self.snapshots);
         empty(&mut self.causes);
+        empty(&mut self.members);
         self.forgotten = true;
         self.path = None;
         self.exported.any = true;
@@ -536,6 +567,21 @@ impl State {
         forget_key(&mut self.functions, name);
         forget_key(&mut self.perhaps, name);
         self.opaque.insert(name.to_string());
+    }
+
+    /// `autoload name` defines a function only where there is none: where
+    /// the name may be none, it is now one the build has not read.
+    pub(crate) fn autoload(&mut self, name: &str) {
+        if !self.functions.contains_key(name) && !self.opaque(name, true) {
+            self.define_opaque(name);
+        }
+    }
+
+    /// Every name that is a function or may be one.
+    pub(crate) fn function_names(&self) -> Vec<String> {
+        let read = self.functions.keys();
+        let rest = self.opaque.iter().chain(self.perhaps.keys());
+        read.chain(rest).cloned().collect()
     }
 
     pub(crate) fn remove_function(&mut self, name: &str) {
@@ -809,8 +855,15 @@ impl State {
         if self.zero != other.zero {
             self.zero = None;
         }
+        let held = self.held_by_either(other);
         for name in self.unsettled(other) {
             self.merge_var(&name, other);
+        }
+        for (name, members) in held {
+            forget_key(&mut self.members, name);
+            if let Some(members) = members {
+                self.hold(name, members);
+            }
         }
         if self.path != other.path {
             self.path = match (&self.path, &other.path) {
@@ -847,6 +900,22 @@ impl State {
                 other.snapshots.get(name) == Some(snapshot)
             });
         }
+    }
+
+    // what each hook array may hold on one path or the other, where both know
+    fn held_by_either(&self, other: &State) -> Vec<(&'static str, Option<BTreeSet<String>>)> {
+        if self.vars.same(&other.vars) && self.members.same(&other.members) {
+            return Vec::new();
+        }
+        let either = |name: &str| {
+            let mut mine = self.members(name)?;
+            mine.extend(other.members(name)?);
+            Some(mine)
+        };
+        HOOK_ARRAYS
+            .iter()
+            .map(|name| (*name, either(name)))
+            .collect()
     }
 
     /// The parameters either side holds that merging may change: all but

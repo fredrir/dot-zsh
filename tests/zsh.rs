@@ -1273,6 +1273,116 @@ fn a_call_of_a_function_only_some_paths_define_runs_each_body_it_may_have() {
     }
 }
 
+// the code, and what a later file is chosen by without and with `UNKNOWN` set
+const DIRECTORY_HOOKS: &[(&str, &str, &str)] = &[
+    (
+        "pick() { dir=$HOME/a }\nchpwd_functions=(pick)\ncd $HOME/missing 2>/dev/null\n",
+        "b",
+        "b",
+    ),
+    (
+        "pick() { dir=$HOME/a }\nchpwd_functions=(pick)\n[[ -n $UNKNOWN ]] && cd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "pick() { dir=$HOME/a }\n[[ -n $UNKNOWN ]] && chpwd_functions+=(pick)\ncd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "[[ -n $UNKNOWN ]] && pick() { dir=$HOME/a }\nchpwd_functions=(pick)\ncd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "[[ -n $UNKNOWN ]] && chpwd() { dir=$HOME/a }\ncd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "pick() { dir=$HOME/a }\nother() { : }\nchpwd_functions=(other)\n[[ -n $UNKNOWN ]] && chpwd_functions[1]=pick\ncd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "pick() { dir=$HOME/a }\nother() { : }\n[[ -n $UNKNOWN ]] && chpwd_functions+=(other)\n[[ -n $UNKNOWN ]] && chpwd_functions=(pick \"${chpwd_functions[@]}\")\ncd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "pick() { dir=$HOME/a }\nother() { : }\n[[ -n $UNKNOWN ]] && chpwd_functions+=(other)\nautoload -Uz add-zsh-hook\n[[ -n $UNKNOWN ]] && add-zsh-hook chpwd pick\ncd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "first() { seen=1 }\nsecond() { [[ -n $seen ]] && dir=$HOME/a }\n[[ -n $UNKNOWN ]] && chpwd_functions+=(first)\nchpwd_functions+=(second)\ncd $HOME\n",
+        "b",
+        "a",
+    ),
+    (
+        "pick() { dir=$HOME/a }\nchpwd_functions=(pick)\n[[ -n $UNKNOWN ]] && pushd $HOME >/dev/null\n",
+        "b",
+        "a",
+    ),
+    (
+        "pick() { dir=$HOME/a }\n[[ -n $UNKNOWN ]] && chpwd_functions+=(pick)\ncd -q $HOME\n",
+        "b",
+        "b",
+    ),
+];
+
+#[test]
+fn a_directory_change_may_run_each_function_its_hooks_may_name() {
+    let report = r#"print -r -- "$which ${after-unset}""#;
+    for (part, without, with) in DIRECTORY_HOOKS {
+        let root = fixture();
+        later_choice(root.path(), &format!("{part}source $CONF/after.zsh\n"));
+        fs::write(root.path().join("zsh/after.zsh"), "after=1\n").unwrap();
+        let built = build(root.path(), &[]);
+        let lost = ["chpwd_functions unknown", "function not read"];
+        let lost = lost.iter().any(|note| built.stderr.contains(note));
+        assert!(built.success() && !lost, "{part}: {built:?}");
+        assert!(
+            bundle_text(root.path()).contains("\nafter=1\n"),
+            "{part}: {built:?}"
+        );
+        for (unknown, which) in [("", without), ("set", with)] {
+            let sources = shell(root.path(), false, report, &[("UNKNOWN", unknown)]);
+            let bundle = shell(root.path(), true, report, &[("UNKNOWN", unknown)]);
+            assert_eq!(
+                sources.stdout,
+                format!("{which} 1\n"),
+                "{part}: {sources:?}"
+            );
+            assert_eq!(bundle.stdout, sources.stdout, "{part}: {bundle:?}");
+        }
+    }
+}
+
+#[test]
+fn a_hook_array_code_the_build_cannot_read_may_have_added_to_ends_what_it_knows() {
+    let root = fixture();
+    later_choice(
+        root.path(),
+        "pick() { dir=$HOME/a }\nset -A chpwd_functions ${=UNKNOWN}\ncd $HOME\n",
+    );
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    assert!(
+        built
+            .stderr
+            .contains("cd: chpwd_functions unknown; nothing known after it")
+    );
+    let report = r#"print -r -- "$which""#;
+    for (unknown, which) in [("", "b\n"), ("pick", "a\n")] {
+        let sources = shell(root.path(), false, report, &[("UNKNOWN", unknown)]);
+        let bundle = shell(root.path(), true, report, &[("UNKNOWN", unknown)]);
+        assert_eq!(sources.stdout, which, "{sources:?}");
+        assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+    }
+}
+
 const REFUSED_WORDS: &[&str] = &[
     ": $HOME/nonexistent/*\n",
     "files=($HOME/nonexistent/*.zsh)\n",

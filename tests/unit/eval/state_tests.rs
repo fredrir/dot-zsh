@@ -239,6 +239,14 @@ fn merged_one_by_one(mine: &State, other: &State) -> State {
                 .insert(name.clone(), Attribute::Transformed);
         }
     }
+    for name in HOOK_ARRAYS {
+        let either = mine.members(name).zip(other.members(name));
+        state.members.remove(*name);
+        if let (Some((mut held, theirs)), Some(Var::Unknown)) = (either, state.vars.get(*name)) {
+            held.extend(theirs);
+            state.members.insert((*name).to_string(), held);
+        }
+    }
     state.options.merge(&other.options);
     join_functions(&mut state, mine, other);
     state.opaque.any |= other.opaque.any;
@@ -341,6 +349,7 @@ const NAMES: &[&str] = &[
     "1",
     "HOMEBREW_PREFIX",
     "argv",
+    "chpwd_functions",
 ];
 
 fn value(dice: &mut Dice) -> Var {
@@ -411,7 +420,15 @@ fn change(state: &mut State, dice: &mut Dice) {
         }
         22 if dice.roll(6) == 0 => state.forget_vars(),
         23 if dice.roll(6) == 0 => state.forget_functions(),
-        24 | 25 => state.declare_local(name),
+        24 => state.declare_local(name),
+        25 => {
+            let held = state.members("chpwd_functions");
+            state.forget("chpwd_functions");
+            if let Some(mut held) = held {
+                held.insert(dice.pick(&["one", "two", "three"]).into());
+                state.hold("chpwd_functions", held);
+            }
+        }
         26 => state.pop_frame(),
         _ => state.omz_alias_styles |= dice.roll(8) == 0,
     }
@@ -543,6 +560,57 @@ fn a_function_one_path_defines_or_removes_may_be_one_where_the_paths_join() {
         assert!(!joined.opaque("removed", false));
         assert!(joined.opaque("loaded", true));
     }
+}
+
+#[test]
+fn a_hook_array_the_paths_do_not_agree_on_holds_the_words_of_every_value() {
+    let array = |words: &[&str]| Var::Array(words.iter().map(|word| (*word).to_string()).collect());
+    let words = |words: &[&str]| -> BTreeSet<String> {
+        words.iter().map(|word| (*word).to_string()).collect()
+    };
+    let base = state();
+    assert_eq!(base.members("chpwd_functions"), Some(BTreeSet::new()));
+    let mut one = base.clone();
+    one.set("chpwd_functions", array(&["first", "second"]));
+    let mut two = base.clone();
+    two.set("chpwd_functions", array(&["second", "third"]));
+
+    let mut joined = one.clone();
+    joined.merge(&base);
+    assert_eq!(joined.var("chpwd_functions"), Var::Unknown);
+    assert_eq!(
+        joined.members("chpwd_functions"),
+        Some(words(&["first", "second"]))
+    );
+    joined.merge(&two);
+    let all = words(&["first", "second", "third"]);
+    assert_eq!(joined.members("chpwd_functions"), Some(all.clone()));
+    let mut same = joined.clone();
+    same.merge(&one);
+    assert_eq!(same, joined);
+
+    let mut local = joined.clone();
+    local.push_frame();
+    local.declare_local("chpwd_functions");
+    local.set("chpwd_functions", array(&["inner"]));
+    assert_eq!(local.members("chpwd_functions"), Some(words(&["inner"])));
+    local.pop_frame();
+    assert_eq!(local.members("chpwd_functions"), None);
+
+    let mut lost = joined.clone();
+    lost.forget("chpwd_functions");
+    assert_eq!(lost.members("chpwd_functions"), None);
+    lost.merge(&joined);
+    assert_eq!(lost.members("chpwd_functions"), None);
+    lost.hold("chpwd_functions", all.clone());
+    assert_eq!(lost.members("chpwd_functions"), Some(all));
+    lost.forget_vars();
+    assert_eq!(lost.members("chpwd_functions"), None);
+
+    let mut other = base.clone();
+    other.set("precmd_functions", Var::Unknown);
+    other.hold("precmd_functions", words(&["never"]));
+    assert_eq!(other.members("precmd_functions"), None);
 }
 
 #[test]

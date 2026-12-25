@@ -12,7 +12,7 @@ use crate::diag::{Redefinition, Unknowable};
 use crate::eval::alias;
 use crate::eval::expand::{self, Env, Opaque};
 use crate::eval::options::Opt;
-use crate::eval::state::Function;
+use crate::eval::state::{Function, State};
 use crate::integrations::compinit;
 use crate::syntax::edits::Edits;
 use crate::syntax::known::Known;
@@ -209,6 +209,42 @@ impl Compiler {
             .get(name)
             .filter(|_| !state.opaque(name, true))?;
         Some(function.body.clone()).filter(|body| !body.is_empty())
+    }
+
+    /// Runs `run` for a name the paths that lead here do not agree on: once
+    /// for each body the function may have, with that function defined, and
+    /// once with no function where it may be none. The paths join behind
+    /// it. `run` tells whether it ended the code around it, and this tells
+    /// whether every case did. None for a name that is one thing on every
+    /// path, or that may be a function the build has not read.
+    pub(super) fn each_case(
+        &mut self,
+        name: &str,
+        mut run: impl FnMut(&mut Self) -> bool,
+    ) -> Option<bool> {
+        let perhaps = self.progress.state.perhaps(name)?.clone();
+        let before = self.progress.state.clone();
+        let absent = perhaps.absent.then_some(None);
+        let mut after: Option<State> = None;
+        let mut ends = true;
+        for case in perhaps.bodies.into_iter().map(Some).chain(absent) {
+            self.progress.state = before.clone();
+            match case {
+                Some(body) => self.progress.state.define_function(name, body),
+                None => self.progress.state.remove_function(name),
+            }
+            let ended = run(self);
+            ends &= ended;
+            match &mut after {
+                _ if ended => {}
+                Some(joined) => joined.merge(&self.progress.state),
+                None => after = Some(self.progress.state.clone()),
+            }
+        }
+        if let Some(after) = after {
+            self.progress.state = after;
+        }
+        Some(ends)
     }
 
     pub(super) fn call(&mut self, name: &str, lists: &[List], args: &[Word], cx: &Cx) {

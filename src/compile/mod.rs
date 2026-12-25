@@ -12,6 +12,7 @@ pub(crate) mod defer;
 mod effects;
 mod exits;
 mod functions;
+mod hooks;
 mod inputs;
 mod ledger;
 mod listings;
