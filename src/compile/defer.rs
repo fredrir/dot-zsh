@@ -188,9 +188,18 @@ impl Compiler {
         }
     }
 
-    // a statement of a list begins: a compinit section notes what it has touched so far
-    pub(super) fn segment_begins(&mut self, before: usize, lists: &[List], start: usize) -> usize {
-        if let Some(parts) = self.parts.as_mut().filter(|parts| parts.depth == 1) {
+    // A statement of a list begins: a compinit section notes what it has touched so far, as
+    // where a shorter one could begin. The statements a guard is written around are compiled
+    // at its first, so the section cannot be `cut` at a later one of them.
+    pub(super) fn segment_begins(
+        &mut self,
+        before: usize,
+        lists: &[List],
+        start: usize,
+        cut: bool,
+    ) -> usize {
+        let cuts = |parts: &&mut Parts| cut && parts.depth == 1;
+        if let Some(parts) = self.parts.as_mut().filter(cuts) {
             let names = self.progress.ledger.collecting().cloned();
             parts.before.push((start, names.unwrap_or_default()));
         }

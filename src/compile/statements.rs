@@ -154,10 +154,11 @@ impl Compiler {
             let start = segment
                 .as_ref()
                 .map_or(index, |segment| segment.lists.start);
-            units = self.segment_begins(units, lists, start);
             let in_section = section
                 .as_ref()
                 .filter(|section| section.segments.contains(&position));
+            let guarded = in_section.is_some_and(|section| position != section.segments.start);
+            units = self.segment_begins(units, lists, start, !guarded);
             if events && in_section.is_none() {
                 parse = Some(self.progress.state.alias_table.clone());
             }
