@@ -16,7 +16,7 @@ use crate::syntax::List;
 use super::{Compiler, Cx};
 use crate::diag::{Action, Declined, Error, IoContext, Result};
 use crate::eval::expand::{Env, Var};
-use crate::exec::cache::{Cache, Key, Outcome};
+use crate::exec::cache::{Cache, Key, Outcome, Unkept};
 use crate::exec::env::Vars;
 use crate::exec::observe;
 use crate::syntax::quote;
@@ -38,6 +38,20 @@ pub(crate) struct Generated {
 enum Job {
     Ended(Outcome),
     Running(Key),
+}
+
+#[derive(Clone)]
+struct Sandboxed {
+    zsh: PathBuf,
+    code: String,
+    name: String,
+    env: Vars,
+}
+
+impl Sandboxed {
+    fn run(&self) -> Result<Outcome> {
+        run(&self.zsh, &self.code, &self.name, &self.env)
+    }
 }
 
 impl Compiler {
@@ -84,8 +98,16 @@ impl Compiler {
         let job = match self.sticky.regenerated.get(&file) {
             Some(text) => Job::Ended(Ok(text.clone())),
             None => {
-                let key = Key::new(&identity, &program, &env);
-                started(&mut self.folder.cache, key, zsh, &code, &name, &env)
+                let key = Key::new(&identity, &program, &env)
+                    .ok_or_else(|| Unkept::new(&identity, &program, &env, true));
+                let (zsh, name) = (zsh.to_path_buf(), name.clone());
+                let job = Sandboxed {
+                    zsh,
+                    code,
+                    name,
+                    env,
+                };
+                started(&mut self.folder.cache, key, &job)
             }
         };
         let (generated, running) = match job {
@@ -135,22 +157,17 @@ impl Compiler {
     }
 }
 
-fn started(
-    cache: &mut Cache,
-    key: Option<Key>,
-    zsh: &Path,
-    code: &str,
-    name: &str,
-    env: &Vars,
-) -> Job {
-    if let Some(key) = &key {
-        let (zsh, code, name) = (zsh.to_path_buf(), code.to_string(), name.to_string());
-        let env = env.clone();
-        if cache.start(key, move || run(&zsh, &code, &name, &env).ok()) {
-            return Job::Running(key.clone());
+fn started(cache: &mut Cache, key: Result<Key, Unkept>, job: &Sandboxed) -> Job {
+    let ended = match key {
+        Ok(key) => {
+            let beside = job.clone();
+            if cache.start(&key, move || beside.run().ok()) {
+                return Job::Running(key);
+            }
+            cache.get_or_run(Some(key), || job.run())
         }
-    }
-    let ended = cache.get_or_run(key, || run(zsh, code, name, env));
+        Err(unkept) => cache.run_unkept(unkept, || job.run()),
+    };
     Job::Ended(ended.unwrap_or_else(|error| Err(error.to_string())))
 }
 

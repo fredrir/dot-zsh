@@ -1378,10 +1378,12 @@ fn a_completion_job_that_writes_nothing_is_run_again_alone_and_left_to_runtime()
         completions_job("false", ["env", "tr"], "''"),
         completions_job("tr", ["env", "false"], "'#compdef tr\n'"),
     ];
+    executable(&root.path().join("bin/gen"), GEN);
+    let unkept = "() {\n  gen completion >| \"$ZSH_CACHE_DIR/completions/_gen\"\n} &|\n";
     let part = root.path().join("zsh/parts/50-jobs.zsh");
     fs::write(
         &part,
-        format!("ZSH_CACHE_DIR=\"$HOME/cache\"\n{}", jobs.concat()),
+        format!("ZSH_CACHE_DIR=\"$HOME/cache\"\n{unkept}{}", jobs.concat()),
     )
     .unwrap();
     let built = build(root.path(), &[]);
@@ -1395,9 +1397,10 @@ fn a_completion_job_that_writes_nothing_is_run_again_alone_and_left_to_runtime()
     );
     let written = |name: &str| root.path().join("cache/completions").join(name).exists();
     assert!(written("_env") && written("_tr") && !written("_false"));
+    assert!(written("_gen"));
     assert_eq!(job_lines(root.path()), ["env", "false", "false", "tr"]);
     let commands = fs::read_to_string(root.path().join("build.log")).unwrap();
-    assert_eq!(commands, "probe\ntool\n");
+    assert_eq!(commands, "probe\ntool\ngen\n");
     let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
     assert_eq!(
         bundle

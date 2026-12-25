@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use super::cache::{self, Cache, Key, Outcome};
+use super::cache::{self, Cache, Key, Outcome, Unkept};
 use super::env::{Inherited, Vars};
 use super::observe;
 use crate::diag::Result;
@@ -117,7 +117,10 @@ impl Folder {
         let run = || cache::run(argv, &program, env, timeout);
         match keep.then(|| Key::new(argv, &program, env)).flatten() {
             Some(key) => self.cache.get_or_run(Some(key), run),
-            None => self.cache.run_unkept(argv, &program, env, run),
+            None => {
+                let command = Unkept::new(argv, &program, env, keep);
+                self.cache.run_unkept(command, run)
+            }
         }
     }
 }

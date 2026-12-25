@@ -67,8 +67,16 @@ fn is_script(program: &Path) -> bool {
 
 pub(crate) type Outcome = Result<String, String>;
 
-/// A command the cache does not keep: its words, program and environment.
-type Unkept = (Vec<String>, PathBuf, Vars);
+/// A command the cache does not keep: its words, program and environment, and
+/// whether its output was asked for to be kept.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Unkept(Vec<String>, PathBuf, Vars, bool);
+
+impl Unkept {
+    pub(crate) fn new(argv: &[String], program: &Path, env: &Vars, keep: bool) -> Self {
+        Self(argv.to_vec(), program.to_path_buf(), env.clone(), keep)
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
@@ -139,19 +147,16 @@ impl Cache {
     /// that was dropped ran it.
     pub(crate) fn run_unkept<E>(
         &mut self,
-        argv: &[String],
-        program: &Path,
-        env: &Vars,
+        command: Unkept,
         run: impl FnOnce() -> Result<Outcome, E>,
     ) -> Result<Outcome, E> {
         observe::volatile();
-        let name = (argv.to_vec(), program.to_path_buf(), env.clone());
-        if let Some(outcome) = self.found_unkept.get(&name) {
+        if let Some(outcome) = self.found_unkept.get(&command) {
             return Ok(outcome.clone());
         }
         let outcome = run()?;
         if self.ahead.is_some() {
-            self.unkept.insert(name, outcome.clone());
+            self.unkept.insert(command, outcome.clone());
         }
         Ok(outcome)
     }

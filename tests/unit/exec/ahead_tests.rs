@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
-use crate::exec::cache::Cache;
+use crate::exec::cache::{Cache, Unkept};
 use crate::exec::env::Vars;
 
 const ALIASES: &str = "alias ll='ls -l'";
@@ -133,10 +133,15 @@ fn a_job_still_running_when_the_compile_is_asked_about_drops_it() {
 
 #[test]
 fn a_command_the_cache_does_not_keep_is_not_run_again_after_a_dropped_compile() {
-    let argv = ["tool".to_string()];
-    let unkept = |cache: &mut Cache, printed: &str| {
+    let unkept = |cache: &mut Cache, keep: bool, printed: &str| {
+        let command = Unkept::new(
+            &["tool".to_string()],
+            Path::new("/bin/sh"),
+            &Vars::new(),
+            keep,
+        );
         let mut ran = false;
-        let outcome = cache.run_unkept(&argv, Path::new("/bin/sh"), &Vars::new(), || {
+        let outcome = cache.run_unkept(command, || {
             ran = true;
             Ok::<_, String>(Ok(printed.to_string()))
         });
@@ -144,19 +149,33 @@ fn a_command_the_cache_does_not_keep_is_not_run_again_after_a_dropped_compile() 
     };
     let (mut dropped, _) = ahead();
     let again = dropped.again();
-    assert_eq!(unkept(&mut dropped, "once"), (Ok("once".to_string()), true));
     assert_eq!(
-        unkept(&mut dropped, "twice"),
-        (Ok("twice".to_string()), true)
+        unkept(&mut dropped, false, "one"),
+        (Ok("one".to_string()), true)
+    );
+    assert_eq!(
+        unkept(&mut dropped, true, "kept"),
+        (Ok("kept".to_string()), true)
+    );
+    assert_eq!(
+        unkept(&mut dropped, false, "two"),
+        (Ok("two".to_string()), true)
     );
 
     let mut again = again.knowing(Some(dropped));
-    let ((outcome, ran), trace) = observe::record(|| unkept(&mut again, "never"));
-    assert_eq!((outcome, ran), (Ok("twice".to_string()), false));
+    let ((outcome, ran), trace) = observe::record(|| unkept(&mut again, false, "never"));
+    assert_eq!((outcome, ran), (Ok("two".to_string()), false));
     assert!(trace.volatile);
+    assert_eq!(
+        unkept(&mut again, true, "never"),
+        (Ok("kept".to_string()), false)
+    );
 
     let mut plain = Cache::default();
-    assert!(unkept(&mut plain, "one").1 && unkept(&mut plain, "two").1);
+    assert!(unkept(&mut plain, true, "one").1 && unkept(&mut plain, true, "two").1);
     let mut after = Cache::default().knowing(Some(plain));
-    assert_eq!(unkept(&mut after, "run"), (Ok("run".to_string()), true));
+    assert_eq!(
+        unkept(&mut after, true, "run"),
+        (Ok("run".to_string()), true)
+    );
 }
