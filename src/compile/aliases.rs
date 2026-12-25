@@ -360,7 +360,10 @@ impl Compiler {
                 .any(|done| done.start < edit.end && edit.start < done.end)
         };
         let replaced = edits.replaced_since(mark);
-        match self.alias_rewrite(text, &nested, outside, cx.parse) {
+        let rewritten = self.alias_rewrite(text, &nested, outside, cx.parse);
+        let expanded: Vec<&Edit> = rewritten.iter().flatten().chain(&nested).collect();
+        self.read_where_left(text, &expanded, cx.parse);
+        match rewritten {
             Ok(found) => edits
                 .aliases
                 .extend(found.iter().map(|edit| edit.shifted(range.start))),
@@ -377,11 +380,44 @@ impl Compiler {
             }
             Err(left) => {
                 if event && !replaced && runtime_parse_fits(text, &left, cx) {
-                    self.progress.ledger.spoiled = Some(Undeferred::Aliases(left.reason));
+                    let lost = self.progress.diagnostics.unknown_after() > 0
+                        && !self.progress.state.knows();
+                    let reason = match lost {
+                        true => Undeferred::Unread,
+                        false => Undeferred::Aliases(left.reason),
+                    };
+                    self.progress.ledger.spoiled = Some(reason);
                 }
+                self.read_plain_words(text);
                 let line = script.text[..range.start].matches('\n').count() + 1;
                 self.alias_left(cx, line, text, &left);
             }
+        }
+    }
+
+    // zsh expands a global alias where the build does not: as an element of an array, as the
+    // word a redirection names. One written more often than the build expanded it is read where
+    // the statement stands.
+    fn read_where_left(&mut self, text: &str, expanded: &[&Edit], parse: &alias::Table) {
+        let named: Vec<&str> = parse
+            .anywhere()
+            .filter(|name| text.contains(name))
+            .collect();
+        if named.is_empty() {
+            return;
+        }
+        let program = script::parse(text).ok();
+        let left = |name: &&str| {
+            let expanded = expanded.iter();
+            let expanded = expanded.filter(|edit| text.get(edit.range.clone()) == Some(*name));
+            let written = program
+                .as_ref()
+                .map(|program| walk::written(&program.lists, name));
+            written.is_none_or(|written| written > expanded.count())
+        };
+        let names: Vec<String> = named.into_iter().filter(left).map(str::to_string).collect();
+        for name in names {
+            self.touch(Touch::Call, (Namespace::Alias, name));
         }
     }
 
@@ -396,7 +432,8 @@ impl Compiler {
             })
     }
 
-    fn runtime_parse(&mut self, text: &str, range: Range<usize>, edits: &mut Edits) {
+    // a statement left for zsh to read is read with the aliases there are when it runs
+    fn read_plain_words(&mut self, text: &str) {
         let words: BTreeSet<String> = lexer::words(text)
             .unwrap_or_default()
             .into_iter()
@@ -406,6 +443,10 @@ impl Compiler {
         for word in words {
             self.touch(Touch::Call, (Namespace::Alias, word));
         }
+    }
+
+    fn runtime_parse(&mut self, text: &str, range: Range<usize>, edits: &mut Edits) {
+        self.read_plain_words(text);
         let statement = format!(
             "{{ {}\n}} always {{ {STOPPED} }}",
             text.trim_end_matches('\n')

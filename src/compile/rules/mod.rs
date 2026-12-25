@@ -82,10 +82,11 @@ impl Compiler {
 
     fn compile_in(&mut self, script: &Script, cx: &Cx, whole: bool) -> Result<String, Declined> {
         if cx.mode == Mode::Function {
-            self.progress.state.push_frame();
+            self.enter_function();
         }
         let result = self.compile(script, cx, whole);
         if cx.mode == Mode::Function {
+            self.leave_scope();
             self.progress.state.pop_frame();
         }
         result

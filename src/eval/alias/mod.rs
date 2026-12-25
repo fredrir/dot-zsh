@@ -40,6 +40,13 @@ impl Entry {
             Entry::Unknown { texts, .. } => texts.clone(),
         }
     }
+
+    // the words of the texts the alias may have, each of which zsh may read as an alias in turn
+    fn words(&self) -> Option<BTreeSet<String>> {
+        let texts = self.texts()?;
+        let named = texts.iter().flat_map(|text| words(text));
+        Some(named.map(str::to_string).collect())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +69,13 @@ impl Default for Table {
 }
 
 const COMMAND_ENDS: [char; 7] = [';', '&', '|', '(', ')', '{', '\n'];
+
+/// The words of a text that may each name an alias.
+pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
+    let in_name = |c: char| c.is_alphanumeric() || "_-.+:@%,".contains(c);
+    text.split(move |c: char| !in_name(c))
+        .filter(|word| !word.is_empty())
+}
 
 // how many aliases deep the text of one is read for the aliases it uses in turn
 const NESTED: usize = 8;
@@ -175,6 +189,43 @@ impl Table {
             Some(texts) => texts.iter().any(text_returns),
             None => true,
         })
+    }
+
+    /// The aliases zsh expands in turn where it reads `word` as one: those its text names, and
+    /// theirs. `None` when the text of one of them is not known.
+    pub(crate) fn named_in_turn(&self, word: &str) -> Option<Vec<String>> {
+        let mut found = BTreeSet::new();
+        let mut pending = vec![word.to_string()];
+        while let Some(word) = pending.pop() {
+            let suffix = word
+                .rsplit_once('.')
+                .and_then(|(_, suffix)| self.suffixes.get(suffix));
+            for entry in self.names.get(&word).into_iter().chain(suffix) {
+                let named = entry.words()?;
+                for next in named.into_iter().filter(|next| self.reads_as_alias(next)) {
+                    if found.insert(next.clone()) {
+                        pending.push(next);
+                    }
+                }
+            }
+        }
+        Some(found.into_iter().collect())
+    }
+
+    fn reads_as_alias(&self, word: &str) -> bool {
+        let suffix = word.rsplit_once('.').map(|(_, suffix)| suffix);
+        self.names.contains_key(word)
+            || suffix.is_some_and(|suffix| self.suffixes.contains_key(suffix))
+    }
+
+    /// The names zsh may expand wherever a word stands: the global aliases, and those of a kind
+    /// the build does not know.
+    pub(crate) fn anywhere(&self) -> impl Iterator<Item = &str> {
+        let global = |(_, entry): &(&String, &Entry)| entry.global() != Some(false);
+        self.names
+            .iter()
+            .filter(global)
+            .map(|(name, _)| name.as_str())
     }
 
     pub(crate) fn expands_at(&self, name: &str, command: bool) -> bool {
