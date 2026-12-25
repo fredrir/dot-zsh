@@ -45,21 +45,15 @@ impl Compiled {
 
 pub(super) fn compile(plan: &Plan, target: &Target, cache: Cache) -> Result<Compiled> {
     let (again, taken) = (cache.again(), Rc::new(Cell::new(false)));
-    let mut dropped = None;
+    let mut first = cache.clone();
     let ahead = observe::attempt(|| match once(plan, target, cache.ahead(&taken)) {
-        Ok(mut compiled) => match compiled.output.cache.settle() {
-            true => Some(Ok(compiled)),
-            false => {
-                dropped = Some(compiled.output.cache);
-                None
-            }
-        },
+        Ok(compiled) => first.settle().then_some(Ok(compiled)),
         Err(error) if !taken.get() => Some(Err(error)),
         Err(_) => None,
     });
     match ahead {
         Some(compiled) => compiled,
-        None => once(plan, target, again.knowing(dropped)),
+        None => once(plan, target, again.knowing(Some(first))),
     }
 }
 
