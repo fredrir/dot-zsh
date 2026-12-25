@@ -1427,3 +1427,23 @@ fn a_unit_in_a_global_startup_file_that_later_code_keeps_in_place_ends_the_build
         "{notes}"
     );
 }
+
+#[test]
+fn a_second_deferred_compinit_sees_fpath_as_of_its_own_place() {
+    let root = fixture();
+    append(
+        &root.path().join("zsh/late.zsh"),
+        "compinit -u -d \"$ZSH_COMPDUMP\"\n",
+    );
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    let check = "print -r -- ${${(f)\"$(<$HOME/.zcompdump)\"}[1]}";
+    let sources = typed(root.path(), &[("NO_BUNDLE", "1")], check);
+    assert!(
+        sources
+            .as_deref()
+            .is_some_and(|files| files.starts_with("#files: ") && !files.starts_with("#files: 0\t")),
+        "{sources:?}"
+    );
+    assert_eq!(typed(root.path(), &[], check), sources);
+}
