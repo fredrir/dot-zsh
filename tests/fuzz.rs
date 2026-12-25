@@ -83,20 +83,28 @@ fn both(part: &str, report: &str, extra: &[(&str, &str)]) -> (String, String) {
 const WHICH: &str = r#"print -r -- "which=$which""#;
 
 // perf/startup only: main compiles `source $dir/x.zsh` for the file the
-// function's presence picks. A file that may return early now joins the state
-// at the `return` with the state at its end, and the join takes a function one
-// side lacks as known absent (src/eval/state.rs, merge_functions).
+// function's presence picks. A file that may stop early, at a `return` behind a
+// test the build cannot decide or at a word zsh may refuse, now joins the state
+// there with the state at its end, and the join takes a function one side
+// lacks as known absent (src/eval/state.rs, merge_functions).
 #[test]
-fn a_function_defined_after_a_return_the_build_cannot_decide_may_be_defined() {
-    let part = "[[ -n $UNKNOWN ]] && return\ngreet() { print hello }\n";
-    let root = fixture(part);
+fn a_function_defined_after_a_place_its_file_may_stop_at_may_be_defined() {
     let later = "if (( $+functions[greet] )); then\n  dir=$HOME/a\nelse\n  dir=$HOME/b\nfi\nsource $dir/x.zsh\n";
-    fs::write(root.path().join("zsh/parts/60-later.zsh"), later).unwrap();
-    assert!(build(root.path()).success());
-    let bundle = shell(root.path(), true, WHICH, &[]).stdout;
-    let sources = shell(root.path(), false, WHICH, &[]).stdout;
-    assert_eq!(sources, "which=a\n");
-    assert_eq!(bundle, sources);
+    let stops = ["[[ -n $UNKNOWN ]] && return", ": $CONF/parts/$UNKNOWN*.zsh"];
+    let picked: Vec<(String, String)> = stops
+        .iter()
+        .map(|stop| {
+            let root = fixture(&format!("{stop}\ngreet() {{ print hello }}\n"));
+            fs::write(root.path().join("zsh/parts/60-later.zsh"), later).unwrap();
+            assert!(build(root.path()).success());
+            let bundle = shell(root.path(), true, WHICH, &[]).stdout;
+            let sources = shell(root.path(), false, WHICH, &[]).stdout;
+            assert_eq!(sources, "which=a\n", "{stop}");
+            (bundle, sources)
+        })
+        .collect();
+    let bundles: Vec<&str> = picked.iter().map(|(bundle, _)| bundle.as_str()).collect();
+    assert_eq!(bundles, ["which=a\n", "which=a\n"], "{stops:?}");
 }
 
 // main has this one too: the same join, reached by an `if` the build cannot decide.
