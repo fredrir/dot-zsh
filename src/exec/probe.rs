@@ -109,10 +109,11 @@ pub(super) fn same(printed: &str) -> bool {
 
 /// What zsh prints for each check that exits 0, as asking each of its own
 /// zsh would give, from as few zsh processes as the processors and the length
-/// of a command line allow. Each check runs in a subshell of its own, forked
-/// from a shell that has run nothing, so none sees what another did. A zsh
-/// whose output is not one whole answer for each of its checks answers none
-/// of them.
+/// of a command line allow. Each check runs in a command substitution of its
+/// own, a subshell forked from a shell that has run none of them, so none
+/// sees what another did and what one prints reaches no other's answer. A
+/// check that leaves its subshell early is not answered, and a zsh whose
+/// output is not one answer for each of its checks answers none of them.
 pub(super) fn same_expansions(checks: &[Check]) -> Vec<Option<String>> {
     let processors = thread::available_parallelism().map_or(1, NonZero::get);
     let batches = batches(checks, checks.len().div_ceil(processors).max(FEWEST));
@@ -170,8 +171,8 @@ fn asked_together(checks: &[Check]) -> Vec<Option<String>> {
     };
     let mark = format!("{:016x}", RandomState::new().hash_one(checks.len()));
     let script = format!(
-        "while (( $# >= 5 )); do\n(\n{SAME_EXPANSION}\n)\n\
-         print -rn -- $'\\0'\"{mark} $?\"$'\\0'\nshift 5\ndone"
+        "while (( $# >= 5 )); do\nprint -rn -- \"$(\n{SAME_EXPANSION}\n\
+         print -rn -- {mark}$?\n)\"$'\\0'\nshift 5\ndone"
     );
     let argv: Vec<String> = [
         first.zsh.to_string_lossy().into_owned(),
@@ -188,18 +189,18 @@ fn asked_together(checks: &[Check]) -> Vec<Option<String>> {
     }
 }
 
-// each check leaves what it printed, then NUL, the mark, its status, NUL
+// each check leaves what it printed, the mark and its status, then NUL; one
+// that left its subshell early leaves no mark
 fn answers(output: &str, mark: &str, count: usize) -> Option<Vec<Option<String>>> {
     let fields: Vec<&str> = output.split('\0').collect();
-    if fields.len() != 2 * count + 1 || fields.last() != Some(&"") {
+    if fields.len() != count + 1 || fields.last() != Some(&"") {
         return None;
     }
-    let answer = |[printed, status]: &[&str; 2]| {
-        let status = status.strip_prefix(mark)?.strip_prefix(' ')?;
-        let whole = !status.is_empty() && status.bytes().all(|byte| byte.is_ascii_digit());
-        whole.then(|| (status == "0").then(|| (*printed).to_string()))
+    let answer = |field: &&str| {
+        let (printed, status) = field.rsplit_once(mark)?;
+        (status == "0").then(|| printed.to_string())
     };
-    fields.as_chunks::<2>().0.iter().map(answer).collect()
+    Some(fields[..count].iter().map(answer).collect())
 }
 
 pub(crate) fn loads_module(zsh: &Path, module: &str, folder: &mut Folder) -> bool {

@@ -66,10 +66,11 @@ fn a_check_zsh_answers_otherwise_drops_the_compile_and_is_asked_again() {
 fn an_answer_that_is_not_the_one_taken_for_granted_does_not_hold() {
     let (mut cache, _) = ahead();
     let zsh = crate::verify::shell_path(&crate::build::Environment::capture()).unwrap();
-    let ends = Check::new(&zsh, &Vars::new(), ["", "}; exit 0; {", "x", "", "x"]);
-    assert!(cache.assume(&key("ends"), || ends));
+    let prints = Check::new(&zsh, &Vars::new(), ["", "}; print other; {", "", "", "x"]);
+    assert!(cache.assume(&key("prints"), || prints));
     assert!(!cache.settle());
-    assert_eq!(ran(&mut cache, "ends"), (Ok(String::new()), false));
+    let other = Ok("other\nsame\n".to_string());
+    assert_eq!(ran(&mut cache, "prints"), (other, false));
 }
 
 #[test]

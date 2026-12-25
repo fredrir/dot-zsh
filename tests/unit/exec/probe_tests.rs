@@ -53,34 +53,54 @@ fn checks_asked_together_are_answered_as_each_is_alone() {
 }
 
 #[test]
-fn a_check_that_ends_its_shell_early_answers_for_itself_alone() {
+fn a_check_that_leaves_its_shell_early_is_the_only_one_left_unanswered() {
     let early = check([ALIASES, "}; exit 0; {", "x", "", "x"]);
     assert_eq!(alone(&early).as_deref(), Some(""));
-    let checks = [check(SAME), early, check(SAME)];
-    let printed = asked_together(&checks);
-    assert_eq!(printed[1].as_deref(), Some(""));
-    assert!(!same(""));
+    let printed = asked_together(&[check(SAME), early, check(SAME)]);
+    assert_eq!(
+        printed,
+        [Some("same\n".to_string()), None, Some("same\n".to_string())]
+    );
+
+    let prints = check(["", "}; print other; {", "", "", "x"]);
+    assert_eq!(alone(&prints).as_deref(), Some("other\nsame\n"));
+    let printed = asked_together(&[check(SAME), prints, check(SAME)]);
+    assert_eq!(printed[1].as_deref(), Some("other\nsame\n"));
+    assert_eq!(printed[0], printed[2]);
     assert_eq!(printed[0].as_deref(), Some("same\n"));
+}
+
+#[test]
+fn what_a_check_leaves_printing_behind_it_reaches_no_other_answer() {
+    let behind = "}; { repeat 60 { print -rn -- behind; sleep 0.001 } } &; {";
+    let checks = [check(["", behind, "", "", "x"]), check(SAME), check(SAME)];
+    let printed = asked_together(&checks);
+    assert_eq!(printed[0], None);
+    assert_eq!(printed[1].as_deref(), Some("same\n"));
     assert_eq!(printed[2].as_deref(), Some("same\n"));
 }
 
 #[test]
 fn a_zsh_whose_output_is_not_one_answer_for_each_check_answers_none() {
-    let framed = "}; print -rn -- $'same\\n\\0mark 0\\0'; exit 0; {";
+    let framed = "}; print -rn -- $'same\\nmark0\\0'; exit 0; {";
     let checks = [check(SAME), check([ALIASES, framed, "x", "", "x"])];
     assert_eq!(asked_together(&checks), [None, None]);
     assert_eq!(asked_together(&checks[..1])[0].as_deref(), Some("same\n"));
 
     let whole = |output: &str| answers(output, "mark", 2);
     assert_eq!(
-        whole("same\n\0mark 0\0\0mark 1\0"),
+        whole("same\nmark0\0mark1\0"),
         Some(vec![Some("same\n".to_string()), None])
     );
-    assert_eq!(whole("same\n\0mark 0\0"), None);
-    assert_eq!(whole("same\n\0mark 0\0\0mark 1\0x"), None);
-    assert_eq!(whole("same\n\0other 0\0\0mark 1\0"), None);
-    assert_eq!(whole("same\n\0mark 0\0\0mark \0"), None);
-    assert_eq!(whole("a\0b\0mark 0\0\0mark 0\0"), None);
+    assert_eq!(
+        whole("a mark0 b\nmark0\0left early\0"),
+        Some(vec![Some("a mark0 b\n".to_string()), None])
+    );
+    assert_eq!(whole("mark00\0mark\0"), Some(vec![None, None]));
+    assert_eq!(whole("same\nmark0\0"), None);
+    assert_eq!(whole("same\nmark0\0mark1\0x"), None);
+    assert_eq!(whole("a\0b\0mark0\0"), None);
+    assert_eq!(whole(""), None);
 }
 
 #[test]
