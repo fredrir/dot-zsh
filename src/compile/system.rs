@@ -48,7 +48,7 @@ pub(crate) struct AliasChange {
 
 impl AliasChange {
     fn new(before: &State, after: &State) -> Self {
-        let aliases = |state: &State| (state.alias_table.clone(), state.aliases.clone());
+        let aliases = |state: &State| (state.alias_table.clone(), (*state.aliases).clone());
         Self {
             before: aliases(before),
             after: aliases(after),
