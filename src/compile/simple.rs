@@ -23,11 +23,16 @@ impl Compiler {
         if self.aliased(simple, cx) {
             return (None, false);
         }
-        self.command_may_stop(simple);
+        let refused = self.command_may_stop(simple);
         let expansions = self.record_expansions(simple);
         self.apply(&expansions);
+        // an expansion in front of the refused word has assigned by then
+        if refused && !expansions.is_empty() {
+            self.may_stop();
+        }
         if simple.words.is_empty() {
             for assign in &simple.assigns {
+                self.assignment_may_stop(assign);
                 self.assign(assign, false);
             }
             return (None, false);
@@ -42,6 +47,7 @@ impl Compiler {
             })
             .collect();
         for assign in &simple.assigns {
+            self.assignment_may_stop(assign);
             self.assign(assign, false);
         }
         let result = self.run(simple, rewrite, cx);

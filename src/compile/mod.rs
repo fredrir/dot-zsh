@@ -274,9 +274,13 @@ impl Compiler {
                 .set_zero(Some(path.display().to_string()))
         });
         let outer = self.returns.enter();
-        let (ended, left) = self.sourcing(whole, |this| {
+        let (ended, left) = self.sourcing(|this| {
             this.without_loop_control(|this| match whole {
-                true => (this.compile_lists(script, &mut edits, cx, false), true),
+                true => {
+                    let ended =
+                        this.evaluated(|this| this.compile_lists(script, &mut edits, cx, false));
+                    (ended, true)
+                }
                 false => this.body(|this| this.compile_lists(script, &mut edits, cx, true)),
             })
         });

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use super::completions::Completions;
 use super::constants::Constants;
 use super::defer::Queued;
+use super::exits::Exit;
 use super::ledger::{self, Ledger};
 use super::regenerate::Generated;
 use crate::diag::{self, Declined, Diagnostics, Redefinition, Undeferred, Unexpanded};
@@ -14,7 +15,7 @@ use crate::syntax::Word;
 pub(super) struct Progress {
     pub state: State,
     pub ledger: Ledger,
-    pub exits: Vec<Vec<State>>,
+    pub exits: Vec<Vec<Exit>>,
     pub alias_bodies: BTreeMap<String, Vec<Vec<Word>>>,
     pub origins: BTreeMap<String, String>,
     pub completions: Completions,

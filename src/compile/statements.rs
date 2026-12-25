@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::Path;
 
-use crate::syntax::{Command, List, Pipe};
+use crate::syntax::{Command, List, Pipe, Word};
 
 use super::branches::dropped_returns;
 use super::{Compiler, Cx};
@@ -333,21 +333,30 @@ impl Compiler {
                 (None, false)
             }
             Command::Try(node) => {
-                let (ends, left) = self.without_loop_control(|this| {
+                let (ends, returned, stopped) = self.without_loop_control(|this| {
                     this.tried(|this| this.lists(script, &node.body.lists, false, edits, cx))
                 });
                 let ends = self.lists(script, &node.always.lists, false, edits, cx) || ends;
-                if left {
+                if returned {
                     self.leaves();
+                }
+                if stopped {
+                    self.may_stop();
                 }
                 (None, ends)
             }
-            Command::Redirected(inner, _) => {
+            Command::Redirected(inner, redirects) => {
+                let targets: Vec<&Word> = redirects.iter().map(|to| &to.target).collect();
+                self.targets_may_stop(&targets);
                 self.forget_node(cmd);
                 self.command(script, inner, None, edits, cx)
             }
             other => {
                 let list = List::of(other.clone());
+                if let Command::Arith(expression) = other {
+                    self.arithmetic_may_stop(expression.text());
+                }
+                self.names_may_stop(std::slice::from_ref(&list));
                 self.forget(std::slice::from_ref(&list));
                 (None, false)
             }

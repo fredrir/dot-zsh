@@ -76,6 +76,7 @@ pub(crate) fn may_refuse(word: &Word, env: &dyn Env) -> bool {
     };
     let lone = matches!(bare.as_slice(), ['[' | ']']);
     let pattern = on(Opt::Glob) != Some(false) && !lone && bare.iter().enumerate().any(wild);
+    let named = named || bare.contains(&FALLBACK);
     if !(named || pattern) || words(word, env).is_some() {
         return false;
     }
@@ -85,6 +86,31 @@ pub(crate) fn may_refuse(word: &Word, env: &dyn Env) -> bool {
     let unmatched = pattern && !silent && !null_qualified(&bare, env);
     malformed || unmatched || (named && on(Opt::Nomatch) != Some(false))
 }
+
+/// Whether zsh may refuse the word where it matches no pattern but still
+/// looks names up: a `~name` or `=name` at its start, a `~name` after a `:`
+/// of a value that is `assigned`, or one a `${name:-~word}` falls back to.
+pub(crate) fn may_refuse_name(word: &Word, env: &dyn Env, assigned: bool) -> bool {
+    let bare = unquoted(word.text(), env);
+    let equals = env.option(Opt::Equals) != Some(false);
+    let names = |field: &[char]| match field {
+        ['~', next, ..] => *next != '/',
+        ['=', next, ..] => *next != '(' && equals,
+        _ => false,
+    };
+    let later = |field: &[char]| matches!(field, ['~', next, ..] if *next != '/');
+    let named = names(&bare)
+        || (assigned && bare.split(|c| *c == ':').skip(1).any(later))
+        || bare.contains(&FALLBACK);
+    let expanded = match assigned {
+        true => self::assigned(word, env).is_some(),
+        false => words(word, env).is_some(),
+    };
+    named && !expanded && env.option(Opt::Nomatch) != Some(false)
+}
+
+// stands for an expansion that may fall back to a `~name`
+const FALLBACK: char = '\u{3}';
 
 // The characters of a word zsh reads as written, with a placeholder for
 // quoted text and for each expansion. An expansion zsh globs the value of
@@ -133,7 +159,14 @@ fn unquoted(text: &str, env: &dyn Env) -> Vec<char> {
             .iter()
             .take_while(|c| "^=~#+".contains(**c))
             .any(|c| *c == '~');
-        if globbed || marked { '*' } else { OTHER }
+        let fallback = inner
+            .windows(3)
+            .any(|three| matches!(three, ['-' | '=' | '+', '~', next] if !"/}\"'".contains(*next)));
+        match () {
+            () if globbed || marked => '*',
+            () if fallback => FALLBACK,
+            () => OTHER,
+        }
     };
     let mut out = Vec::new();
     let mut at = 0;

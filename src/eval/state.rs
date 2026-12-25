@@ -321,6 +321,10 @@ impl State {
         }
     }
 
+    pub(crate) fn readonly(&self, name: &str) -> bool {
+        self.attributes.get(name) == Some(&Attribute::Readonly)
+    }
+
     pub(crate) fn mark(&mut self, name: &str, attribute: Attribute) {
         let names = [Some(name), partner(name)];
         for name in names.into_iter().flatten() {
