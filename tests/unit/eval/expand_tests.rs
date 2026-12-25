@@ -199,13 +199,6 @@ fn globs_need_an_absolute_pattern_and_an_order_every_locale_agrees_on() {
     );
     std::fs::write(root.path().join("B.zsh"), "").unwrap();
     assert_eq!(args(&format!("{base}/*.zsh")), None);
-    assert!(collates("02-utils.zsh", "10-history.zsh"));
-    assert!(collates("96-dev-hooks.zsh", "96-git-hooks.zsh"));
-    assert!(!collates("a-b.zsh", "a_b.zsh"));
-    assert_eq!(
-        collates("cli.zsh", "clipboard.zsh"),
-        cfg!(target_os = "macos")
-    );
     assert_eq!(args("["), Some(vec!["[".into()]));
 }
 

@@ -181,30 +181,6 @@ fn a_listing_is_the_names_that_match_and_no_others() {
 }
 
 #[test]
-fn a_glob_is_run_again_and_gives_what_the_library_gives() {
-    let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("10-a.zsh"), "").unwrap();
-    let pattern = format!("{}/[1-9][0-9]-*.zsh", root.path().display());
-    let options = MatchOptions::new();
-    let seen = asked(|| {
-        let found: Vec<PathBuf> = glob_with(&pattern, options)
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(found, [root.path().join("10-a.zsh")]);
-        assert!(glob_with("[", options).is_err());
-    });
-    assert_eq!(first_changed(&seen), None);
-    fs::write(root.path().join("05-b.zsh"), "").unwrap();
-    assert_eq!(first_changed(&seen), None);
-    fs::write(root.path().join("20-c.zsh"), "").unwrap();
-    assert_eq!(
-        first_changed(&seen),
-        Some(Question::Glob(pattern, [true, false, false]))
-    );
-}
-
-#[test]
 fn what_runs_aside_is_not_recorded() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("file");

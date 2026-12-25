@@ -1,6 +1,7 @@
 pub(crate) mod ahead;
 pub(crate) mod cache;
 pub(crate) mod env;
+pub(crate) mod filenames;
 pub(crate) mod fold;
 pub(crate) mod git;
 pub(crate) mod observe;

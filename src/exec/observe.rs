@@ -25,7 +25,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use glob::{GlobResult, MatchOptions, Pattern, PatternError};
+use glob::Pattern;
 use nix::unistd::AccessFlags;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -45,7 +45,6 @@ pub(crate) enum Question {
     Head(PathBuf, u64),
     Real(PathBuf),
     Names(PathBuf, String),
-    Glob(String, [bool; 3]),
     Cwd,
     Variable(String),
     Login,
@@ -200,7 +199,6 @@ fn answer(question: &Question) -> Option<u64> {
         Question::Head(path, limit) => head_seen(path, *limit).1,
         Question::Real(path) => real_seen(path).1,
         Question::Names(dir, pattern) => names_seen(dir, pattern).1,
-        Question::Glob(pattern, options) => glob_seen(pattern, match_options(*options)).1,
         Question::Cwd => cwd_seen().1,
         Question::Variable(_) | Question::Login | Question::Host => return None,
     })
@@ -535,45 +533,6 @@ fn names_seen(dir: &Path, pattern: &str) -> (io::Result<Vec<io::Result<Entry>>>,
         Err(error) => failure(error),
     };
     (listed, digest)
-}
-
-pub(crate) fn glob_with(
-    pattern: &str,
-    options: MatchOptions,
-) -> Result<std::vec::IntoIter<GlobResult>, PatternError> {
-    let (matches, digest) = glob_seen(pattern, options);
-    let asked = [
-        options.case_sensitive,
-        options.require_literal_separator,
-        options.require_literal_leading_dot,
-    ];
-    note(|| Question::Glob(pattern.to_string(), asked), digest);
-    matches.map(Vec::into_iter)
-}
-
-fn match_options(asked: [bool; 3]) -> MatchOptions {
-    MatchOptions {
-        case_sensitive: asked[0],
-        require_literal_separator: asked[1],
-        require_literal_leading_dot: asked[2],
-    }
-}
-
-fn glob_seen(pattern: &str, options: MatchOptions) -> (Result<Vec<GlobResult>, PatternError>, u64) {
-    let matches = glob::glob_with(pattern, options).map(Iterator::collect::<Vec<_>>);
-    let digest = match &matches {
-        Ok(matches) => matches
-            .iter()
-            .fold(Digest::new(b'g'), |digest, found| match found {
-                Ok(path) => digest.bytes(path.as_os_str().as_bytes()),
-                Err(error) => digest
-                    .bytes(error.path().as_os_str().as_bytes())
-                    .number(failure(error.error())),
-            })
-            .finish(),
-        Err(_) => 0,
-    };
-    (matches, digest)
 }
 
 /// The clock: a build that reads it is not one a later build repeats.

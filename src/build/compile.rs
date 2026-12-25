@@ -16,6 +16,7 @@ use crate::diag::{Diagnostic, Result};
 use crate::emit;
 use crate::eval::state::State;
 use crate::exec::cache::Cache;
+use crate::exec::filenames;
 use crate::exec::fold::Folder;
 use crate::exec::observe;
 
@@ -58,6 +59,9 @@ pub(super) fn compile(plan: &Plan, target: &Target, cache: Cache) -> Result<Comp
 }
 
 fn once(plan: &Plan, target: &Target, cache: Cache) -> Result<Compiled> {
+    let zsh = plan.zsh.as_ref().ok();
+    let _asked =
+        zsh.map(|zsh| filenames::asking(&zsh.path, plan.inherited.zsh(), &plan.path, &cache));
     let mut compiler = Compiler::new(settings(plan, target, cache)?);
     let (section, aliases) = match &target.system {
         Some(system) => {

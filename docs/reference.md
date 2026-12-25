@@ -198,6 +198,8 @@ The build compiles the wordcode file (`.zwc`) with `$SHELL` if that is zsh, else
 - the program: its resolved path, mtime, size, or the environment it runs with;
 - a `#!` script: also until its git checkout's commit changes; outside a git checkout it is not kept;
 - zsh's check of respelled generated code: until zsh changes;
+- the words of a pattern that names files: until zsh, a name the pattern could match, or the locales it was asked under change;
+- the locales the system lists (`locale -a`): until `locale` changes, or `/usr/share/locale`, `/usr/lib/locale` or its `locale-archive` does;
 - that `atuin uuid` or `locale LC_CTYPE` prints the form its native rewrite needs: kept when it does, until the program changes; when it does not, every build runs the command again;
 - completion files plugin jobs write: until the command changes;
 - zsh-autosuggestions' recorded binding: until the bundle or the environment of the shell that records it changes.
@@ -212,7 +214,7 @@ Two kinds of entry the cache does not hold yet are not waited for while a target
 
 - the content of each file read: the config, the startup files, each inlined or analyzed file, the build cache, a completion dump and its stamp, and each output as the build left it;
 - each test of a path: whether it exists, what it is, whether it can be read, written or run, its size and timestamp where the build reads them, and what a link resolves to;
-- each directory listing, as the names that match what the build looked for, and each glob;
+- each directory listing, as the names that match what the build looked for; for a pattern that names files, every directory it could read, with a wildcard read as any text;
 - each environment variable read, the variables build commands are run with, and the hostname;
 - the working directory, when `--config` names a relative path.
 
@@ -345,7 +347,7 @@ The bundle is the startup code for the machine as the build saw it. What the bui
 | --- | --- |
 | Whether a name is a command on the search path, and where | `has_cmd`, `$+commands[name]`, `$commands[name]`, `add_plugins`, `cached_eval`. |
 | Whether a file or directory is there | `add_path`, `add_fpath`, `add_plugin_path`, `add_plugins`, and file tests on absolute paths. |
-| The files a glob names | Words the build expands, for an absolute pattern. `for bin in "$dir"/*(N); do cached_eval "${bin:t}-completion" "$bin" --completions zsh; done` compiles the output of the files that were in `$dir` when the build ran. |
+| The files a glob names | The words zsh makes of an absolute pattern of text, `*`, `?` and `[...]`, with or without `(N)`: the build asks its zsh and keeps the answer, so names that begin with a dot, a slash at the end and a doubled slash come out as zsh spells them. The order is the locale's. The words are taken when there is at most one, when `LC_ALL`, `LC_COLLATE`, `LC_CTYPE` and `LANG` are known as far as zsh reads them (name them in `ambient`, or set them in compiled code), or when every locale `locale -a` lists gives the same words in the same order; otherwise the word is left to zsh. A locale that gives the words no order at all is not counted: under it zsh leaves them as the file system lists them (`kk_KZ.PT154` on macOS, for ASCII letters and digits). A name that is not ASCII needs a known locale. `for bin in "$dir"/*(N); do cached_eval "${bin:t}-completion" "$bin" --completions zsh; done` compiles the output of the files that were in `$dir` when the build ran. |
 | The text of a file | Inlined files. |
 | What a command prints | `[fold].commands` and `cached_eval`; see [Build cache](#build-cache). |
 
