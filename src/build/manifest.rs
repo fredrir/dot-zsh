@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Built, Environment};
+use super::{Built, Environment, Ran};
+use crate::emit::compdump::Place;
 use crate::exec;
 use crate::exec::observe::{self, Question, Sig, Trace};
 
@@ -26,15 +27,16 @@ struct Manifest {
     program: (PathBuf, Sig),
     config: Option<PathBuf>,
     built: Vec<Built>,
+    dumps: Vec<Place>,
     seen: Vec<(Question, u64)>,
 }
 
-/// What a build would print, when the record shows it would change nothing.
+/// What a build would find, when the record shows it would change nothing.
 pub(super) fn current(
     output: &Path,
     config: Option<&Path>,
     environment: &Environment,
-) -> Option<Vec<Built>> {
+) -> Option<Ran> {
     let bytes = observe::read(&output.join(FILE)).ok()?;
     let manifest: Manifest = serde_json::from_slice(&bytes).ok()?;
     let same = manifest.version == VERSION
@@ -42,14 +44,18 @@ pub(super) fn current(
         && observe::program().as_ref() == Some(&manifest.program);
     let holds =
         || observe::changed(&manifest.seen, |question| environment.answer(question)).is_none();
-    (same && holds()).then_some(manifest.built)
+    (same && holds()).then_some(Ran {
+        built: manifest.built,
+        dumps: manifest.dumps,
+        settled: true,
+    })
 }
 
 pub(super) fn forget(output: &Path) {
     let _ = std::fs::remove_file(output.join(FILE));
 }
 
-pub(super) fn save(output: &Path, config: Option<&Path>, trace: Trace, built: &[Built]) {
+pub(super) fn save(output: &Path, config: Option<&Path>, trace: Trace, ran: &Ran) {
     let Some(program) = observe::program().filter(|_| !trace.volatile) else {
         return;
     };
@@ -57,7 +63,8 @@ pub(super) fn save(output: &Path, config: Option<&Path>, trace: Trace, built: &[
         version: VERSION.to_string(),
         program,
         config: config.map(Path::to_path_buf),
-        built: built.iter().map(Built::unchanged).collect(),
+        built: ran.built.iter().map(Built::unchanged).collect(),
+        dumps: ran.dumps.clone(),
         seen: trace.seen.into_iter().collect(),
     };
     let path = output.join(FILE);

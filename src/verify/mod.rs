@@ -62,12 +62,14 @@ pub fn verify(config: Option<&Path>, direct: bool) -> Result<Verified> {
             return Err(Error::Stale(wordcode));
         }
     }
-    let stale = build::dry(&environment, config, layout)?
+    let ran = build::dry(&environment, config, layout)?;
+    let user_dump = compdump::current(&ran.dumps);
+    let stale = ran
+        .built
         .into_iter()
         .filter(|built| built.changed)
         .map(|built| built.path)
         .collect();
-    let user_dump = compdump::current(&zdotdir);
     let kept = tempfile::Builder::new()
         .prefix("dot-zsh-verify-kept.")
         .tempdir()

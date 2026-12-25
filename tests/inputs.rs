@@ -266,6 +266,67 @@ fn an_output_that_is_not_as_the_build_left_it_is_built_again() {
     }
 }
 
+// a dump as `compinit` writes it and the stamp a guarded call leaves beside it
+fn dump(home: &Path, functions: &[&str]) -> (PathBuf, PathBuf) {
+    let (dump, stamp) = (home.join("cache/dump"), home.join("cache/dump.fpath"));
+    let searched = home.join("functions");
+    let text = format!(
+        "#files: {}\tversion: 5.9\n\nautoload -Uz {}\n",
+        functions.len(),
+        functions.join(" ")
+    );
+    fs::write(&dump, text).unwrap();
+    let text = format!(
+        "1\n5.9 ask 501 501 20 me\n''\n{}\n\n\n\n\n\n\n\nend\n",
+        searched.display()
+    );
+    fs::write(&stamp, text).unwrap();
+    (dump, stamp)
+}
+
+#[test]
+fn a_completion_dump_that_went_stale_sends_the_build_back_to_the_sources() {
+    let home = home();
+    let rc = format!("compinit -d $HOME/cache/dump\n{RC}");
+    fs::write(home.path().join("zdot/.zshrc"), rc).unwrap();
+    fs::create_dir(home.path().join("cache")).unwrap();
+    fs::create_dir(home.path().join("functions")).unwrap();
+    fs::write(home.path().join("functions/_a"), "#compdef a\n").unwrap();
+    let (dump, stamp) = dump(home.path(), &["_a"]);
+    build(home.path());
+    build(home.path());
+    mark(home.path());
+    assert!(from_record(&build(home.path())));
+
+    fs::write(home.path().join("functions/_b"), "#compdef b\n").unwrap();
+    let stale = build(home.path());
+    let refreshed = format!("{}  completion dump refreshed\n", dump.display());
+    assert!(
+        !from_record(&stale) && stale.stdout.ends_with(&refreshed),
+        "{stale:?}"
+    );
+    assert!(!dump.exists() && !stamp.exists());
+    mark(home.path());
+    assert!(from_record(&build(home.path())));
+
+    self::dump(home.path(), &["_a", "_b"]);
+    let stamped = build(home.path());
+    assert!(
+        !from_record(&stamped) && !stamped.stdout.contains("refreshed"),
+        "{stamped:?}"
+    );
+    assert!(dump.is_file() && stamp.is_file());
+    mark(home.path());
+    assert!(from_record(&build(home.path())));
+
+    self::dump(home.path(), &["_a", "_gone"]);
+    let renamed = build(home.path());
+    assert!(
+        !from_record(&renamed) && renamed.stdout.ends_with(&refreshed),
+        "{renamed:?}"
+    );
+}
+
 #[test]
 fn a_dry_run_leaves_the_record_as_it_found_it() {
     let home = home();

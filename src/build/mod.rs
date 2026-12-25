@@ -7,13 +7,14 @@ mod manifest;
 mod plan;
 mod write;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::diag::Result;
 use crate::emit;
+use crate::emit::compdump::Place;
 use crate::exec::observe;
 pub(crate) use environment::Environment;
 pub(crate) use layout::Layout;
@@ -51,6 +52,7 @@ impl Built {
 
 pub(crate) struct Ran {
     pub built: Vec<Built>,
+    pub dumps: Vec<Place>,
     settled: bool,
 }
 
@@ -59,8 +61,8 @@ pub fn build(options: &Options) -> Result<Vec<Built>> {
     let config = options.config.as_deref();
     let known = layout::output(config, &environment).ok();
     if let Some(output) = &known {
-        if let Some(built) = manifest::current(output, config, &environment) {
-            return Ok(built);
+        if let Some(ran) = manifest::current(output, config, &environment) {
+            return Ok(ran.built);
         }
         if !options.dry_run {
             manifest::forget(output);
@@ -73,20 +75,16 @@ pub fn build(options: &Options) -> Result<Vec<Built>> {
     });
     let (ran, output) = ran?;
     if ran.settled {
-        manifest::save(&output, config, trace, &ran.built);
+        manifest::save(&output, config, trace, &ran);
     }
     Ok(ran.built)
 }
 
 /// What a build would change, without writing it.
-pub(crate) fn dry(
-    environment: &Environment,
-    config: Option<&Path>,
-    layout: Layout,
-) -> Result<Vec<Built>> {
+pub(crate) fn dry(environment: &Environment, config: Option<&Path>, layout: Layout) -> Result<Ran> {
     match manifest::current(&layout.output, config, environment) {
-        Some(built) => Ok(built),
-        None => run(environment, layout, true).map(|ran| ran.built),
+        Some(ran) => Ok(ran),
+        None => run(environment, layout, true),
     }
 }
 
@@ -98,6 +96,7 @@ pub(crate) fn run(environment: &Environment, layout: Layout, dry_run: bool) -> R
     let mut check = Writer::new(true);
     let mut settled = !dry_run;
     let mut built = Vec::new();
+    let mut dumps = BTreeSet::new();
     for target in &plan.targets {
         let mut compiled = compile::compile(&plan, target, cache)?;
         bind::autosuggest(&plan, target, &mut compiled)?;
@@ -122,11 +121,16 @@ pub(crate) fn run(environment: &Environment, layout: Layout, dry_run: bool) -> R
             system: report.system,
             refreshed: written.refreshed,
         });
+        dumps.extend(artifacts.dumps);
     }
     observe::aside(|| writer.helpers(plan.helpers.as_deref()))?;
     settled = settled && !check.helpers(plan.helpers.as_deref())?;
     observe::aside(|| writer.cache(&cache))?;
-    Ok(Ran { built, settled })
+    Ok(Ran {
+        built,
+        dumps: dumps.into_iter().collect(),
+        settled,
+    })
 }
 
 pub fn origins(config: Option<&Path>) -> Result<BTreeMap<String, String>> {

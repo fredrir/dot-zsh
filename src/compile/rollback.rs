@@ -197,4 +197,5 @@ pub(super) struct Sticky {
     pub exit_traps: Vec<Vec<String>>,
     pub alias_seen: alias::Seen,
     pub regenerated: BTreeMap<PathBuf, String>,
+    pub dumps: BTreeSet<crate::emit::compdump::Place>,
 }

@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 mod support;
@@ -492,6 +492,83 @@ fn a_dump_two_targets_share_is_refreshed_once_and_predicted_once() {
     assert_eq!(dry.stdout.matches("completion dump refreshed").count(), 1);
     let built = build(root.path());
     assert_eq!(built.stdout, dry.stdout.replace("would update", "updated"));
+}
+
+fn stamped_in(dir: &Path) -> PathBuf {
+    let stamps: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "fpath")
+        })
+        .collect();
+    assert_eq!(stamps.len(), 1, "{stamps:?}");
+    stamps[0].with_extension("")
+}
+
+fn known_to_the_build(root: &Path, name: &str) {
+    let config = root.join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let ambient = format!("ambient = [\"HOME\", \"{name}\"]");
+    fs::write(&config, text.replace("ambient = [\"HOME\"]", &ambient)).unwrap();
+}
+
+fn refreshes_the_dump_in_cache(root: &Path) {
+    fs::create_dir(root.join("cache")).unwrap();
+    assert!(build(root).success());
+    startup(root, true);
+    let dump = stamped_in(&root.join("cache"));
+    assert_eq!(startup(root, true), comps("_fixturecmd:", LOADED));
+    let kept = build(root);
+    assert!(!kept.stdout.contains("refreshed"), "{kept:?}");
+    assert!(dump.is_file());
+
+    let new = "#compdef newcmd\n_message new\n";
+    fs::write(root.join("completions/_newcmd"), new).unwrap();
+    let rebuilt = build(root);
+    let refreshed = format!("{}  completion dump refreshed\n", dump.display());
+    assert!(rebuilt.stdout.ends_with(&refreshed), "{rebuilt:?}");
+    assert!(!dump.exists());
+    assert_eq!(startup(root, true).0, "_fixturecmd:_newcmd");
+}
+
+#[test]
+fn a_build_finds_a_dump_where_the_call_keeps_it_under_a_name_it_knows_in_part() {
+    let call = "compinit -d \"$HOME/cache/dump-$ZSH_VERSION\"";
+    let root = with_omz(&plain(COMPLETIONS, call));
+    refreshes_the_dump_in_cache(root.path());
+}
+
+#[test]
+fn a_build_finds_the_dump_a_variable_names_once_the_build_knows_the_variable() {
+    let call = "[[ -n $DUMP ]] || DUMP=\"$HOME/cache/.zcompdump-$HOST-$ZSH_VERSION\"\ncompinit -i -d $DUMP";
+    let root = with_omz(&plain(COMPLETIONS, call));
+    known_to_the_build(root.path(), "DUMP");
+    refreshes_the_dump_in_cache(root.path());
+}
+
+#[test]
+fn verify_starts_from_a_copy_of_a_dump_kept_outside_the_startup_directory() {
+    let root = verifiable(|text| {
+        text.replace("$HOME/.zcompdump-test", "$HOME/cache/dump-$ZSH_VERSION")
+            + "[[ -n $DOT_ZSH_SKIP ]] && ZSH_COMPDUMP+=.sources\n"
+    });
+    known_to_the_build(root.path(), "ZSH_COMPDUMP");
+    fs::create_dir(root.path().join("cache")).unwrap();
+    assert!(dot_zsh(root.path(), &[]).success());
+    startup(root.path(), true);
+    let dump = stamped_in(&root.path().join("cache"));
+    let before = fs::read(&dump).unwrap();
+
+    let verified = dot_zsh(root.path(), &["verify", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&verified.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {verified:?}"));
+    let difference = &report["differences"][0];
+    assert_eq!(difference["name"], "ZSH_COMPDUMP", "{report}");
+    assert_eq!(difference["bundle"], dump.to_str().unwrap(), "{report}");
+    assert_eq!(fs::read(&dump).unwrap(), before);
+    assert_eq!(stamped_in(&root.path().join("cache")), dump);
 }
 
 #[test]

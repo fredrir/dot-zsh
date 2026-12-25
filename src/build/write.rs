@@ -67,7 +67,7 @@ impl Writer {
             changed |= stale;
         }
         let refresh = compdump::stale(
-            plan.zdotdir()?,
+            &artifacts.dumps,
             &plan.host,
             artifacts.omz.as_deref(),
             &rebound,
