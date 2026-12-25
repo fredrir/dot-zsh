@@ -3205,7 +3205,7 @@ fn an_option_whose_name_begins_with_no_is_known_by_that_name() {
 }
 
 #[test]
-fn an_anonymous_function_right_after_then_else_or_do_is_compiled() {
+fn an_anonymous_function_after_then_else_or_do_and_a_subshell_that_ends_in_an_array_are_compiled() {
     for (text, expected) in [
         (
             "if false; then seen=then; else () { seen=anon }; seen+=after; fi\n",
@@ -3216,6 +3216,7 @@ fn an_anonymous_function_right_after_then_else_or_do_is_compiled() {
             "while [[ -z ${seen-} ]]; do () { seen=loop }; done\n",
             "loop",
         ),
+        ("(a=(q)); seen=sub\n", "sub"),
     ] {
         let root = fixture();
         fs::write(root.path().join("zsh/parts/50-anon.zsh"), text).unwrap();
