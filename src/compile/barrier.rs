@@ -166,6 +166,13 @@ impl Compiler {
         top && kept && !scope.deferral_suspended && some_paths
     }
 
+    // whether every path through startup runs the statement, once
+    pub(super) fn on_every_path(&self, cx: &Cx) -> bool {
+        let scope = &cx.scope;
+        let returned = self.progress.exits.iter().any(|exits| !exits.is_empty());
+        matches!(scope.reach, Reach::Always) && scope.loops == 0 && !returned && !self.dead
+    }
+
     // the barrier stands when a unit queued before it is touched by what ran since
     pub(super) fn close_barrier(&mut self, opened: Option<Opened>) -> Option<usize> {
         let opened = opened?;

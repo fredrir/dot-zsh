@@ -17,6 +17,7 @@ mod inputs;
 mod ledger;
 mod lookups;
 mod loops;
+mod modules;
 mod refusals;
 pub(crate) mod regenerate;
 mod returns;

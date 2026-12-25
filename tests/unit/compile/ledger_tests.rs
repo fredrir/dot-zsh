@@ -66,7 +66,14 @@ fn commands_define_names_in_the_shell_tables() {
     );
     assert_eq!(
         touches("add-zsh-hook", &["chpwd", "hook"]),
-        vec![define(Namespace::Var, "chpwd_functions")]
+        vec![
+            (Touch::Call, (Namespace::Var, "chpwd_functions".to_string())),
+            define(Namespace::Var, "chpwd_functions"),
+            (
+                Touch::Call,
+                (Namespace::Function, "add-zsh-hook".to_string())
+            ),
+        ]
     );
     assert_eq!(
         touches("git_main_branch", &[]),
@@ -637,6 +644,8 @@ fn code_read_at_build_time_defines_what_it_runs() {
     }
     let top = read_body(&parse("trap 'later=1' EXIT").unwrap().lists, false).names;
     assert!(!top.defines_var("later"));
+    let signal = read_body(&parse("trap 'seen=$late' USR1").unwrap().lists, false).names;
+    assert!(signal.defines_var("seen"));
 }
 
 #[test]

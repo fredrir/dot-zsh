@@ -6,6 +6,7 @@ use super::ledger::{
     ANY, COMPS, Key, Namespace, Touch, assigned, expansion_assigned, loop_assigned, matching,
     option_arguments, options, static_name,
 };
+use super::modules;
 use crate::eval::options::letter_option;
 use crate::syntax::known::Known;
 use crate::syntax::script;
@@ -47,15 +48,23 @@ pub(super) fn table_touches(command: Known, values: &[String], flags: &str) -> V
         Known::Set => set_touches(values),
         Known::Emulate => vec![define(Namespace::Option, ANY)],
         Known::Autoload if flags.contains('X') => Vec::new(),
-        Known::Autoload => operands
-            .map(|name| define(Namespace::Function, name))
-            .collect(),
+        Known::Autoload => {
+            let loads = values
+                .iter()
+                .any(|value| value.starts_with('+') && value.contains('X'));
+            let searched = loads.then(|| (Touch::Call, (Namespace::Var, "fpath".to_string())));
+            operands
+                .map(|name| define(Namespace::Function, name))
+                .chain(searched)
+                .collect()
+        }
+        Known::Trap => trap_touches(values),
         Known::Disable | Known::Enable => {
             let kind = match () {
                 () if flags.contains(['a', 's']) => Namespace::Alias,
                 () if flags.contains('f') => Namespace::Function,
                 () if flags.contains(['p', 'r']) => return vec![define(Namespace::Option, ANY)],
-                () => return Vec::new(),
+                () => return vec![define(Namespace::Setting, "builtins")],
             };
             match flags.contains('m') {
                 true => operands.map(|pattern| matched(kind, pattern)).collect(),
@@ -67,11 +76,38 @@ pub(super) fn table_touches(command: Known, values: &[String], flags: &str) -> V
     }
 }
 
+// a signal's trap is the function `TRAPNAME`, whichever way it is set
+fn trap_touches(values: &[String]) -> Vec<(Touch, Key)> {
+    let traps = || (Namespace::Function, matching("TRAP*"));
+    let operands: Vec<&String> = values
+        .iter()
+        .filter(|value| !value.starts_with('-') || value.as_str() == "-")
+        .collect();
+    let trap = |signal: &&String| {
+        let name = signal.trim_start_matches("SIG");
+        let named = !name.is_empty() && name.chars().all(|c| c.is_ascii_uppercase() || c == '_');
+        match named {
+            true => (Touch::Define, (Namespace::Function, format!("TRAP{name}"))),
+            false => (Touch::Define, traps()),
+        }
+    };
+    match operands.split_first() {
+        Some((_, signals)) if !signals.is_empty() => signals.iter().map(trap).collect(),
+        _ => vec![(Touch::Call, traps())],
+    }
+}
+
 pub(super) fn builtin_touches(
     name: &str,
     values: &[String],
     flags: &str,
 ) -> Option<Vec<(Touch, Key)>> {
+    let mut touches = modelled(name, values, flags)?;
+    touches.extend(modules::builtin_reads(name));
+    Some(touches)
+}
+
+fn modelled(name: &str, values: &[String], flags: &str) -> Option<Vec<(Touch, Key)>> {
     let assign = |name: &str| (Touch::Define, assigned(name));
     let operands: Vec<&str> = values
         .iter()
@@ -81,12 +117,10 @@ pub(super) fn builtin_touches(
     let argument =
         |takes: &'static str, letter: char| option_arguments(values, takes, letter).map(assign);
     let named = |names: &[&str]| names.iter().map(|name| assign(name)).collect::<Vec<_>>();
-    let defines = |kind: Namespace, names: &[&str]| {
-        names
-            .iter()
-            .map(|name| (Touch::Define, (kind, static_name(name))))
-            .collect::<Vec<_>>()
-    };
+    if let Some(touches) = settings(name, values, flags).or_else(|| hashed(name, &operands, flags))
+    {
+        return Some(touches);
+    }
     Some(match name {
         "vared" | "getln" | "zuntie" => named(&operands),
         "shift" => operands
@@ -102,15 +136,6 @@ pub(super) fn builtin_touches(
             }
             out
         }
-        "hash" | "unhash" if flags.contains('d') => named(&["nameddirs"]),
-        "hash" if operands.iter().any(|operand| operand.contains('=')) => named(&["path"]),
-        "unhash" if flags.contains('f') => defines(Namespace::Function, &operands),
-        "unhash" if flags.contains(['a', 's']) => defines(Namespace::Alias, &operands),
-        "unhash" => named(&["path"]),
-        "functions" if flags.contains('c') => {
-            defines(Namespace::Function, operands.get(1..).unwrap_or_default())
-        }
-        "functions" if flags.contains(['u', 'U']) => defines(Namespace::Function, &operands),
         "r" => unknown(),
         "fc" if flags.contains('e') => unknown(),
         "fc" if flags.contains(['p', 'P']) => named(&["HISTFILE", "HISTSIZE", "SAVEHIST"]),
@@ -155,8 +180,86 @@ pub(super) fn builtin_touches(
             .map(|name| assign(name))
             .into_iter()
             .collect(),
-        _ => return shipped_function_touches(name, &operands),
+        _ => {
+            let mut touches = shipped_function_touches(name, &operands)?;
+            touches.push((Touch::Call, (Namespace::Function, name.to_string())));
+            touches
+        }
     })
+}
+
+// builtins that set or go by what the shell keeps outside its parameters, and a few that
+// read parameters the words do not name
+fn settings(name: &str, values: &[String], flags: &str) -> Option<Vec<(Touch, Key)>> {
+    let read = |name: &str| (Touch::Call, (Namespace::Var, name.to_string()));
+    let set = |name: &str| (Touch::Define, assigned(name));
+    let setting = |name: &str| (Namespace::Setting, name.to_string());
+    let bare = values.iter().all(|value| value.starts_with(['-', '+']));
+    Some(match name {
+        "umask" if bare => vec![(Touch::Call, setting("umask"))],
+        "umask" => vec![(Touch::Define, setting("umask"))],
+        "limit" | "ulimit" | "unlimit" => vec![(Touch::Define, setting("limits"))],
+        "kill" => vec![(Touch::Call, (Namespace::Function, matching("TRAP*")))],
+        "let" => values.iter().flat_map(|value| let_touches(value)).collect(),
+        "echoti" => vec![read("terminfo")],
+        "echotc" => vec![read("termcap")],
+        "history" => vec![read("history")],
+        "fc" if flags.contains('R') => vec![set("history")],
+        "fc" if flags.contains(['W', 'A', 'l']) => vec![read("history")],
+        "sched" => vec![set("zsh_scheduled_events")],
+        "compctl" => vec![(Touch::Define, (Namespace::Completion, ANY.to_string()))],
+        "zmodload" => modules::zmodload(values, flags),
+        _ => return None,
+    })
+}
+
+// the tables `hash` and `functions` keep: named directories, commands, functions
+fn hashed(name: &str, operands: &[&str], flags: &str) -> Option<Vec<(Touch, Key)>> {
+    let assign = |name: &str| (Touch::Define, assigned(name));
+    let named = |names: &[&str]| names.iter().map(|name| assign(name)).collect::<Vec<_>>();
+    let read = |name: &str| (Touch::Call, (Namespace::Var, name.to_string()));
+    let define = |kind: Namespace, name: &str| (Touch::Define, (kind, name.to_string()));
+    let defines = |kind: Namespace, names: &[&str]| {
+        names
+            .iter()
+            .map(|name| (Touch::Define, (kind, static_name(name))))
+            .collect::<Vec<_>>()
+    };
+    Some(match name {
+        "hash" | "unhash" if flags.contains('d') => named(&["nameddirs"]),
+        "hash" if flags.contains('f') => vec![define(Namespace::Function, ANY)],
+        "hash" | "rehash" if operands.is_empty() || flags.contains('r') => {
+            vec![read("path"), assign("path")]
+        }
+        "hash" if operands.iter().any(|operand| operand.contains('=')) => named(&["path"]),
+        "hash" => vec![read("path")],
+        "unhash" if flags.contains('f') => defines(Namespace::Function, operands),
+        "unhash" if flags.contains(['a', 's']) => defines(Namespace::Alias, operands),
+        "unhash" => named(&["path"]),
+        "functions" if flags.contains('c') => {
+            let copied = operands.first().into_iter();
+            let copied = copied.map(|old| (Touch::Call, (Namespace::Function, static_name(old))));
+            let copies = defines(Namespace::Function, operands.get(1..).unwrap_or_default());
+            copied.chain(copies).collect()
+        }
+        "functions" if flags.contains(['u', 'U']) => defines(Namespace::Function, operands),
+        "functions" if flags.contains('M') => vec![define(Namespace::Setting, "math functions")],
+
+        _ => return None,
+    })
+}
+
+// `let` reads each word as arithmetic, which may assign
+fn let_touches(expression: &str) -> Vec<(Touch, Key)> {
+    let assigned = expression_assigned(expression);
+    let mut out = parameter_reads(expression, true);
+    out.extend(value_touches(expression));
+    out.extend(
+        assigned
+            .iter()
+            .map(|name| (Touch::Define, self::assigned(name))),
+    );
+    out
 }
 
 fn shipped_function_touches(name: &str, operands: &[&str]) -> Option<Vec<(Touch, Key)>> {
@@ -285,8 +388,63 @@ pub(super) fn declare_touches(values: &[String]) -> Vec<(Touch, Key)> {
     }
 }
 
-// compinit as zsh ships it: the dump it reads holds only these tables, autoloads and bindings
+// compinit as zsh ships it: the dump it reads holds only these tables, autoloads and bindings.
+// It finds its functions on `fpath`, makes the completion widgets, binds the keys of the
+// functions zsh ships with a key, and moves Tab to `complete-word` when the `completer` style
+// has `_expand`
 pub(super) fn compinit_touches() -> Vec<(Touch, Key)> {
+    const WIDGETS: &[&str] = &[
+        "complete-word",
+        "delete-char-or-list",
+        "expand-or-complete",
+        "expand-or-complete-prefix",
+        "list-choices",
+        "menu-complete",
+        "menu-expand-or-complete",
+        "reverse-menu-complete",
+        "menu-select",
+        "_bash_complete-word",
+        "_bash_list-choices",
+        "_complete_debug",
+        "_complete_help",
+        "_complete_tag",
+        "_correct_filename",
+        "_correct_word",
+        "_expand_alias",
+        "_expand_word",
+        "_history-complete-newer",
+        "_history-complete-older",
+        "_list_expansions",
+        "_most_recent_file",
+        "_next_tags",
+        "_read_comp",
+    ];
+    const KEYS: &[&str] = &[
+        "^I", "^X^R", "^X?", "^XC", "^Xa", "^Xc", "^Xd", "^Xe", "^Xh", "^Xm", "^Xn", "^Xt", "^X~",
+        "^[,", "^[/", "^[~",
+    ];
+    let widgets = WIDGETS
+        .iter()
+        .map(|name| (Touch::Define, (Namespace::Widget, (*name).to_string())));
+    let keys = KEYS
+        .iter()
+        .map(|key| (Touch::Define, (Namespace::Bindkey, format!("main {key}"))));
+    let read = [
+        (Namespace::Var, "fpath".to_string()),
+        (Namespace::Zstyle, ":completion: completer".to_string()),
+        (Namespace::Bindkey, "main ^I".to_string()),
+        (Namespace::Widget, "menu-select".to_string()),
+    ];
+    let read = read.into_iter().map(|key| (Touch::Call, key));
+    compinit_tables()
+        .into_iter()
+        .chain(widgets)
+        .chain(keys)
+        .chain(read)
+        .collect()
+}
+
+fn compinit_tables() -> Vec<(Touch, Key)> {
     const VARS: &[&str] = &[
         "_comps",
         "_services",
@@ -326,7 +484,9 @@ pub(super) fn unknown() -> Vec<(Touch, Key)> {
         any(Namespace::Completion),
         any(Namespace::Exported),
         any(Namespace::Function),
+        any(Namespace::Module),
         any(Namespace::Option),
+        any(Namespace::Setting),
         any(Namespace::Var),
         any(Namespace::Widget),
         any(Namespace::Zstyle),
@@ -450,11 +610,20 @@ pub(super) fn text_touches(word: &Word) -> Vec<(Touch, Key)> {
         .into_iter()
         .chain(matched)
         .map(|name| (Touch::Define, assigned(&name)));
+    let element = text.split_once('[').filter(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+    });
+    let element = element.and_then(|(_, rest)| rest.split_once(']'));
+    let index = element
+        .into_iter()
+        .flat_map(|(index, _)| index_names(index));
+    let index = index.map(|name| (Touch::Call, (Namespace::Var, name)));
     let values = arithmetic_expansion_texts(text)
         .into_iter()
         .flat_map(value_touches);
     defines
         .chain(values)
+        .chain(index)
         .chain(parameter_reads(text, arithmetic))
         .collect()
 }
@@ -476,6 +645,9 @@ pub(super) fn parameter_reads(text: &str, arithmetic: bool) -> Vec<(Touch, Key)>
                 if flags.contains('P') {
                     names.push(ANY.to_string());
                 }
+                if flags.contains(['D', '%']) {
+                    names.push(NAMED_DIRS.to_string());
+                }
                 inner
             }
             None => rest,
@@ -489,7 +661,9 @@ pub(super) fn parameter_reads(text: &str, arithmetic: bool) -> Vec<(Touch, Key)>
         let name = &marked[..name_end(marked)];
         if name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) {
             let listed = TABLES.contains(&name) || name == COMPS;
-            let entry = subscript(&marked[name.len()..]).filter(|_| listed);
+            let entry = subscript(&marked[name.len()..]);
+            names.extend(entry.filter(|_| !listed).into_iter().flat_map(index_names));
+            let entry = entry.filter(|_| listed);
             names.push(entry.map_or_else(
                 || name.to_string(),
                 |entry| format!("{asked}{name}[{entry}]"),
@@ -497,26 +671,67 @@ pub(super) fn parameter_reads(text: &str, arithmetic: bool) -> Vec<(Touch, Key)>
         }
     }
     if arithmetic {
-        let mut rest = text;
-        while let Some(start) = rest.find(|c: char| c == '_' || c.is_ascii_alphabetic()) {
-            let previous = rest[..start].chars().next_back();
-            let expanded = rest[..start]
-                .trim_end_matches(['{', '+', '#', '=', '~', '^', '!'])
-                .ends_with('$');
-            let tail = &rest[start..];
-            let end = name_end(tail);
-            if !expanded && !previous.is_some_and(|c| c.is_ascii_alphanumeric()) {
-                names.push(tail[..end].to_string());
-            }
-            rest = &tail[end..];
-        }
+        names.extend(bare_names(text));
     }
+    names.extend(named_directories(text));
     names.sort();
     names.dedup();
     names
         .into_iter()
         .map(|name| (Touch::Call, (Namespace::Var, name)))
         .collect()
+}
+
+// the names arithmetic reads as parameters: the words that stand bare in it
+fn bare_names(text: &str) -> Vec<String> {
+    let name_end = |rest: &str| {
+        rest.find(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
+            .unwrap_or(rest.len())
+    };
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(|c: char| c == '_' || c.is_ascii_alphabetic()) {
+        let previous = rest[..start].chars().next_back();
+        let expanded = rest[..start]
+            .trim_end_matches(['{', '+', '#', '=', '~', '^', '!'])
+            .ends_with('$');
+        let tail = &rest[start..];
+        let end = name_end(tail);
+        if !expanded && !previous.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            names.push(tail[..end].to_string());
+        }
+        rest = &tail[end..];
+    }
+    names
+}
+
+// an array's subscript is arithmetic unless its flags make it a pattern or a key to look for
+fn index_names(subscript: &str) -> Vec<String> {
+    let flagged = subscript
+        .strip_prefix('(')
+        .and_then(|rest| rest.split_once(')'));
+    match flagged {
+        Some((flags, _)) if flags.contains(['r', 'R', 'i', 'I', 'k', 'K']) => Vec::new(),
+        Some((_, index)) => bare_names(index),
+        None => bare_names(subscript),
+    }
+}
+
+const NAMED_DIRS: &str = "nameddirs";
+
+// `~name` at the start of a word, or after `:` or `=` in one, is a named directory or the
+// directory a parameter holds
+pub(super) fn named_directories(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for (at, _) in text.match_indices('~') {
+        let before = text[..at].chars().next_back();
+        let name = name_of(&text[at + 1..]);
+        let begins = before.is_none_or(|c| c == ':' || c == '=');
+        if begins && name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) {
+            names.extend([NAMED_DIRS.to_string(), name.to_string()]);
+        }
+    }
+    names
 }
 
 // marks a read that only asks whether a table has the entry

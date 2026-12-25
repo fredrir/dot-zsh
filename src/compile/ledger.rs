@@ -14,11 +14,12 @@ use crate::syntax::{
 use super::arguments::{Arguments, runs_command};
 use super::barrier::Barrier;
 use super::changes::{
-    ASKED, asks, builtin_touches, declare_touches, expression_assigned, for_touches, named_reads,
-    node_touches, redirect_touches, table_touches, text_touches, unknown,
+    ASKED, asks, builtin_touches, declare_touches, expression_assigned, for_touches,
+    named_directories, named_reads, node_touches, redirect_touches, table_touches, text_touches,
+    unknown,
 };
 use super::rules::Helper;
-use super::{Compiler, Cx, bindkey};
+use super::{Compiler, Cx, bindkey, modules};
 use crate::diag::Undeferred;
 use crate::eval::expand::{self, Env, Opaque, Var};
 use crate::eval::options::Opt;
@@ -34,6 +35,21 @@ pub(super) const ANY: &str = "*";
 const MATCHING: char = '\u{2}';
 const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
+// parameters every statement may go by without naming them
+const AMBIENT: &[&str] = &[
+    "IFS",
+    "LANG",
+    "LC_ALL",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "PWD",
+    "TZ",
+];
+
 pub(super) const COMPS: &str = "_comps";
 pub(super) const COMPDEF: &str = "compdef";
 // a statement that names the table compinit fills, whatever it does with it
@@ -46,7 +62,9 @@ pub(super) enum Namespace {
     Completion,
     Exported,
     Function,
+    Module,
     Option,
+    Setting,
     Var,
     Widget,
     Zstyle,
@@ -60,7 +78,9 @@ impl Namespace {
             Namespace::Completion => "completion",
             Namespace::Exported => "exported variable",
             Namespace::Function => "function",
+            Namespace::Module => "module",
             Namespace::Option => "option",
+            Namespace::Setting => "setting",
             Namespace::Var => "var",
             Namespace::Widget => "widget",
             Namespace::Zstyle => "zstyle",
@@ -174,6 +194,36 @@ impl Names {
 
     pub(super) fn forget_read(&mut self, name: &str) {
         self.called.remove(&(Namespace::Var, name.to_string()));
+    }
+
+    // What any code may go by without naming it: how words split and sort, the time zone, the
+    // directory it runs in, the settings the build keeps no account of, and whether warnings
+    // of new globals are on. Queued code also goes by `zle`, which runs the queue.
+    pub(super) fn go_by_ambient(&mut self) {
+        let vars = AMBIENT
+            .iter()
+            .map(|name| (Namespace::Var, (*name).to_string()));
+        let options = ["zle", "warncreateglobal", "warnnestedvar"];
+        let options = options.map(|name| (Namespace::Option, name.to_string()));
+        self.called.extend(vars.chain(options));
+        self.called.insert((Namespace::Setting, ANY.to_string()));
+    }
+
+    // what the code sets that all later code may go by
+    pub(super) fn sets_ambient(&self) -> Option<&Key> {
+        self.defined.iter().find(|(kind, name)| match kind {
+            Namespace::Setting => true,
+            Namespace::Var => AMBIENT.contains(&name.as_str()),
+            _ => false,
+        })
+    }
+
+    pub(super) fn defines(&self, kind: Namespace, name: &str) -> bool {
+        self.defined.contains(&(kind, name.to_string()))
+    }
+
+    pub(super) fn reads(&self, kind: Namespace, name: &str) -> bool {
+        self.called.contains(&(kind, name.to_string()))
     }
 }
 
@@ -410,6 +460,17 @@ impl Ledger {
 
     // where a deferred compinit stood, the bundle reads `fpath` for it and defines a `compdef`
     // that queues: code queued before that place would meet both where the sources have neither
+    // whether `warn_create_global` may be on where the next unit stands: set, or set by a name
+    // the build cannot tell, and not put back off since
+    pub(super) fn warns_of_globals(&self) -> bool {
+        let named = |name: &str| name == "warncreateglobal" || name == ANY;
+        let sets = |(_, (touch, (kind, name))): &(usize, &(Touch, Key))| {
+            *touch == Touch::Define && *kind == Namespace::Option && named(name)
+        };
+        let last = self.events.iter().enumerate().rev().find(sets);
+        last.is_some_and(|(at, (_, (_, name)))| name == ANY || self.senses.get(&at) != Some(&false))
+    }
+
     pub(super) fn stand_in(&mut self) {
         let read = (Touch::Call, (Namespace::Var, "fpath".to_string()));
         let stub = (Touch::Define, (Namespace::Function, COMPDEF.to_string()));
@@ -632,6 +693,7 @@ impl Compiler {
                     Some(body) if !opaque(name, true) => {
                         self.progress.ledger.running(body, Scope::Called, &opaque)
                     }
+                    None if SHIPPED.contains(&name.as_str()) => (Vec::new(), BTreeMap::new()),
                     called if opaque(name, called.is_some()) => (unknown(), BTreeMap::new()),
                     _ => (started(name), BTreeMap::new()),
                 }
@@ -843,7 +905,9 @@ impl Compiler {
     }
 
     pub(super) fn record_call(&mut self, name: &str) -> Vec<(Touch, Key)> {
-        let touches = vec![(Touch::Call, (Namespace::Function, name.to_string()))];
+        let mut touches = vec![(Touch::Call, (Namespace::Function, name.to_string()))];
+        let helper = Helper::parse(name).filter(|helper| self.helper_matches(*helper));
+        touches.extend(helper.into_iter().flat_map(helper_touches));
         self.record(touches.clone());
         touches
     }
@@ -906,9 +970,7 @@ impl Compiler {
         aliases_applied: bool,
     ) -> Vec<(Touch, Key)> {
         if let Some(helper) = Helper::parse(name).filter(|helper| self.helper_matches(*helper)) {
-            for var in helper.assigns() {
-                self.record_assign(var, false);
-            }
+            self.record(helper_touches(helper));
             return Vec::new();
         }
         if options_hidden(name, args, &self.progress.state) {
@@ -1136,17 +1198,7 @@ fn changes(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
         ) => table_touches(command, values, &flags),
         Some(command) if command.declares() => declare_touches(values),
         Some(Known::Zstyle) => zstyle_touches(values),
-        Some(Known::Zle) => {
-            let widget = match values.first().map(String::as_str) {
-                Some("-N" | "-C" | "-D") => values.get(1),
-                Some("-A") => values.get(2),
-                _ => None,
-            };
-            widget
-                .map(|widget| define(Namespace::Widget, widget))
-                .into_iter()
-                .collect()
-        }
+        Some(Known::Zle) => zle_touches(values),
         Some(Known::Compdef) if !flags.contains(['k', 'K', 'p', 'P', 'e']) => values
             .iter()
             .filter(|value| !value.starts_with('-'))
@@ -1160,13 +1212,58 @@ fn changes(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
             .collect(),
         Some(Known::AddZshHook) => operands
             .take(1)
-            .map(|hook| define(Namespace::Var, &format!("{hook}_functions")))
+            .flat_map(|hook| {
+                let hooks = format!("{hook}_functions");
+                [
+                    (Touch::Call, (Namespace::Var, static_name(&hooks))),
+                    define(Namespace::Var, &hooks),
+                ]
+            })
+            .chain([shipped_call(name)])
             .collect(),
         Some(Known::Bindkey) => bindkey::touches(values),
         _ if static_name(name) == ANY => unknown(),
         _ => builtin_touches(name, values, &flags)
             .unwrap_or_else(|| vec![(Touch::Call, (Namespace::Function, name.to_string()))]),
     }
+}
+
+// a call of a function zsh ships needs the function there, as an `autoload` leaves it
+fn shipped_call(name: &str) -> (Touch, Key) {
+    (Touch::Call, (Namespace::Function, name.to_string()))
+}
+
+// `zle -N`, `-C` and `-D` set a widget; `-A OLD NEW` reads one and sets the other
+fn zle_touches(values: &[String]) -> Vec<(Touch, Key)> {
+    let widget = |touch, name: &String| (touch, (Namespace::Widget, static_name(name)));
+    match (
+        values.first().map(String::as_str),
+        values.get(1),
+        values.get(2),
+    ) {
+        (Some("-N" | "-C" | "-D"), Some(new), _) => vec![widget(Touch::Define, new)],
+        (Some("-A"), Some(old), Some(new)) => {
+            vec![widget(Touch::Call, old), widget(Touch::Define, new)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+// what a call of one of the build's helpers reads and sets: the lists they add to, and the
+// search path a command is looked up on
+fn helper_touches(helper: Helper) -> Vec<(Touch, Key)> {
+    let var = |name: &str| (Namespace::Var, name.to_string());
+    let lists = helper.assigns().iter();
+    let mut out: Vec<(Touch, Key)> = lists
+        .flat_map(|name| [(Touch::Call, var(name)), (Touch::Define, var(name))])
+        .collect();
+    if matches!(
+        helper,
+        Helper::HasCmd | Helper::CachedEval | Helper::AddPlugins
+    ) {
+        out.push((Touch::Call, var("path")));
+    }
+    out
 }
 
 fn zstyle_touches(values: &[String]) -> Vec<(Touch, Key)> {
@@ -1389,11 +1486,13 @@ pub(super) fn expansion_touches(simple: &Simple, read: Read) -> Vec<(Touch, Key)
     }
     for (word, scalar) in expanded(simple) {
         let read = read(word, scalar);
+        let named = named_directories(word.text());
         let unread = |(touch, key): &(Touch, Key)| {
             let name = key.1.trim_start_matches(ASKED);
             let name = name.split_once('[').map_or(name, |(base, _)| base);
             (*touch, key.0) == (Touch::Call, Namespace::Var)
                 && key.1 != ANY
+                && !named.iter().any(|directory| directory == name)
                 && read.as_ref().is_some_and(|read| !read.contains(name))
         };
         touches.extend(
@@ -1489,8 +1588,8 @@ fn code_run_in_shell(
             let (code, signals) = args.split_first()?;
             let runs = |signal: &Word| match expand::arg(signal, env).as_deref() {
                 None | Some("DEBUG" | "ZERR" | "ERR") => Some(false),
-                Some("EXIT" | "0") if in_function => Some(true),
-                Some(_) => None,
+                Some("EXIT" | "0") if !in_function => None,
+                Some(_) => Some(true),
             };
             let code = expand::arg(code, env);
             return match signals.iter().filter_map(runs).collect::<Vec<_>>() {
@@ -1663,10 +1762,23 @@ fn read(name: &str, env: &dyn Env) -> Key {
 
 // a command zsh has to start is looked up on the path and handed the exported variables
 fn started(name: &str) -> Vec<(Touch, Key)> {
-    if BUILTINS.contains(&name) {
-        return Vec::new();
+    match () {
+        () if HARMLESS.contains(&name) || SHIPPED.contains(&name) => Vec::new(),
+        () if BUILTINS.contains(&name) => unmodelled(name),
+        () => external(name),
     }
-    external(name)
+}
+
+pub(super) fn is_builtin(name: &str) -> bool {
+    BUILTINS.contains(&name)
+}
+
+// a builtin the build keeps no account of may set what any later statement goes by
+fn unmodelled(name: &str) -> Vec<(Touch, Key)> {
+    let setting = (Touch::Define, (Namespace::Setting, name.to_string()));
+    std::iter::once(setting)
+        .chain(modules::builtin_reads(name))
+        .collect()
 }
 
 fn external(name: &str) -> Vec<(Touch, Key)> {
@@ -1682,6 +1794,68 @@ fn external(name: &str) -> Vec<(Touch, Key)> {
 // what these do to files is the same wherever they are found and whatever is exported
 const FILE_UTILITIES: &[&str] = &[
     "cat", "chmod", "cp", "ln", "mkdir", "mv", "rm", "rmdir", "tee", "touch",
+];
+
+// builtins that change nothing a later statement could tell, beyond what their words name
+const HARMLESS: &[&str] = &[
+    "-",
+    ".",
+    ":",
+    "[",
+    "bg",
+    "break",
+    "builtin",
+    "bye",
+    "command",
+    "compadd",
+    "comparguments",
+    "compcall",
+    "compdescribe",
+    "compfiles",
+    "compgroups",
+    "compquote",
+    "compset",
+    "comptags",
+    "comptry",
+    "compvalues",
+    "continue",
+    "disown",
+    "echo",
+    "exec",
+    "exit",
+    "false",
+    "fg",
+    "jobs",
+    "log",
+    "logout",
+    "nocorrect",
+    "noglob",
+    "pwd",
+    "return",
+    "suspend",
+    "test",
+    "times",
+    "true",
+    "type",
+    "wait",
+    "whence",
+    "where",
+    "which",
+    "zcompile",
+];
+
+// functions zsh ships that the build has an account of
+const SHIPPED: &[&str] = &[
+    "add-zle-hook-widget",
+    "add-zsh-hook",
+    "bashcompinit",
+    "colors",
+    "compaudit",
+    "compinit",
+    "is-at-least",
+    "regexp-replace",
+    "select-word-style",
+    "zrecompile",
 ];
 
 const BUILTINS: &[&str] = &[

@@ -140,8 +140,9 @@ impl Compiler {
         };
         let (reason, compinit) =
             script::parse(&text).map_or((Some(Undeferred::Unparsed), false), |program| {
-                let reason =
-                    hazard(&program.lists).or_else(|| scope_hazard(&names, &program.lists));
+                let reason = hazard(&program.lists)
+                    .or_else(|| scope_hazard(&names, &program.lists))
+                    .or_else(|| self.wrapper_hazard(&names, &text));
                 (reason, calls_compinit(&program.lists))
             });
         if let Some(reason) = reason.or_else(|| self.progress.ledger.spoiled.take()) {
@@ -226,7 +227,9 @@ impl Compiler {
         std::mem::take(&mut self.sticky.recompile)
     }
 
-    // why the unit stays in place when the others are settled, by the first reason with a name
+    // Why the unit stays in place, by the first reason with a name. A reason that stands with
+    // the unit queued comes first: one that only follows from a unit this one keeps in place
+    // tells less.
     fn reason(
         &self,
         units: &[Unit],
@@ -234,11 +237,14 @@ impl Compiler {
         index: usize,
         cover: &Cover,
     ) -> Option<Undeferred> {
+        let first = |others: &[bool]| {
+            let conflicts = self.conflicts(units, others, &units[index], cover);
+            let named = conflicts.iter().position(|reason| !unknown_names(reason));
+            conflicts.get(named.unwrap_or(0)).cloned()
+        };
         let mut others = kept.to_vec();
         others[index] = false;
-        let conflicts = self.conflicts(units, &others, &units[index], cover);
-        let named = conflicts.iter().position(|reason| !unknown_names(reason));
-        conflicts.get(named.unwrap_or(0)).cloned()
+        first(&self.kept(units, cover, &[index])).or_else(|| first(&others))
     }
 
     // the compinit sections to queue from a later statement on the next pass, where they would
@@ -246,12 +252,14 @@ impl Compiler {
     fn shortened(&mut self, units: &[Unit], kept: &[bool], cover: &Cover) -> Vec<usize> {
         let mut shortened = Vec::new();
         for (index, unit) in units.iter().enumerate().filter(|(index, _)| kept[*index]) {
-            let mut others = kept.to_vec();
-            others[index] = false;
             let tried = self.sticky.trims.contains_key(&unit.place);
+            let others = match tried || unit.parts.is_empty() {
+                true => continue,
+                false => self.kept(units, cover, &[index]),
+            };
             let lists = self.shorter(units, &others, unit, cover);
             let reason = self.reason(units, kept, index, cover);
-            if let Some((lists, reason)) = lists.zip(reason).filter(|_| !tried) {
+            if let Some((lists, reason)) = lists.zip(reason) {
                 let trim = Trim { lists, reason };
                 self.sticky.trims.insert(unit.place.clone(), trim);
                 self.sticky.recompile = true;
@@ -514,7 +522,8 @@ impl Compiler {
             (String::new(), "", String::new(), String::new())
         };
         let used = |(touch, key): (Touch, &Key)| uses_compdef(touch, key);
-        let compdefs = names_compdef(body) || names.touches().any(used);
+        let compdefs = names_word(body, COMPDEF) || names.touches().any(used);
+        names.go_by_ambient();
         let head = format!("{name}() {{\n{fpath}");
         let tail = format!(
             "{newline}{unqueue}}}\n{queue}if {PROMPT}; then\n  {defer} '{name}; unfunction {name}'\nelse\n  {name}; unfunction {name}\nfi\n"
@@ -534,7 +543,11 @@ impl Compiler {
     }
 
     // a completion script left to compinit is set where the compinit section runs
-    pub(super) fn bound_by_compinit(&mut self, script: &Script) -> bool {
+    // the statement has to run on every path: bound at the compinit, the script is bound on all
+    pub(super) fn bound_by_compinit(&mut self, script: &Script, cx: &Cx) -> bool {
+        if !self.on_every_path(cx) {
+            return false;
+        }
         let Some((commands, functions)) = self.progress.completions.binds(script) else {
             return false;
         };
@@ -709,7 +722,8 @@ impl Compiler {
         let reason = match script::parse(&text) {
             Ok(program) => hazard(&program.lists)
                 .or_else(|| names_zero(&text))
-                .or_else(|| scope_hazard(&names, &program.lists)),
+                .or_else(|| scope_hazard(&names, &program.lists))
+                .or_else(|| self.wrapper_hazard(&names, &text)),
             Err(_) => Some(Undeferred::SectionUnparsed),
         };
         if let Some(reason) = reason.or_else(|| self.progress.ledger.spoiled.take()) {
@@ -723,6 +737,69 @@ impl Compiler {
         }
         edits.replace_bytes(bytes.start..bytes.start, head);
         edits.replace_bytes(bytes.end..bytes.end, tail);
+    }
+}
+
+// what queued code can tell of running later, from a function, with zle between it and the
+// terminal
+const WRAPPED: &[&str] = &[
+    "BUFFER",
+    "CONTEXT",
+    "KEYS_QUEUED_COUNT",
+    "LINENO",
+    "PENDING",
+    "WIDGET",
+    "ZLE_STATE",
+    "ZSH_EVAL_CONTEXT",
+    "_defer_queue",
+    "_dot_zsh_defer_queue",
+    "funcfiletrace",
+    "funcsourcetrace",
+    "funcstack",
+    "functrace",
+    "zsh_eval_context",
+];
+
+const TERMINAL_TESTS: &[&str] = &["[[ -t ", "[ -t ", "test -t ", "! -t ", "&& -t ", "|| -t "];
+
+impl Compiler {
+    // A unit runs later, in a function, from a zle handler. It stays in place when it sets what
+    // every later statement may go by, when it can tell the function or the handler from the
+    // file it stood in, and when its assignments would warn of new globals.
+    fn wrapper_hazard(&self, names: &Names, text: &str) -> Option<Undeferred> {
+        let ambient = names
+            .sets_ambient()
+            .map(|(kind, name)| match (kind, name.as_str()) {
+                (Namespace::Var, "PWD") => Undeferred::Changes("the directory".to_string()),
+                (Namespace::Setting, name) if ledger::is_builtin(name) => {
+                    Undeferred::Unaccounted(name.to_string())
+                }
+                (_, name) => Undeferred::Changes(name.to_string()),
+            });
+        let told = |name: &&str| *name != "funcstack" || !only_caller_tests(text);
+        let read = WRAPPED.iter().filter(|name| told(name));
+        let read = read.clone().find(|name| names.reads(Namespace::Var, name));
+        let read = read.map(|name| Undeferred::Reads((*name).to_string()));
+        let monitor = names.reads(Namespace::Option, "monitor");
+        let terminal = names_word(text, "tty")
+            || names_word(text, "stty")
+            || TERMINAL_TESTS.iter().any(|test| text.contains(test));
+        let warns = self.progress.ledger.warns_of_globals();
+        ambient
+            .or(read)
+            .or_else(|| monitor.then(|| Undeferred::Reads("option monitor".to_string())))
+            .or_else(|| {
+                names
+                    .defines(Namespace::Var, "argv")
+                    .then_some(Undeferred::Positional)
+            })
+            .or_else(|| {
+                names
+                    .defines(Namespace::Function, "TRAPEXIT")
+                    .then_some(Undeferred::ExitTrap)
+            })
+            .or_else(|| terminal.then_some(Undeferred::Terminal))
+            .or_else(|| warns.then_some(Undeferred::WarnsOfGlobals))
     }
 }
 
@@ -751,11 +828,11 @@ fn section(
     Ok((range, lines))
 }
 
-// code that may run `compdef` or ask whether it is there: its text has the word. Where later
-// startup code defines `compdef`, the code has to run before it, as in the sources
-fn names_compdef(text: &str) -> bool {
-    let named = |c: char| c.is_alphanumeric() || c == '_';
-    text.match_indices(COMPDEF).any(|(at, word)| {
+// Whether the text has the word. Code that names `compdef` may run it or ask whether it is
+// there: where later startup code defines `compdef`, it has to run before that, as in the sources
+fn names_word(text: &str, word: &str) -> bool {
+    let named = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    text.match_indices(word).any(|(at, word)| {
         let before = text[..at].chars().next_back();
         let after = text[at + word.len()..].chars().next();
         !before.is_some_and(named) && !after.is_some_and(named)
@@ -838,11 +915,43 @@ fn hazard(lists: &[List]) -> Option<Undeferred> {
                 Some(Undeferred::LocalOptions)
             }
             Some(Known::Return) => Some(Undeferred::Return),
+            Some(Known::Set) if args.iter().any(|arg| arg == "--") || positional(args) => {
+                Some(Undeferred::Positional)
+            }
+            _ if name == "shift" && args.iter().all(|arg| arg.parse::<usize>().is_ok()) => {
+                Some(Undeferred::Positional)
+            }
             _ if walk::ends_shell(simple) => Some(Undeferred::EndsShell),
             Some(Known::Break | Known::Continue) if depth == 0 => Some(Undeferred::LoopControl),
             _ => None,
         }
     })
+}
+
+// A completion script asks whether it was called as its function: `$funcstack[1]` beside the
+// function's name. Queued code is called from none a file would name, so the answer stands.
+fn only_caller_tests(text: &str) -> bool {
+    let plain = |name: &str| {
+        let name = name.trim_matches(['"', '\'']);
+        !name.is_empty()
+            && !name.starts_with("__dz")
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_-.:".contains(c))
+    };
+    text.match_indices("funcstack").all(|(at, word)| {
+        let before = &text[..at];
+        let after = text[at + word.len()..].trim_start_matches(['[', '1', ']', '}', '"']);
+        let asked = before.ends_with('$') || before.ends_with("${");
+        let mut words = after.split_whitespace();
+        let compared = matches!(words.next(), Some("=" | "==" | "!="));
+        asked && compared && words.next().is_some_and(plain)
+    })
+}
+
+// `set WORD...` with no option before the words sets the positional parameters
+fn positional(args: &[String]) -> bool {
+    args.first().is_some_and(|arg| !arg.starts_with(['-', '+']))
 }
 
 fn unknown_names(reason: &Undeferred) -> bool {

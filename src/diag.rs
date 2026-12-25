@@ -255,6 +255,20 @@ pub enum Undeferred {
     CompinitReturn,
     #[error("compinit section shares lines")]
     CompinitSharesLines,
+    #[error("changes {0}")]
+    Changes(String),
+    #[error("runs {0}, which the build keeps no account of")]
+    Unaccounted(String),
+    #[error("reads {0}")]
+    Reads(String),
+    #[error("uses the terminal")]
+    Terminal,
+    #[error("sets the positional parameters")]
+    Positional,
+    #[error("TRAPEXIT")]
+    ExitTrap,
+    #[error("warn_create_global may be set")]
+    WarnsOfGlobals,
     #[error("{kind} {name} changed later")]
     ChangedLater { kind: &'static str, name: String },
     #[error("{kind} names set at runtime, {kind} {name} changed later")]

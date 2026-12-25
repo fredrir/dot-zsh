@@ -510,23 +510,46 @@ fn line_init_hooks_added_after_deferral_run_on_the_first_prompt() {
 #[test]
 fn a_unit_whose_key_bindings_later_code_changes_stays_in_place() {
     let root = fixture();
-    let after = root.path().join("zsh/after.zsh");
-    let text = fs::read_to_string(&after).unwrap() + "bindkey -r '^Xa'\n";
-    fs::write(&after, text).unwrap();
+    let plugin = root.path().join("omz/plugins/alpha/alpha.plugin.zsh");
+    append(&plugin, "bindkey '^Xq' alpha-widget\n");
+    append(&root.path().join("zsh/after.zsh"), "bindkey -r '^Xq'\n");
     let built = build(root.path());
     assert!(built.success(), "{built:?}");
-    assert!(
-        built
-            .stderr
-            .contains("alpha.plugin.zsh: bindkey main ^Xa changed later; not deferred"),
-        "{}",
-        built.stderr
-    );
+    assert!(built.stdout.contains("2 deferred"), "{built:?}");
+    for note in [
+        "alpha.plugin.zsh: bindkey main ^Xq changed later; not deferred",
+        "oh-my-zsh.sh: bindkey main ^Xa changed later; not deferred",
+    ] {
+        assert!(built.stderr.contains(note), "{}", built.stderr);
+    }
     let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
     assert!(
         bundle.contains("plugin=alpha\n() {\n{\nmark alpha"),
         "{bundle}"
     );
+}
+
+#[test]
+fn a_key_compinit_binds_that_later_code_binds_keeps_the_compinit_in_place() {
+    for (line, reason) in [
+        ("bindkey -r '^Xa'", "bindkey main ^Xa changed later"),
+        ("bindkey '^[/' undo", "bindkey main ^[/ changed later"),
+        ("bindkey -v", "bindkey main * changed later"),
+        (
+            "zstyle ':completion:*' completer _expand _complete",
+            "zstyle :completion:* completer changed later",
+        ),
+        (
+            "zle -N complete-word _line_init_mark",
+            "widget complete-word changed later",
+        ),
+    ] {
+        let root = fixture();
+        append(&root.path().join("zsh/after.zsh"), &format!("{line}\n"));
+        let notes = notes(root.path());
+        let note = format!("omz/oh-my-zsh.sh: {reason}; not deferred\n");
+        assert!(notes.contains(&note), "{line}: {notes}");
+    }
 }
 
 #[test]
@@ -1510,10 +1533,11 @@ fn a_completion_script_startup_uses_after_it_keeps_the_compinit_section_in_place
         &COMPLETION.replace("completing", "second"),
     );
     append(&root.path().join("zsh/late.zsh"), &script);
-    assert!(build(root.path()).success());
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
     let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
-    assert!(bundle.contains("print -r -- second"), "{bundle}");
-    assert!(!bundle.contains("print -r -- completing"), "{bundle}");
+    assert!(bundle.contains("print -r -- second"), "{built:?} {bundle}");
+    assert!(!bundle.contains("print -r -- completing"), "{built:?}");
 }
 
 #[test]
