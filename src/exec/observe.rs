@@ -23,7 +23,7 @@ use std::io::{self, ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use glob::{GlobResult, MatchOptions, Pattern, PatternError};
 use nix::unistd::AccessFlags;
@@ -303,6 +303,7 @@ pub(crate) struct Meta {
     mode: u32,
     len: u64,
     modified: Option<SystemTime>,
+    stamp: (i64, i64),
 }
 
 impl Meta {
@@ -318,6 +319,7 @@ impl Meta {
             mode: meta.permissions().mode(),
             len: meta.len(),
             modified: meta.modified().ok(),
+            stamp: (meta.mtime(), meta.mtime_nsec()),
         }
     }
 
@@ -339,15 +341,12 @@ impl Meta {
     }
 
     fn digest(&self) -> u64 {
-        let modified = self
-            .modified
-            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok());
         Digest::new(b'm')
             .number(self.kind as u64)
             .number(u64::from(self.mode))
             .number(self.len)
-            .number(modified.map_or(u64::MAX, |modified| modified.as_secs()))
-            .number(modified.map_or(0, |modified| u64::from(modified.subsec_nanos())))
+            .number(self.stamp.0.cast_unsigned())
+            .number(self.stamp.1.cast_unsigned())
             .finish()
     }
 }

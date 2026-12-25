@@ -334,3 +334,29 @@ fn digests_tell_apart_what_is_joined_differently() {
         Digest::new(b'b').bytes(b"x").finish()
     );
 }
+
+#[test]
+fn times_before_1970_are_told_apart() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("file");
+    fs::write(&file, "text").unwrap();
+    let aged = |years: u64| {
+        let before = SystemTime::UNIX_EPOCH - Duration::from_secs(years * 365 * 24 * 60 * 60);
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
+    };
+    aged(10);
+    let seen = asked(|| {
+        metadata(&file).unwrap();
+        symlink_metadata(&file).unwrap();
+    });
+    assert_eq!(first_changed(&seen), None);
+    aged(11);
+    assert_eq!(first_changed(&seen), Some(Question::Stat(file.clone())));
+    aged(10);
+    assert_eq!(first_changed(&seen), None);
+}
