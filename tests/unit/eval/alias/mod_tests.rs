@@ -132,3 +132,22 @@ fn definitions_are_the_table_written_out_whichever_was_written_last() {
     assert_eq!(table.parse_definitions("MARK"), off);
     assert_eq!(shares.parse_definitions("MARK"), text);
 }
+
+#[test]
+fn an_alias_that_names_a_returning_alias_on_one_path_may_return() {
+    let mut inner = Table::default();
+    inner.define(Kind::Regular, "inner", Some("return".into()));
+    let mut left = inner.clone();
+    left.define(Kind::Regular, "maybe", Some("inner".into()));
+    assert!(left.may_return("maybe"));
+
+    let mut right = inner.clone();
+    right.define(Kind::Regular, "maybe", Some("true".into()));
+    let mut merged = left.clone();
+    merged.merge(&right);
+    assert!(merged.may_return("maybe"), "{merged:?}");
+
+    let mut removed = left.clone();
+    removed.maybe_remove(false, "maybe");
+    assert!(removed.may_return("maybe"), "{removed:?}");
+}

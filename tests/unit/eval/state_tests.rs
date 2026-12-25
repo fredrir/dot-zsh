@@ -399,3 +399,17 @@ fn a_clone_shares_what_neither_state_has_written_since() {
     assert_eq!(second.var("A"), Var::Unknown);
     assert_eq!(first.var("A"), Var::Scalar("1".into()));
 }
+
+#[test]
+fn a_name_local_on_one_path_only_is_unknown_once_the_frame_ends() {
+    let mut declared = state();
+    declared.set("x", Var::Scalar("outer".into()));
+    declared.push_frame();
+    let mut assigned = declared.clone();
+    assigned.set("x", Var::Scalar("changed".into()));
+    declared.declare_local("x");
+    declared.set("x", Var::Scalar("5".into()));
+    declared.merge(&assigned);
+    declared.pop_frame();
+    assert_eq!(declared.var("x"), Var::Unknown);
+}
