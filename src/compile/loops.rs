@@ -6,6 +6,7 @@ use crate::syntax::{For, List, Simple, Word};
 
 use super::effects::unknown_parameters;
 use super::ledger::Recorded;
+use super::rules::Helper;
 use super::{Compiler, Cx, rules};
 use crate::diag::Unknowable;
 use crate::eval::expand::{self, Var};
@@ -341,12 +342,16 @@ impl Compiler {
         text
     }
 
-    // whether the command reads a file with the builtin, not with a function of its name
+    // whether the command runs no code but files it reads with `source`: the
+    // builtin, not a function of its name, or a helper the build recognizes
     fn sources(&self, simple: &Simple) -> bool {
         let words = walk::words(simple);
         let Some(name) = walk::invoked(&words).first() else {
             return false;
         };
+        if let Some(helper) = Helper::parse(name) {
+            return helper.folds() && self.helper_matches(helper);
+        }
         let function = self.callable(name).is_some() || self.progress.state.opaque(name, true);
         walk::named(name) == Some(Known::Source) && !function
     }

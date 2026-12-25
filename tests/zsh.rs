@@ -2915,6 +2915,29 @@ fn a_chain_sent_to_the_background_runs_all_but_its_last_command_in_the_shell() {
 }
 
 #[test]
+fn a_loop_of_cached_commands_is_written_out_until_code_the_build_cannot_read_has_run() {
+    let unread = "#!/bin/sh\nprintf 'read -r fn <<<true\\n\"$fn\"\\nunread=1\\n'\n";
+    let report = r#"print -r -- "$(plain_completion) ${tool:t} ${unread-unset} ${after-unset}""#;
+    for (name, written_out) in [("zeta", true), ("alpha", false)] {
+        let root = fixture();
+        fs::create_dir_all(root.path().join("tools")).unwrap();
+        completer(root.path(), "plain");
+        executable(&root.path().join("tools").join(name), unread);
+        fs::write(
+            root.path().join("zsh/parts/50-loop.zsh"),
+            "for tool in $HOME/tools/*(N); do\n  cached_eval \"${tool:t}-completion\" \"$tool\" --completions zsh\ndone\nafter=1\n",
+        )
+        .unwrap();
+        assert!(build(root.path(), &[]).success());
+        let bundle = bundle_text(root.path());
+        assert_eq!(!bundle.contains("for tool in"), written_out, "{bundle}");
+        assert_eq!(bundle.contains("plain_completion() {"), written_out);
+        let last = if written_out { "zeta" } else { "plain" };
+        assert_eq!(same(root.path(), report), format!("plain {last} 1 1\n"));
+    }
+}
+
+#[test]
 fn a_loop_whose_body_leaves_it_by_a_word_it_computes_is_not_unrolled() {
     let root = fixture();
     fs::create_dir_all(root.path().join("zsh/loop")).unwrap();
