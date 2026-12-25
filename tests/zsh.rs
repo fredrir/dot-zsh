@@ -2674,3 +2674,29 @@ fn a_declaration_with_quoted_options_declares_the_names_it_lists() {
     );
     assert!(report.contains("global=1 local=aliases"), "{report}");
 }
+
+const MODULES: &str = r"zmodload zsh/datetime && with_time=1
+if zmodload zsh/mathfunc; then
+  with_math=1
+fi
+zmodload zsh/zpty && zmodload zsh/system && with_both=1
+zmodload zsh/stat 2>/dev/null || return
+";
+
+#[test]
+fn a_module_load_the_build_decides_still_loads_the_module() {
+    let root = fixture();
+    fs::write(root.path().join("zsh/parts/50-modules.zsh"), MODULES).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let report = same(
+        root.path(),
+        r#"print -r -- "ran=$with_time$with_math$with_both datetime=${modules[zsh/datetime]-no} mathfunc=${modules[zsh/mathfunc]-no} zpty=${modules[zsh/zpty]-no} system=${modules[zsh/system]-no} stat=${modules[zsh/stat]-no}""#,
+    );
+    assert!(
+        report.contains(
+            "ran=111 datetime=loaded mathfunc=loaded zpty=loaded system=loaded stat=loaded"
+        ),
+        "{report}"
+    );
+}
