@@ -19,6 +19,7 @@ use super::{Compiler, Cx, bindkey};
 use crate::diag::Undeferred;
 use crate::eval::expand::{self, Env, Opaque, Var};
 use crate::eval::state::Function;
+use crate::exec::observe;
 use crate::syntax::known::Known;
 use crate::syntax::script;
 use crate::syntax::walk::{self, option_name};
@@ -974,9 +975,9 @@ fn file_body(path: &Path, in_function: bool, open: &mut Vec<PathBuf>) -> Option<
     if open.iter().any(|file| file == path) {
         return None;
     }
-    let text = match std::fs::read_to_string(path) {
+    let text = match observe::read_to_string(path) {
         Ok(text) => text,
-        Err(_) if !path.exists() => return Some(Body::default()),
+        Err(_) if !observe::exists(path) => return Some(Body::default()),
         Err(_) => return None,
     };
     open.push(path.to_path_buf());

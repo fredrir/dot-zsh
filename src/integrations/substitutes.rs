@@ -1,5 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::exec::observe;
+
 use super::program;
 
 pub(crate) struct Substitute {
@@ -16,7 +18,7 @@ const SUBSTITUTES: &[Substitute] = &[
         expansion: |original| {
             format!("${{${{:-$((_dot_zsh_uuid7()))}}:+${{_dot_zsh_uuid:-{original}}}}}")
         },
-        matches: |output| is_uuid7(output, SystemTime::now()),
+        matches: |output| is_uuid7(output, observe::now()),
     },
     Substitute {
         argv: &["locale", "LC_CTYPE"],

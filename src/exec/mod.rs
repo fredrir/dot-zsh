@@ -2,6 +2,7 @@ pub(crate) mod cache;
 pub(crate) mod env;
 pub(crate) mod fold;
 pub(crate) mod git;
+pub(crate) mod observe;
 pub(crate) mod probe;
 pub(crate) mod process;
 mod session;

@@ -6,6 +6,7 @@ use super::{function_call, unfollowed};
 use crate::compile::{Compiler, Cx, HELPERS, Mode, Origin, unique};
 use crate::diag::Diagnostic;
 use crate::eval::expand::{self, Env, Var};
+use crate::exec::observe;
 use crate::syntax::script::{self, Script};
 use crate::syntax::{Command, List, Word, quote, walk};
 
@@ -269,7 +270,7 @@ pub(in crate::compile) fn helper(
 fn evaluate(compiler: &mut Compiler, helper: Helper, values: &[String]) -> Option<String> {
     let dirs: Vec<String> = values
         .iter()
-        .filter(|dir| Path::new(dir).is_dir())
+        .filter(|dir| observe::is_dir(Path::new(dir)))
         .cloned()
         .collect();
     match helper {
@@ -331,9 +332,7 @@ fn plugins(compiler: &Compiler, specs: &[String]) -> Option<(Vec<String>, Vec<St
                 format!("{dir}/{name}/{name}.zsh"),
                 format!("{dir}/{name}.zsh"),
             ] {
-                if std::fs::File::open(&file)
-                    .is_ok_and(|file| file.metadata().is_ok_and(|meta| meta.is_file()))
-                {
+                if observe::opens(Path::new(&file)) {
                     sources.push(file);
                     continue 'specs;
                 }
@@ -342,7 +341,7 @@ fn plugins(compiler: &Compiler, specs: &[String]) -> Option<(Vec<String>, Vec<St
         if zsh
             .as_ref()?
             .as_ref()
-            .is_some_and(|zsh| Path::new(&format!("{zsh}/plugins/{name}")).is_dir())
+            .is_some_and(|zsh| observe::is_dir(Path::new(&format!("{zsh}/plugins/{name}"))))
         {
             plugins.push(name.to_string());
         }

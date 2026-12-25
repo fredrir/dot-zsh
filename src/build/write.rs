@@ -9,6 +9,7 @@ use crate::emit::{self, compdump, completions, wordcode};
 use crate::exec;
 use crate::exec::cache::Cache;
 use crate::exec::env::Inherited;
+use crate::exec::observe;
 
 pub(super) struct Writer {
     dry_run: bool,
@@ -87,10 +88,10 @@ impl Writer {
         self.apply(|| cache.save().map(drop))
     }
 
-    pub(super) fn helpers(&self, path: Option<&Path>) -> Result<()> {
+    pub(super) fn helpers(&self, path: Option<&Path>) -> Result<bool> {
         match path {
-            Some(path) => self.sync(path, compile::HELPERS).map(drop),
-            None => Ok(()),
+            Some(path) => self.sync(path, compile::HELPERS),
+            None => Ok(false),
         }
     }
 
@@ -114,7 +115,7 @@ impl Writer {
     }
 
     fn generated<'a>(&self, file: &'a Generated, rebound: &mut Vec<&'a Path>) -> Result<bool> {
-        let current = std::fs::read_to_string(&file.path).ok();
+        let current = observe::read_to_string(&file.path).ok();
         if current.as_deref() == Some(file.text.as_str()) {
             return Ok(false);
         }
@@ -135,7 +136,7 @@ impl Writer {
     }
 
     fn remove(&self, path: &Path) -> Result<bool> {
-        if path.symlink_metadata().is_err() {
+        if !observe::is_present(path) {
             return Ok(false);
         }
         self.apply(|| std::fs::remove_file(path).context(Action::Remove, path))?;
@@ -168,5 +169,5 @@ impl Writer {
 }
 
 fn differs(path: &Path, text: &str) -> bool {
-    std::fs::read_to_string(path).map_or(true, |current| current != text)
+    observe::read_to_string(path).map_or(true, |current| current != text)
 }

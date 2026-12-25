@@ -34,7 +34,7 @@ pub(in crate::compile) fn omz_source(
     let path = [format!("{custom}/{relative}"), format!("{zsh}/{relative}")]
         .into_iter()
         .map(PathBuf::from)
-        .find(|path| path.is_file());
+        .find(|path| crate::exec::observe::is_file(path));
     let Some(path) = path else {
         return (rewrite.then(|| ":\n".to_string()), false);
     };

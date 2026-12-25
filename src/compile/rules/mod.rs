@@ -14,6 +14,7 @@ use crate::diag::{Declined, Unknowable};
 use crate::eval::expand::{self, Env, Var};
 use crate::eval::options::Opt;
 use crate::eval::state::State;
+use crate::exec::observe;
 use crate::syntax::known::Known;
 use crate::syntax::quote;
 use crate::syntax::script::Script;
@@ -149,7 +150,7 @@ impl Compiler {
     }
 
     pub(super) fn sourceable(&self, path: &Path) -> bool {
-        self.inputs.ships(path) || path.is_file()
+        self.inputs.ships(path) || observe::is_file(path)
     }
 
     pub(super) fn source_path(&self, word: &Word) -> Option<PathBuf> {
@@ -213,7 +214,7 @@ impl Compiler {
             if pattern.matches(".") || pattern.matches("..") {
                 return None;
             }
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+            let Ok(entries) = observe::read_dir_matching(&dir, pattern.as_str()) else {
                 return Some(Vec::new());
             };
             let mut found = Vec::new();
@@ -223,7 +224,7 @@ impl Compiler {
                     continue;
                 }
                 let path = entry.path();
-                if path.is_dir() {
+                if observe::is_dir(&path) {
                     return None;
                 }
                 found.push(path);

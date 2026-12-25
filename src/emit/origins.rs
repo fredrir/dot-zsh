@@ -11,7 +11,7 @@ pub(crate) fn origins(origins: &std::collections::BTreeMap<String, String>) -> S
 }
 
 pub(crate) fn read_origins(path: &Path) -> Result<std::collections::BTreeMap<String, String>> {
-    let text = std::fs::read_to_string(path).context(Action::Read, path)?;
+    let text = crate::exec::observe::read_to_string(path).context(Action::Read, path)?;
     Ok(text
         .lines()
         .filter_map(|line| line.split_once('\t'))

@@ -10,6 +10,7 @@ use super::{Compiler, Cx, Mode, Origin};
 use crate::diag::{Declined, Result};
 use crate::eval::alias::{Seen, Table};
 use crate::eval::state::State;
+use crate::exec::observe;
 
 pub(crate) const FLAG: &str = "_dot_zsh_rcs";
 
@@ -114,7 +115,7 @@ impl Compiler {
         let before = self.progress.state.clone();
         let login: Vec<PathBuf> = [startup.dir.join(LOGIN), startup.link.clone()]
             .into_iter()
-            .filter(|path| path.exists())
+            .filter(|path| observe::exists(path))
             .collect();
         if !login.is_empty() {
             for path in &login {
@@ -134,7 +135,7 @@ impl Compiler {
     }
 
     fn analyze_startup(&mut self, path: &Path) {
-        if !path.exists() {
+        if !observe::exists(path) {
             return;
         }
         let Ok(script) = super::read_script(path) else {
@@ -158,11 +159,11 @@ impl Compiler {
     fn section(&mut self, startup: &Startup) -> Outcome {
         let global = |name: &str| {
             let path = startup.dir.join(name);
-            path.exists().then_some(path)
+            observe::exists(&path).then_some(path)
         };
         let login = global(LOGIN);
         let interactive = global(INTERACTIVE);
-        let profile = match (startup.link.exists(), &startup.profile) {
+        let profile = match (observe::exists(&startup.link), &startup.profile) {
             (false, _) => None,
             (true, Some(profile)) if same_file(&startup.link, profile) => Some(profile.clone()),
             (true, _) => {
@@ -257,7 +258,7 @@ fn kept(path: &Path, reason: Declined, fixable: bool) -> Outcome {
 }
 
 fn same_file(left: &Path, right: &Path) -> bool {
-    match (left.canonicalize(), right.canonicalize()) {
+    match (observe::canonicalize(left), observe::canonicalize(right)) {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }

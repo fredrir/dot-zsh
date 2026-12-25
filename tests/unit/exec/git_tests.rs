@@ -1,3 +1,5 @@
+use std::fs;
+
 use super::*;
 
 fn repository(head: &str) -> (tempfile::TempDir, PathBuf) {

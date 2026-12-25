@@ -127,7 +127,7 @@ fn aged(path: &Path, age: Duration) {
         .write(true)
         .open(path)
         .unwrap()
-        .set_modified(SystemTime::now() - age)
+        .set_modified(std::time::SystemTime::now() - age)
         .unwrap();
 }
 

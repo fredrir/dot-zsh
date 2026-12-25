@@ -5,12 +5,15 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use crate::diag::{Action, IoContext, Result};
 use crate::exec::git;
+use crate::exec::observe;
 
 const STAMP: &str = ".fpath";
+
+const DUMP: &str = ".zcompdump";
 
 const ABANDONED: Duration = Duration::from_secs(60);
 
@@ -40,7 +43,7 @@ impl Refresh {
 }
 
 pub(crate) fn stale(dir: &Path, host: &str, omz: Option<&Path>, rebound: &[&Path]) -> Refresh {
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(entries) = observe::read_dir_named(dir, DUMP) else {
         return Refresh::default();
     };
     let paths: Vec<PathBuf> = entries
@@ -60,7 +63,7 @@ pub(crate) fn stale(dir: &Path, host: &str, omz: Option<&Path>, rebound: &[&Path
         ..Refresh::default()
     };
     for (dump, stamp) in stamped(paths) {
-        let exists = dump.is_file();
+        let exists = observe::is_file(&dump);
         if exists && !is_stale(&dump, &stamp, omz, rebound) {
             continue;
         }
@@ -73,14 +76,14 @@ pub(crate) fn stale(dir: &Path, host: &str, omz: Option<&Path>, rebound: &[&Path
 }
 
 pub(crate) fn current(dir: &Path) -> Option<PathBuf> {
-    let paths = fs::read_dir(dir)
+    let paths = observe::read_dir_named(dir, DUMP)
         .ok()?
         .filter_map(Result::ok)
         .map(|entry| entry.path());
     stamped(paths)
         .into_iter()
-        .filter(|(dump, _)| dump.is_file())
-        .filter_map(|(dump, stamp)| Some((fs::metadata(&stamp).ok()?.modified().ok()?, dump)))
+        .filter(|(dump, _)| observe::is_file(dump))
+        .filter_map(|(dump, stamp)| Some((observe::metadata(&stamp).ok()?.modified().ok()?, dump)))
         .max()
         .map(|(_, dump)| dump)
 }
@@ -95,7 +98,7 @@ fn stamped(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, PathBuf)> 
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(".zcompdump") && name.ends_with(STAMP))
+                .is_some_and(|name| name.starts_with(DUMP) && name.ends_with(STAMP))
         })
         .collect();
     stamps.sort();
@@ -115,13 +118,13 @@ fn is_abandoned(path: &Path, host: &str) -> bool {
         .and_then(|name| name.rsplit_once('.'))
         .filter(|(_, pid)| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|(rest, _)| rest.strip_suffix(host)?.strip_suffix('.'))
-        .is_some_and(|dump| dump.starts_with(".zcompdump"));
+        .is_some_and(|dump| dump.starts_with(DUMP));
     staging
-        && fs::symlink_metadata(path)
+        && observe::symlink_metadata(path)
             .ok()
-            .filter(fs::Metadata::is_file)
+            .filter(observe::Meta::is_file)
             .and_then(|meta| meta.modified().ok())
-            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .and_then(|modified| observe::now().duration_since(modified).ok())
             .is_some_and(|age| age > ABANDONED)
 }
 
@@ -137,7 +140,7 @@ fn remove(path: &Path) -> Result<()> {
 }
 
 fn is_stale(dump: &Path, stamp: &Path, omz: Option<&Path>, rebound: &[&Path]) -> bool {
-    let (Ok(text), Ok(fpath)) = (fs::read(dump), fs::read_to_string(stamp)) else {
+    let (Ok(text), Ok(fpath)) = (observe::read(dump), observe::read_to_string(stamp)) else {
         return true;
     };
     if fpath.lines().any(|dir| rebound.contains(&Path::new(dir))) {
@@ -178,7 +181,7 @@ fn is_stale(dump: &Path, stamp: &Path, omz: Option<&Path>, rebound: &[&Path]) ->
 fn completion_files<'a>(fpath: impl Iterator<Item = &'a Path>) -> Vec<String> {
     let mut files = Vec::new();
     for dir in fpath.filter(|dir| !dir.as_os_str().is_empty()) {
-        let Ok(entries) = fs::read_dir(dir) else {
+        let Ok(entries) = observe::read_dir_named(dir, "_") else {
             continue;
         };
         files.extend(

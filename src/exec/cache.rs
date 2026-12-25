@@ -2,8 +2,6 @@
 //! an entry holds until the program changes, and also until its environment does.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
@@ -13,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::env::Vars;
 use super::git;
+use super::observe;
 use crate::diag::{Error, Result};
 use crate::syntax::script;
 
@@ -30,8 +29,8 @@ pub(crate) struct Key {
 
 impl Key {
     pub(crate) fn new(argv: &[String], program: &Path, env: &Vars) -> Option<Self> {
-        let program = fs::canonicalize(program).ok()?;
-        let meta = fs::metadata(&program).ok()?;
+        let program = observe::canonicalize(program).ok()?;
+        let meta = observe::metadata(&program).ok()?;
         let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
         let revision = if is_script(&program) {
             Some(git::revision(&git::dir(program.parent()?)?)?)
@@ -59,10 +58,7 @@ impl Key {
 }
 
 fn is_script(program: &Path) -> bool {
-    let mut magic = [0; 2];
-    fs::File::open(program)
-        .and_then(|mut file| file.read_exact(&mut magic))
-        .is_ok_and(|()| magic == *b"#!")
+    observe::head(program, 2).is_some_and(|magic| magic == b"#!")
 }
 
 pub(crate) type Outcome = Result<String, String>;
@@ -78,11 +74,12 @@ pub(crate) struct Cache {
     path: Option<PathBuf>,
     stored: BTreeMap<Key, Outcome>,
     used: BTreeMap<Key, Outcome>,
+    ran: bool,
 }
 
 impl Cache {
     pub(crate) fn load(path: PathBuf) -> Self {
-        let stored = fs::read(&path)
+        let stored = observe::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Vec<Entry>>(&bytes).ok())
             .map(|entries| {
@@ -96,7 +93,13 @@ impl Cache {
             path: Some(path),
             stored,
             used: BTreeMap::new(),
+            ran: false,
         }
+    }
+
+    /// Whether a command ran whose output only `save` hands to the next build.
+    pub(crate) fn ran(&self) -> bool {
+        self.ran
     }
 
     pub(crate) fn get_or_run<E>(
@@ -105,6 +108,7 @@ impl Cache {
         run: impl FnOnce() -> Result<Outcome, E>,
     ) -> Result<Outcome, E> {
         let Some(key) = key else {
+            observe::volatile();
             return run();
         };
         if let Some(outcome) = self.used.get(&key).or_else(|| self.stored.get(&key)) {
@@ -112,7 +116,8 @@ impl Cache {
             self.used.insert(key, outcome.clone());
             return Ok(outcome);
         }
-        let outcome = run()?;
+        let outcome = observe::aside(run).inspect_err(|_| observe::volatile())?;
+        self.ran = true;
         self.used.insert(key, outcome.clone());
         Ok(outcome)
     }
@@ -137,6 +142,7 @@ impl Cache {
             source,
         })?;
         super::write_atomic(path, &text)?;
+        observe::wrote(path, text.as_bytes());
         Ok(true)
     }
 }

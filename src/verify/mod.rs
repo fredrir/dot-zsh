@@ -13,6 +13,7 @@ use crate::diag::{Action, Error, IoContext, Result, ZshError};
 use crate::emit::{compdump, wordcode};
 use crate::eval::state::State;
 use crate::exec::cache::Cache;
+use crate::exec::observe;
 use crate::exec::probe;
 use crate::exec::shell::{self, Launch, Startup};
 use compare::{Difference, Dump, Expected};
@@ -48,14 +49,14 @@ pub fn verify(config: Option<&Path>, direct: bool) -> Result<Verified> {
     let version = probe::shell_version(&zsh, &mut Cache::default(), &environment.inherited())?;
     for bundle in &bundles {
         let wordcode = wordcode::path(bundle);
-        if !bundle.is_file() {
+        if !observe::is_file(bundle) {
             return Err(Error::NotBuilt(bundle.clone()));
         }
         if !wordcode::current(bundle, &wordcode, &version) {
             return Err(Error::Stale(wordcode));
         }
     }
-    let stale = build::run(&environment, layout, true)?
+    let stale = build::dry(&environment, config, layout)?
         .into_iter()
         .filter(|built| built.changed)
         .map(|built| built.path)
@@ -166,7 +167,7 @@ impl Sides<'_> {
 type Stamp = Option<(SystemTime, u64)>;
 
 fn stamp(path: &Path) -> Stamp {
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = observe::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }
 

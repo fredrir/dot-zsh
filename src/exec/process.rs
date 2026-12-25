@@ -14,6 +14,8 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 
+use super::observe;
+
 const STDOUT_LIMIT: usize = 1024 * 1024;
 const STDERR_LIMIT: usize = 64 * 1024;
 
@@ -31,6 +33,7 @@ pub(crate) fn output(command: &mut Command, timeout: Duration) -> io::Result<Cap
     if timeout.is_zero() {
         return Err(io::Error::new(ErrorKind::TimedOut, "command timed out"));
     }
+    observe::volatile();
     let started = Instant::now();
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut group = Group::spawn(command)?;
@@ -84,6 +87,7 @@ struct Group {
 }
 
 impl Group {
+    #[expect(clippy::disallowed_methods, reason = "the one place a command starts")]
     fn spawn(command: &mut Command) -> io::Result<Self> {
         Ok(Self {
             child: command.process_group(0).spawn()?,

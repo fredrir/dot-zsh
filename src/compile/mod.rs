@@ -360,7 +360,7 @@ fn read(path: &Path) -> Result<Script> {
 }
 
 fn read_script(path: &Path) -> Result<Script, Declined> {
-    let text = std::fs::read_to_string(path).map_err(Declined::Read)?;
+    let text = crate::exec::observe::read_to_string(path).map_err(Declined::Read)?;
     Script::parse(text).map_err(Declined::Parse)
 }
 
