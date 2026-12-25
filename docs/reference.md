@@ -182,7 +182,7 @@ The `output` key in the config sets the build directory; the paths here use the 
 | `~/.cache/dot-zsh/zshrc.rcs.zsh` | Guard sourced by `~/.zshenv`; written only when every global startup file compiled. |
 | `~/.local/share/dot-zsh/helpers.zsh` | The [helpers](#helpers); written when missing or different. Its directory is `${XDG_DATA_HOME:-$HOME/.local/share}/dot-zsh`, not `output`. |
 | `$ZSH_CACHE_DIR/completions/_NAME` | Completion file an oh-my-zsh plugin's background job rewrites on each start; written by the build. |
-| `~/.zcompdump-*.fpath` | `fpath` the completion dump was built for; see [Completion dump](#completion-dump). |
+| `<dump>.fpath` | Stamp beside a completion dump, written by the first shell that ran a full `compinit` on it; see [Completion dump](#completion-dump). |
 | Target `profile` | `~/.zprofile` (macOS); the target's `profile` file is linked there. |
 
 ### Wordcode
@@ -203,7 +203,27 @@ A command that exits with an error is kept as a failure, like output. A command 
 
 ### Completion dump
 
-`~/.zcompdump-*.fpath` records the `fpath` the completion dump was built for. While the recorded `fpath` matches and the dump is not newer than that stamp, the bundle runs `compinit -C`, and defines the `getent` function that `compaudit` defines where `getent` is not a command. A build removes a dump whose completion functions changed, and removes `compdump` staging files (`<dump>.$HOST.<pid>`) older than a minute.
+A `compinit` call whose options are only `-i`, `-u` and `-d FILE` is guarded: the bundle asks whether the dump is still the one a full `compinit` would accept, runs `compinit -C` with the same options when it is, and runs the call as written when it is not. `FILE` is plain, or holds only `$`, `{`, `}` expansions, quoted or not. The call is a statement of its own or the second of two commands joined by `&&` or `||`, as in `autoload -Uz compinit && compinit`. A call with `-C`, `-D`, `-w`, a redirection or an assignment, one that shares its line with another statement, and one in a function body stay as written.
+
+`<dump>.fpath` is the stamp the full path writes after `compinit` returns. `compinit -C` runs only while all of this holds:
+
+| Checked at each start | Why |
+| --- | --- |
+| The dump is a file and is not newer than its stamp. | Another shell rewrote the dump. |
+| zsh's version, `UID`, `EUID`, `EGID`, `LOGNAME`, the audit the call asks for (`-i`, `-u`, or neither), and `fpath` are the ones recorded. | The dump and the audit were for another shell, user or search path. |
+| Every `fpath` directory was last changed, by mtime and ctime, in a second before the full `compinit` began; no entry that was not a directory is one now. | A completion file was added, removed or renamed, or a directory replaced, or its owner or mode changed. |
+| Every `fpath` directory reached through a symlink still resolves to the same directory. | A link moved to a directory that is itself old. |
+| With `-i` or neither: no parent of an `fpath` entry became writable by group or others, or owned by someone other than root and the user; one that already was is unchanged, and `/etc/group` is not newer than the stamp. | `compaudit` would answer differently. |
+| The clock is not before the recorded time and did not tick during the check. | The time comparison would not mean what it says. |
+| `compinit` and `compaudit` are autoload stubs. | The config defines its own. |
+
+The stamp is written only after a `compinit` that returned 0 and left `_comp_secure` unset, used the dump path the guard read, and found every `fpath` entry absolute; when `compinit` and `compaudit` come from one directory; and when `compaudit` left `getent` and `zstat` as the bundle will: after `compinit -C` the bundle defines the `getent` function `compaudit` defines where `getent` is not a command, and with `-i` or neither loads `zstat` where `compaudit` does. Where `compdump` is defined once `compinit` returns, so the dump may not have been read and checked by `compinit` itself, the dump is stamped only when its `#files` count and version are what a full `compinit` accepts.
+
+What the guard does not see: an `fpath` entry that names another directory because a directory above it was renamed or a filesystem was mounted there, when the new directory was itself last changed before the full `compinit`; a completion file whose owner root changed without touching its directory; a group whose members changed outside `/etc/group`; and a file edited in place, which a full `compinit` does not see either. Each lasts until the next change the guard does see. After a change, the next start runs the full `compinit` once; a directory changed in the same second as that start costs one more.
+
+In oh-my-zsh's section the same guard also stands for `_omz_compdump_has_metadata`: the stamp records `$zcompdump_revision` and `$zcompdump_fpath` and is written only when the dump carries them, so a start that takes `compinit -C` does not read the dump twice more. This needs the section as oh-my-zsh has it now or had it before ohmyzsh/ohmyzsh#14328. For any other text the build prints `<file>: oh-my-zsh completion section: unrecognized definition <hash>; the dump is read for its metadata at every start`, and only the `compinit` calls in it are guarded; after a dump is rebuilt, that costs one more full `compinit`, because oh-my-zsh appends to the dump after the stamp is written.
+
+A build removes a dump in `$ZDOTDIR` whose completion functions changed, and removes `compdump` staging files (`<dump>.$HOST.<pid>`) older than a minute.
 
 ## Compilation model
 
@@ -258,6 +278,7 @@ A call the build cannot compile stays as written and is [code the build cannot r
 | `$(locale LC_CTYPE)` | `${langinfo[CODESET]}`; runs `locale` when `zsh/langinfo` fails; kept when `locale` prints more than the codeset. |
 | `$(emulate)` | `zsh` at top level; kept once compiled code may change the emulation. |
 | `$(command -v name)` | Path on the build search path; kept for functions, aliases, builtins, function bodies, and loops. |
+| `compinit [-i] [-u] [-d FILE]` | `compinit -C` while the dump's stamp holds; see [Completion dump](#completion-dump). |
 | `command rm -f FILE...` | Runs `rm` only when a file is there; `FILE` is plain, or double-quoted with only `$`, `{`, `}` expansions. |
 | Background job writing `"$ZSH_CACHE_DIR/completions/_NAME"` | Run once by the build against a scratch cache, with `NAME` on the search path; its file is written by the build, and a `source` of it compiles the text written; the bundle runs the job only when the file is missing. Kept when it reads a zstyle set before it. |
 
@@ -300,7 +321,11 @@ What the build knows after code runs, for the decisions above:
 | A parameter arithmetic reads (`(( $v ))`, `(( v ))`, `[[ $v -eq 1 ]]`) | When the build knows a value that assigns, what it assigns is unknown. A value it does not know is taken as a number. |
 | Pipelines, `&` jobs, coprocs, `( )` and `$( )` | Only the last stage of a pipeline changes the shell. |
 | A call of a function whose body the build read | What the body does with those arguments. |
-| A loop | What a pass may change is unknown at its start, unless its words are known: then each pass is followed, with `break` and `continue`. |
+| A command name, a precommand modifier, an option of a builtin | The word zsh passes, whatever its quoting: `'builtin' 'local' '-a' 'name'` is `builtin local -a name`, and `$flag` is its value when the build knows it. Options are the words before the first that is not one, or before `-` or `--`. An option word the build cannot expand leaves the builtin's options unknown, and with them what it changes; a word that begins with text other than `-` or `+` is never an option. |
+| A declaration of a name with no value (`typeset -a name`) | An unset name is set empty, and a scalar declared an array is emptied. The builtin form (`'typeset'`, `builtin typeset`, `$cmd`) splits, globs and brace-expands its words as zsh does for any command. |
+| A loop | What a pass may change is unknown at its start, unless its words are known: then each pass is followed. `break` and `continue` end the pass where they are in every loop, also with a count of loops. One in a function or file that leaves a loop of its caller, one that leaves a `{ } always { }` block, or one whose count the build cannot read, is code the build cannot read. |
+| `return` | Ends its file or function there; statements after it on the same line do not run. |
+| `disable -f name`, `enable -f name` | The function is gone, and back with a body the build has not read. |
 | A chain of `&&` and `\|\|` | Each path, with the status the build knows on it. |
 | A parameter built only from the option table (`${(kv)options}`, `${(k)options[(R)on]}`) | `eval` of it, or `setopt` or `unsetopt` of its names, restores those options and changes nothing else. |
 | A `source` path with unknown parts | Each file on disk it can name, read for what it sets. |

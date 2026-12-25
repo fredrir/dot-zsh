@@ -91,6 +91,25 @@ impl Known {
         })
     }
 
+    // a builtin whose options change what it does to the shell
+    pub(crate) fn takes_options(self) -> bool {
+        !matches!(
+            self,
+            Self::Break
+                | Self::Colon
+                | Self::Command
+                | Self::Continue
+                | Self::Eval
+                | Self::Exit
+                | Self::False
+                | Self::Let
+                | Self::Return
+                | Self::Source
+                | Self::Trap
+                | Self::True
+        )
+    }
+
     pub(crate) fn declares(self) -> bool {
         matches!(
             self,

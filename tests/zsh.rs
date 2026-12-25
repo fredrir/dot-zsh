@@ -1708,6 +1708,97 @@ fn quoted_precommand_modifiers_still_modify_the_command() {
 }
 
 #[test]
+fn options_and_command_names_are_read_as_the_words_zsh_passes() {
+    known_after(&[
+        "'builtin' 'local' '-a' 'names'\nd=$CONF/b",
+        "'typeset' '-g' d=$CONF/b",
+        "typeset \"-g\" d=$CONF/b",
+        "\\typeset -g d=$CONF/b",
+        "k=-g\ntypeset $k d=$CONF/b",
+    ]);
+    picks(&[
+        "d=$CONF/b\nf() { d=$CONF/a }\nunset '-f' f\nf 2>/dev/null",
+        "d=$CONF/b\nf() { d=$CONF/a }\nk=-f\nunset $k f\nf 2>/dev/null",
+        "d=$CONF/b\nf() { d=$CONF/a }\nunfunction \"-m\" 'f*'\nf 2>/dev/null",
+        "d=$CONF/b\nf() { d=$CONF/a }\ndisable '-f' f\nf 2>/dev/null",
+        "f() { d=$CONF/b }\ndisable -f f\nenable -f f\nf",
+        "chpwd() { d=$CONF/a }\nd=$CONF/b\ncd '-q' $CONF",
+        "emulate zsh '-c' 'd=$CONF/b'",
+        "k=builtin\n$k eval d=$CONF/b",
+        "for x in $CONF/b $CONF/a; do\n  d=$x\n  break '1'\ndone",
+        "alias '-g' GX=$CONF/b\nset -- GX\nd=$1",
+        "'typeset' d=$CONF/{a,b}",
+        "e=$CONF/a\ntypeset -a e\nd=$CONF/b$e",
+        "f() { typeset -g -- d=$CONF/b }\nf",
+        "d=$CONF/b\nf() { d=$CONF/a }\nunset -f -- f\nf 2>/dev/null",
+    ]);
+}
+
+#[test]
+fn an_option_word_the_build_cannot_expand_leaves_the_options_unknown() {
+    picks(&[
+        "d=$CONF/b\nf() { d=$CONF/a }\nunset \"-${NOPE:-f}\" f\nf 2>/dev/null",
+        "d=$CONF/b\nf() { d=$CONF/a }\nunset ${NOPE:--f} f\nf 2>/dev/null",
+        "d=$CONF/b\nf() { d=$CONF/a }\nunfunction ${NOPE:-f}\nf 2>/dev/null",
+        "typeset ${NOPE:--g} d=$CONF/b",
+        "print \"-${NOPE:-v}\" d $CONF/b",
+        "printf -${NOPE:-v} d %s $CONF/b",
+        "zstyle :x d $CONF/b\nzstyle \"-${NOPE:-s}\" :x d d",
+        "emulate zsh -${NOPE:-c} 'd=$CONF/b'",
+        "f() { d=$CONF/b }\nunfunction f\nfunctions \"-${NOPE:-u}\" f\nfpath=($CONF/fn $fpath)\nmkdir -p $CONF/fn\nprint 'd=$CONF/b' >$CONF/fn/f\nf",
+    ]);
+}
+
+#[test]
+fn break_and_continue_end_the_pass_of_any_loop() {
+    picks(&[
+        "while true; do\n  d=$CONF/b\n  break\n  d=$CONF/a\ndone",
+        "until false; do\n  d=$CONF/b\n  break\n  d=$CONF/a\ndone",
+        "repeat 3; do\n  d=$CONF/b\n  break\n  d=$CONF/a\ndone",
+        "n=0\nwhile (( n < 2 )); do\n  (( n++ ))\n  d=$CONF/b\n  continue\n  d=$CONF/a\ndone",
+        "n=0\nwhile (( n < 3 )); do\n  (( n++ ))\n  if (( n == 2 )); then\n    d=$CONF/b\n    break\n  fi\n  d=$CONF/a\ndone",
+        "for x in $NOPE 1; do\n  d=$CONF/b\n  break\n  d=$CONF/a\ndone",
+        "for x in $NOPE 1 2; do\n  d=$CONF/b\n  [[ $x == 1 ]] && continue\n  break\n  d=$CONF/a\ndone",
+        "while true; do d=$CONF/b; break; d=$CONF/a; done",
+        "for y in 1 2; do\n  for x in $CONF/b $CONF/a; do\n    d=$x\n    break 2\n  done\n  d=$CONF/a\ndone",
+        "for y in 1 2; do\n  for x in $CONF/b $CONF/a; do\n    d=$x\n    continue 2\n  done\n  d=$CONF/a\ndone",
+        "for y in 1 2; do\n  while true; do\n    d=$CONF/b\n    break 2\n  done\n  d=$CONF/a\ndone",
+        "for x in 1 2; do\n  d=$CONF/b\n  break 5\n  d=$CONF/a\ndone",
+        "for x in 1 2; do\n  d=$CONF/b\n  break ${NOPE:-1}\n  d=$CONF/a\ndone",
+        "leave() { break }\nfor x in 1 2; do\n  d=$CONF/b\n  leave\n  d=$CONF/a\ndone",
+        "next() { continue }\nfor x in 1 2; do\n  d=$CONF/b\n  next\n  d=$CONF/a\ndone",
+        "for x in 1 2; do\n  () { break }\n  d=$CONF/a\ndone\nd=${d/%a/b}\n[[ $x == 1 ]] || d=$CONF/a",
+        "e=$CONF/a\nfor x in 1 2; do\n  { break } always { e=$CONF/b }\ndone\nd=$e",
+    ]);
+}
+
+#[test]
+fn statements_after_a_return_on_its_line_do_not_run() {
+    let root = fixture();
+    for (name, text) in [
+        ("a/x.zsh", "picked=a\n"),
+        ("b/x.zsh", "picked=b\n"),
+        ("parts/50-return.zsh", "d=$CONF/b; return; d=$CONF/a\n"),
+        (
+            "parts/51-maybe.zsh",
+            "e=$CONF/b; [[ -n $HOME ]] && return; e=$CONF/a\n",
+        ),
+        (
+            "parts/52-after.zsh",
+            "source $d/x.zsh\nfirst=$picked\nsource $e/x.zsh\n",
+        ),
+    ] {
+        let path = root.path().join("zsh").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let report = same(root.path(), r#"print -r -- "$first $picked""#);
+    assert_eq!(report, "b b\n");
+}
+
+#[test]
 fn code_zsh_runs_in_a_subshell_leaves_the_shell_as_it_was() {
     known_after(&[
         "d=$CONF/b\n{ d=x } &\nwait\nd=x | cat\ncoproc { d=x }\n( d=x )\n: $(d=x)\n[[ -n $HOME ]] && d=x | cat",
@@ -1927,7 +2018,7 @@ fn a_declaration_with_quoted_options_declares_the_names_it_lists() {
     let root = fixture();
     fs::write(
         root.path().join("zsh/parts/50-quoted.zsh"),
-        "'builtin' 'local' '-a' 'quoted_opts'\nquoted_opts+=('aliases')\n'builtin' 'typeset' '-g' 'quoted_global'=\"$#quoted_opts\"\n",
+        "'builtin' 'local' '-a' 'quoted_opts'\nquoted_opts+=('aliases')\ntypeset -g quoted_global=$#quoted_opts\n",
     )
     .unwrap();
     let built = build(root.path(), &[]);

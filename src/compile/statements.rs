@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
+use std::path::Path;
 
 use crate::syntax::{Command, List, Pipe};
 
 use super::branches::dropped_returns;
 use super::{Compiler, Cx};
+use crate::diag::Diagnostic;
 use crate::eval::alias;
 use crate::integrations::compinit;
 use crate::syntax::edits::Edits;
@@ -65,6 +67,24 @@ impl Compiler {
         self.walk_lists(script, lists, segments, false, edits, cx)
     }
 
+    fn compinit_section(
+        &mut self,
+        script: &Script,
+        lists: &[List],
+        segments: &[Option<Segment>],
+        cx: &Cx,
+    ) -> Option<compinit::Section> {
+        match compinit::find(script, lists, segments)? {
+            compinit::Found::Section(section) => Some(section),
+            compinit::Found::Unrecognized(fingerprint) => {
+                let own = cx.origin.is_none_or(|path| self.inputs.owns(path));
+                let place = cx.origin.map(Path::to_path_buf);
+                self.report(Diagnostic::DumpChecksKept { place, fingerprint }, own);
+                None
+            }
+        }
+    }
+
     fn walk_lists(
         &mut self,
         script: &Script,
@@ -74,10 +94,9 @@ impl Compiler {
         edits: &mut Edits,
         cx: &Cx,
     ) -> bool {
-        let section = if cx.analysis {
-            None
-        } else {
-            compinit::find(lists, &segments)
+        let section = match cx.analysis {
+            true => None,
+            false => self.compinit_section(script, lists, &segments, cx),
         };
         let single = Self::single_calls(script, lists, &segments, section.as_ref(), cx);
         let definition = |index: usize| single.iter().any(|(definition, ..)| *definition == index);
@@ -87,11 +106,10 @@ impl Compiler {
         let mut parse = None;
         let mut units = self.progress.ledger.units.len();
         for (position, segment) in segments.into_iter().enumerate() {
-            let first = segment
+            let start = segment
                 .as_ref()
                 .map_or(index, |segment| segment.lists.start);
-            self.status_read(units, lists.get(first));
-            units = self.progress.ledger.units.len();
+            units = self.status_read(units, lists.get(start));
             let in_section = section
                 .as_ref()
                 .filter(|section| section.segments.contains(&position));
@@ -104,7 +122,8 @@ impl Compiler {
                     for list in &lists[section.lists.clone()] {
                         self.statement(script, list, None, edits, cx);
                     }
-                    edits.replace_lines(section.lines.clone(), compinit::text(script, section));
+                    self.use_helper(compinit::HELPERS);
+                    edits.replace_lines(section.lines.clone(), section.text.clone());
                 }
                 index = section.lists.end;
                 continue;
@@ -112,9 +131,6 @@ impl Compiler {
             let unreached = ended.then(|| self.progress.effects());
             let dead = cx.in_dead_code();
             let cx = if unreached.is_some() { &dead } else { cx };
-            let start = segment
-                .as_ref()
-                .map_or(index, |segment| segment.lists.start);
             for (definition, _, lines) in single.iter().filter(|(_, call, _)| *call == start) {
                 let body = bodies.remove(definition);
                 let parse = body.as_ref().unwrap_or(cx.parse);
@@ -153,7 +169,12 @@ impl Compiler {
                         }
                     } else {
                         for list in &lists[range.clone()] {
+                            let skipped = ended.then(|| self.progress.effects());
+                            let cx = if skipped.is_some() { &dead } else { cx };
                             ended |= self.statement(script, list, None, edits, cx).1;
+                            if let Some(effects) = skipped {
+                                self.progress.undo_effects(effects);
+                            }
                         }
                         self.text_layer(script, bytes, line, &lists[range.clone()], edits, cx);
                     }
@@ -212,7 +233,11 @@ impl Compiler {
             return (text, false);
         }
         if list.sublist.next.is_some() || list.sublist.negated {
-            return self.chain(script, list, lines, edits, cx);
+            let before = edits.len();
+            let (text, ends) = self.chain(script, list, lines, edits, cx);
+            let open = text.is_none() && lines.is_some() && edits.len() == before;
+            let text = text.or_else(|| open.then(|| self.guarded_tail(script, list, cx))?);
+            return (text, ends);
         }
         let stage = self.last_stage(&list.sublist.pipe);
         if list.sublist.coproc {
@@ -233,6 +258,17 @@ impl Compiler {
             stage = next;
         }
         stage
+    }
+
+    fn guarded_tail(&mut self, script: &Script, list: &List, cx: &Cx) -> Option<String> {
+        let (_, rest) = list.sublist.next.as_ref()?;
+        let last = rest.next.is_none() && !rest.negated && !rest.coproc && rest.pipe.next.is_none();
+        let Command::Simple(simple) = &rest.pipe.command else {
+            return None;
+        };
+        let head = script.text.get(list.span.start..rest.start)?;
+        let call = self.checked_compinit(simple, last, cx)?;
+        Some(format!("{head}{{\n{call}}}\n"))
     }
 
     pub(super) fn command(
@@ -274,7 +310,9 @@ impl Compiler {
                 (None, false)
             }
             Command::Try(node) => {
-                let ends = self.lists(script, &node.body.lists, false, edits, cx);
+                let ends = self.without_loop_control(|this| {
+                    this.lists(script, &node.body.lists, false, edits, cx)
+                });
                 (
                     None,
                     self.lists(script, &node.always.lists, false, edits, cx) || ends,

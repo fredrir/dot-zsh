@@ -147,9 +147,10 @@ impl Compiler {
     }
 
     // a queued unit leaves the status of queueing it, not of its last command
-    pub(super) fn status_read(&mut self, before: usize, next: Option<&List>) {
-        if self.progress.ledger.units.len() == before || !next.is_some_and(walk::reads_status) {
-            return;
+    pub(super) fn status_read(&mut self, before: usize, next: Option<&List>) -> usize {
+        let units = self.progress.ledger.units.len();
+        if units == before || !next.is_some_and(walk::reads_status) {
+            return units;
         }
         let created: Vec<(PathBuf, bool)> = self.progress.ledger.units[before..]
             .iter()
@@ -158,6 +159,7 @@ impl Compiler {
         for (place, window) in created {
             self.refuse(&place, window, Undeferred::StatusRead, false);
         }
+        units
     }
 
     pub(super) fn units_refused(&mut self) -> bool {

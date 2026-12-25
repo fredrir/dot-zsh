@@ -1,3 +1,5 @@
+//! Loops: the passes the build follows, and where `break` and `continue` leave them.
+
 use std::ops::RangeInclusive;
 
 use crate::syntax::{For, List, Simple, Word};
@@ -5,6 +7,7 @@ use crate::syntax::{For, List, Simple, Word};
 use super::effects::unknown_parameters;
 use super::ledger::Recorded;
 use super::{Compiler, Cx, rules};
+use crate::diag::Unknowable;
 use crate::eval::expand::{self, Var};
 use crate::eval::state::State;
 use crate::syntax::edits::Edits;
@@ -46,39 +49,39 @@ impl Compiler {
             ..body
         };
         let never = values.as_ref().is_some_and(Vec::is_empty);
-        let end = match values {
-            Some(values) => Some(self.iterate_known_words(script, node, &values, &trial)),
+        let counted = values.is_some();
+        let (end, passes) = match values {
+            Some(values) => {
+                let (end, passes) = self.iterate_known_words(script, node, &values, &trial);
+                (end, Some(passes))
+            }
             None => {
                 self.settle_loop(|this, edits| {
                     this.forget_vars(node);
-                    this.without_loop_control(|this| {
-                        this.lists(script, &node.body.lists, false, edits, &trial)
-                    });
+                    this.pass(|this| this.lists(script, &node.body.lists, false, edits, &trial));
                 });
                 self.forget_vars(node);
-                None
+                (saved, None)
             }
         };
         let effects = self.progress.effects();
         let began = self.progress.ledger.begin();
         let body = if never { body.in_dead_code() } else { body };
-        self.without_loop_control(|this| {
-            this.lists(script, &node.body.lists, lines.is_some(), edits, &body)
-        });
+        let exits = self
+            .written(|this| this.lists(script, &node.body.lists, lines.is_some(), edits, &body));
         if never {
             self.progress.undo_effects(effects);
         }
-        match end {
-            Some((end, passes)) => {
-                self.progress.state = end;
-                if !never {
-                    self.progress.ledger.record_instead(began, passes);
-                }
-            }
-            None => {
-                self.progress.state.merge(&saved);
+        match counted {
+            true => self.progress.state = end,
+            false => {
+                self.join(&exits);
+                self.progress.state.merge(&end);
                 self.forget_vars(node);
             }
+        }
+        if let Some(passes) = passes.filter(|_| !never) {
+            self.progress.ledger.record_instead(began, passes);
         }
         (None, false)
     }
@@ -106,9 +109,9 @@ impl Compiler {
                 Some(head) => head.merge(&self.progress.state),
                 None => head = Some(self.progress.state.clone()),
             }
-            self.loops.push(Some(Exits::default()));
-            let ended = self.lists(script, &node.body.lists, false, &mut Edits::default(), cx);
-            let exits = self.loops.pop().flatten().unwrap_or_default();
+            let (ended, exits) = self.in_loop(true, |this| {
+                this.lists(script, &node.body.lists, false, &mut Edits::default(), cx)
+            });
             ends.extend(exits.breaks);
             let next = (!ended).then(|| self.progress.state.clone());
             let Some(mut next) =
@@ -142,27 +145,86 @@ impl Compiler {
         (end, passes)
     }
 
+    // a function, a file or a block with an `always`: the build does not follow `break` and `continue` out of it
     pub(super) fn without_loop_control<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
-        self.loops.push(None);
+        self.loops.push(Frame::Call);
         let result = run(self);
         self.loops.pop();
         result
     }
 
-    pub(super) fn leave_iterated_pass(&mut self, breaks: bool) -> bool {
-        let state = self.progress.state.clone();
-        let Some(Some(exits)) = self.loops.last_mut() else {
-            return false;
-        };
-        if self.dead {
-            return true;
+    fn in_loop<R>(&mut self, stops: bool, run: impl FnOnce(&mut Self) -> R) -> (R, Exits) {
+        self.loops.push(Frame::Loop {
+            exits: Exits::default(),
+            stops,
+        });
+        let result = run(self);
+        match self.loops.pop() {
+            Some(Frame::Loop { exits, .. }) => (result, exits),
+            _ => (result, Exits::default()),
         }
-        match breaks {
-            true => exits.breaks.push(state),
-            false => exits.continues.push(state),
-        }
-        true
     }
+
+    // one pass of a loop whose passes the build cannot count: it ends at the end of the body, or at a `break` or `continue`
+    fn pass(&mut self, run: impl FnOnce(&mut Self) -> bool) {
+        let (_, exits) = self.in_loop(true, run);
+        self.join(&exits);
+    }
+
+    // the walk that writes a loop's body: all of it is written, and the states that leave it are kept
+    fn written(&mut self, run: impl FnOnce(&mut Self) -> bool) -> Exits {
+        self.in_loop(false, run).1
+    }
+
+    fn join(&mut self, exits: &Exits) {
+        for state in exits.breaks.iter().chain(&exits.continues) {
+            self.progress.state.merge(state);
+        }
+    }
+
+    // `break` and `continue` out of `count` loops; whether the pass they are in ends there
+    pub(super) fn leave_loops(&mut self, name: &str, count: Option<usize>) -> bool {
+        let own = self
+            .loops
+            .iter()
+            .rev()
+            .take_while(|frame| matches!(frame, Frame::Loop { .. }))
+            .count();
+        let stops = matches!(self.loops.last(), Some(Frame::Loop { stops: true, .. }));
+        if self.dead {
+            return stops;
+        }
+        let outer = self.loops[..self.loops.len() - own]
+            .iter()
+            .any(|frame| matches!(frame, Frame::Loop { .. }));
+        let count = match count {
+            Some(count) if count <= own || !outer => count.min(own),
+            _ if own == 0 && !outer => 0,
+            _ => return self.leave_unknown(name),
+        };
+        let state = self.progress.state.clone();
+        let at = self.loops.len().wrapping_sub(count);
+        if let Some(Frame::Loop { exits, .. }) = self.loops.get_mut(at).filter(|_| count > 0) {
+            match name == "break" {
+                true => exits.breaks.push(state),
+                false => exits.continues.push(state),
+            }
+        }
+        stops
+    }
+
+    // loop control the build does not follow: out of a function, a file or an `always` block, or by a count it cannot read
+    fn leave_unknown(&mut self, name: &str) -> bool {
+        self.lose(name, Unknowable::AnyName);
+        self.unknown_code();
+        false
+    }
+}
+
+// what `break` and `continue` meet on their way out: a loop, or code the build does not follow them out of
+pub(super) enum Frame {
+    Loop { exits: Exits, stops: bool },
+    Call,
 }
 
 #[derive(Default)]
@@ -186,7 +248,7 @@ impl Compiler {
             ..inner
         };
         self.settle_loop(|this, edits| {
-            this.without_loop_control(|this| {
+            this.pass(|this| {
                 this.lists(script, cond, false, edits, &trial);
                 this.lists(script, body, false, edits, &trial)
             });
@@ -194,9 +256,10 @@ impl Compiler {
         let head = self.progress.state.clone();
         self.lists(script, cond, false, edits, &inner);
         let exit = self.progress.state.clone();
-        self.without_loop_control(|this| this.lists(script, body, false, edits, &inner));
+        let exits = self.written(|this| this.lists(script, body, false, edits, &inner));
         self.progress.state = exit;
         self.progress.state.merge(&head);
+        self.join(&exits);
     }
 
     // the helpers file the build writes is there when the shell runs

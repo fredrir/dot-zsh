@@ -24,6 +24,11 @@ pub(crate) fn modifier(word: &str) -> bool {
     unquoted(word).is_some_and(|word| MODIFIERS.contains(&word.as_str()))
 }
 
+// a word zsh has expanded to `value`
+pub(crate) fn modifies(value: &str) -> bool {
+    MODIFIERS.contains(&value)
+}
+
 pub(crate) fn invoked<S: AsRef<str>>(words: &[S]) -> &[S] {
     let modifiers = words
         .iter()

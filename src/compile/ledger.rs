@@ -11,6 +11,7 @@ use crate::syntax::{
     Assign, Assigned, Command, For, ForList, List, Simple, Value, Word, fingerprint,
 };
 
+use super::arguments::{Arguments, runs_command};
 use super::changes::{
     ASKED, asks, builtin_touches, declare_touches, expression_assigned, for_touches, named_reads,
     node_touches, redirect_touches, table_touches, text_touches, unknown,
@@ -29,6 +30,7 @@ use crate::syntax::walk::{self, option_name};
 pub(super) const ANY: &str = "*";
 
 const MATCHING: char = '\u{2}';
+const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 pub(super) const COMPS: &str = "_comps";
 // a statement that names the table compinit fills, whatever it does with it
@@ -861,6 +863,9 @@ impl Compiler {
             }
             return Vec::new();
         }
+        if options_hidden(name, args, &self.progress.state) {
+            return self.record_unknown();
+        }
         let aliased = Known::parse(name) == Some(Known::Alias);
         let values: Vec<String> = args
             .iter()
@@ -1054,6 +1059,11 @@ fn changes(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
             .into_iter()
             .chain(["OPTARG", "OPTIND"])
             .map(assign)
+            .collect(),
+        Some(Known::Let) => values
+            .iter()
+            .flat_map(|value| expression_assigned(value))
+            .map(|name| assign(&name))
             .collect(),
         Some(Known::Zparseopts) => zparseopts_targets(values)
             .iter()
@@ -1444,7 +1454,13 @@ fn code_run_in_shell(
                 _ => Some(ShellCode::Unknown),
             };
         }
-        Known::Emulate if args.iter().any(|arg| arg.text() == "-c") => None,
+        Known::Emulate
+            if args
+                .iter()
+                .any(|arg| runs_command(expand::arg(arg, env).as_deref())) =>
+        {
+            None
+        }
         _ => return None,
     };
     Some(
@@ -1778,16 +1794,6 @@ fn read_body(lists: &[List], in_function: bool) -> Body {
     read_body_in(lists, in_function, &mut Vec::new())
 }
 
-fn declared_locals(commands: &[Vec<String>], in_function: bool) -> BTreeSet<String> {
-    commands
-        .iter()
-        .filter(|words| in_function && declares_local(words))
-        .flat_map(|words| words.iter().skip(1))
-        .filter(|word| !word.starts_with(['-', '+']))
-        .map(|word| word.split(['=', '[']).next().unwrap_or(word).to_string())
-        .collect()
-}
-
 fn read_body_in(lists: &[List], in_function: bool, open: &mut Vec<PathBuf>) -> Body {
     let commands = walk::commands(lists);
     let simples: Vec<&Simple> = commands
@@ -1797,11 +1803,12 @@ fn read_body_in(lists: &[List], in_function: bool, open: &mut Vec<PathBuf>) -> B
             _ => None,
         })
         .collect();
-    let words: Vec<Vec<String>> = simples
+    let locals: BTreeSet<String> = simples
         .iter()
-        .map(|simple| walk::invoked(&walk::words(simple)).to_vec())
+        .filter(|_| in_function)
+        .flat_map(|simple| declared_locals(simple))
         .collect();
-    let mut locals = declared_locals(&words, in_function);
+    let mut locals = locals;
     let local_options = in_function && walk::sets_local_options(lists);
     let mut names = Names::default();
     let mut anonymous = Vec::new();
@@ -1862,11 +1869,13 @@ fn read_body_in(lists: &[List], in_function: bool, open: &mut Vec<PathBuf>) -> B
                 subshells.extend(child.subshells);
             }
             Some(ShellCode::Unknown) => touches.extend(unknown()),
-            None => {
-                if let Some((name, args)) = values.split_first() {
-                    touches.extend(command_touches(name, args));
+            None => match (values.split_first(), invoked.get(1..)) {
+                (Some((name, _)), Some(args)) if options_hidden(name, args, &Opaque) => {
+                    touches.extend(unknown());
                 }
-            }
+                (Some((name, args)), _) => touches.extend(command_touches(name, args)),
+                _ => {}
+            },
         }
     }
     for (touch, key) in touches {
@@ -1886,18 +1895,39 @@ fn read_body_in(lists: &[List], in_function: bool, open: &mut Vec<PathBuf>) -> B
     }
 }
 
-fn declares_local(words: &[String]) -> bool {
-    let flags: String = words
-        .iter()
-        .skip(1)
-        .filter(|word| word.starts_with('-'))
-        .flat_map(|word| word.chars().skip(1))
-        .collect();
-    match words.first().and_then(|name| walk::named(name)) {
+// the names a declaration in a function makes local: none with `-g`, `export`, or options the build cannot read
+fn declared_locals(simple: &Simple) -> Vec<String> {
+    let Some((command, args)) = walk::invoked(&simple.words).split_first() else {
+        return Vec::new();
+    };
+    let arguments = Arguments::read(args, &Opaque, true);
+    let global = arguments.unknown || arguments.flags().contains('g');
+    let local = match walk::named(command.text()) {
         Some(Known::Local) => true,
-        Some(command) => command.declares() && command != Known::Export && !flags.contains('g'),
+        Some(command) => command.declares() && command != Known::Export && !global,
         None => false,
+    };
+    let names = arguments.operands.iter().filter_map(|operand| {
+        let text = operand
+            .value
+            .as_deref()
+            .unwrap_or_else(|| operand.word.text());
+        let name = text.split(['=', '[']).next().unwrap_or(text);
+        (static_name(name) != ANY).then(|| name.to_string())
+    });
+    match local {
+        true => names.collect(),
+        false => Vec::new(),
     }
+}
+
+// a builtin whose options the build reads, run with an option word it cannot expand
+fn options_hidden(name: &str, args: &[Word], env: &dyn Env) -> bool {
+    let reads = match Known::parse(name) {
+        Some(command) => command.takes_options(),
+        None => builtin_touches(name, &[], LETTERS).is_some(),
+    };
+    reads && Arguments::read(args, env, true).hidden
 }
 
 #[cfg(test)]
