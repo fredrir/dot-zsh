@@ -153,9 +153,15 @@ impl Compiler {
             origin: None,
             ..*cx
         };
+        let arguments = node.arguments.iter().flatten();
+        let values = arguments
+            .map(|argument| expand::words(argument, &self.progress.state))
+            .collect::<Option<Vec<_>>>()
+            .map(|values| values.concat());
         let options = self.progress.ledger.option_mark();
         let stops = self.calling();
         self.progress.state.push_frame();
+        self.progress.state.set_positional(values);
         self.progress.state.set_zero(Some("(anon)".to_string()));
         let option = self.progress.state.alias_table.option;
         self.with_exit_traps(&body, |this| {

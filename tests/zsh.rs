@@ -2356,6 +2356,42 @@ fn a_name_that_may_be_a_function_is_reported_with_the_statement_that_left_it_so(
 }
 
 #[test]
+fn the_arguments_of_an_anonymous_function_are_its_positional_parameters() {
+    let root = fixture();
+    for name in ["one", "two"] {
+        let dir = root.path().join("plug").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("load.zsh"), format!("{name}=loaded\n")).unwrap();
+    }
+    fs::write(
+        root.path().join("zsh/parts/50-plug.zsh"),
+        "() {\n  source $1/$2/load.zsh\n  count=$#\n} $HOME/plug one\n() {\n  shift\n  source $1/load.zsh\n} skipped $HOME/plug/two\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let part = root.path().join("zsh/parts/50-plug.zsh");
+    assert_eq!(
+        built.stderr,
+        format!(
+            "dot-zsh: {}:7: source: 1 unknown; nothing known after it\n",
+            part.display()
+        )
+    );
+    let bundle = bundle_text(root.path());
+    assert!(
+        bundle.contains("() {\n{\none=loaded\n}")
+            && bundle.contains("  count=$#\n} $HOME/plug one\n")
+            && bundle.contains("  shift\n  source $1/load.zsh\n"),
+        "{bundle}"
+    );
+    assert_eq!(
+        same(root.path(), "print -r -- $one $two $count"),
+        "loaded loaded 2\n"
+    );
+}
+
+#[test]
 fn a_loop_over_directories_keeps_the_slash_zsh_ends_each_with() {
     let root = fixture();
     for name in ["one", "two"] {
