@@ -6,8 +6,9 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use crate::syntax::{Command, List, Word};
+use crate::syntax::{Command, List, Simple, Word};
 use glob::Pattern;
 
 use super::barrier::Cover;
@@ -140,7 +141,9 @@ impl Compiler {
         };
         let (reason, compinit) =
             script::parse(&text).map_or((Some(Undeferred::Unparsed), false), |program| {
+                let first = program.lists.first().is_some_and(walk::reads_status);
                 let reason = hazard(&program.lists)
+                    .or_else(|| first.then(|| Undeferred::Reads("$?".to_string())))
                     .or_else(|| scope_hazard(&names, &program.lists))
                     .or_else(|| self.wrapper_hazard(&names, &text));
                 (reason, calls_compinit(&program.lists))
@@ -194,10 +197,29 @@ impl Compiler {
         self.status_read(before, lists.get(start))
     }
 
+    // the statements of a loop the build writes out follow one another as those of a list do
+    pub(super) fn statement_begins(&mut self, before: usize, simple: &Simple) -> usize {
+        let list = List::of(Command::Simple(simple.clone()));
+        self.status_read(before, Some(&list))
+    }
+
+    // a statement reads the status when its words do, or when it calls a function that reads
+    // it before it runs anything
+    fn reads_status(&self, list: &List) -> bool {
+        let called = || {
+            let words = walk::command_words(walk::sole_simple(list)?);
+            let name = words.first()?;
+            let helper = Helper::parse(name).is_some_and(|helper| self.helper_matches(helper));
+            self.callable(name).filter(|_| !helper)
+        };
+        let first = |body: Rc<[List]>| body.first().is_some_and(walk::reads_status);
+        walk::reads_status(list) || called().is_some_and(first)
+    }
+
     // a queued unit leaves the status of queueing it, not of its last command
     fn status_read(&mut self, before: usize, next: Option<&List>) -> usize {
         let units = self.progress.ledger.units.len();
-        if units == before || !next.is_some_and(walk::reads_status) {
+        if units == before || !next.is_some_and(|next| self.reads_status(next)) {
             return units;
         }
         let created: Vec<(PathBuf, bool)> = self.progress.ledger.units[before..]
@@ -437,6 +459,8 @@ impl Compiler {
             let (compiled, names) = self.collect_unit(cx, |this, cx| {
                 this.inline_file(&queued.path, Mode::Function, true, cx)
             });
+            let spoiled = self.progress.ledger.spoiled.take().is_some();
+            let compiled = compiled.filter(|_| !spoiled);
             self.compiled_queued(queued.code, compiled.is_some().then_some(names));
             let binds = self
                 .progress
@@ -780,6 +804,7 @@ impl Compiler {
         let terminal = names_word(text, "tty")
             || names_word(text, "stty")
             || TERMINAL_TESTS.iter().any(|test| text.contains(test));
+        let pushes = text.contains("print -z") || text.contains("print -s");
         let warns = self.progress.ledger.warns_of_globals();
         ambient
             .or(option)
@@ -796,6 +821,7 @@ impl Compiler {
                     .then_some(Undeferred::ExitTrap)
             })
             .or_else(|| terminal.then_some(Undeferred::Terminal))
+            .or_else(|| pushes.then(|| Undeferred::Unaccounted("print -z or -s".to_string())))
             .or_else(|| warns.then_some(Undeferred::WarnsOfGlobals))
     }
 }

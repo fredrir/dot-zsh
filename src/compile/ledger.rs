@@ -966,9 +966,13 @@ impl Compiler {
     fn record_substituted(&mut self, word: &Word) {
         let expansions = word.expansions();
         let substituted = expansions.substitutions.iter().map(|found| &found.body);
+        let mut forked = false;
         for program in substituted.chain(&expansions.processes) {
             self.record_reads(&program.lists);
-            self.record(alias_reads(&program.lists));
+            forked = true;
+        }
+        if forked {
+            self.record(alias_reads(word.text()));
         }
     }
 
@@ -1344,20 +1348,17 @@ fn printf_reads(values: &[String]) -> Vec<(Touch, Key)> {
 }
 
 // zsh reads the text of a substitution when it runs it, with the aliases there are then: each
-// plain word may be one, which the build does not expand there
-fn alias_reads(lists: &[List]) -> Vec<(Touch, Key)> {
-    let commands = walk::commands(lists).into_iter();
-    let simples = commands.filter_map(|(_, command)| match command {
-        Command::Simple(simple) => Some(simple),
-        _ => None,
+// plain word of it may be one, or end in the suffix of one, which the build does not expand there
+fn alias_reads(text: &str) -> Vec<(Touch, Key)> {
+    let part = |c: char| c.is_alphanumeric() || "_-.+:@%,".contains(c);
+    let words = text
+        .split(|c: char| !part(c))
+        .filter(|word| !word.is_empty());
+    let named = words.flat_map(|word| {
+        let suffix = word.rsplit_once('.').map(|(_, suffix)| suffix);
+        std::iter::once(word).chain(suffix)
     });
-    let words = simples.flat_map(|simple| &simple.words);
-    let plain = |text: &&str| {
-        let unquoted = |c: char| c.is_alphanumeric() || "_-.+:@%,/".contains(c);
-        !text.is_empty() && text.chars().all(unquoted)
-    };
-    let plain = words.map(Word::text).filter(plain);
-    plain
+    named
         .map(|word| (Touch::Call, (Namespace::Alias, word.to_string())))
         .collect()
 }

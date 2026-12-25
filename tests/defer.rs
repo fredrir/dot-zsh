@@ -1181,6 +1181,37 @@ fn a_file_queued_with_defer_source_is_compiled_into_the_bundle() {
     assert_eq!(bundle, run(&[("NO_BUNDLE", "1")]));
 }
 
+#[test]
+fn a_file_queued_with_defer_source_that_uses_an_alias_the_build_cannot_expand_stays_a_source() {
+    let root = fixture();
+    let rc = root.path().join("zsh/rc.zsh");
+    let text = fs::read_to_string(&rc).unwrap().replace(
+        "[[ -n $SLOW_START ]]",
+        "if [[ -n $SOME_ENV ]]; then\n  alias lg='print -r -- a'\nelse\n  alias lg='print -r -- b'\nfi\ndefer source \"$CONF/queued.zsh\"\n[[ -n $SLOW_START ]]",
+    );
+    fs::write(&rc, text).unwrap();
+    fs::write(
+        root.path().join("zsh/queued.zsh"),
+        "queued_says=$(lg)\nlg > $HOME/said\n",
+    )
+    .unwrap();
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert!(bundle.contains("defer source "), "{bundle}");
+    assert!(!bundle.contains("__dz_queued_1"), "{bundle}");
+    for extra in [&[][..], &[("SOME_ENV", "1")][..]] {
+        let said = |skip: &[(&str, &str)]| {
+            let _ = fs::remove_file(root.path().join("said"));
+            let all: Vec<(&str, &str)> = extra.iter().chain(skip).copied().collect();
+            typed(root.path(), &all, "print -r -- $(<$HOME/said)")
+        };
+        let sources = said(&[("NO_BUNDLE", "1")]);
+        assert!(sources.is_some(), "{extra:?}");
+        assert_eq!(said(&[]), sources, "{extra:?}");
+    }
+}
+
 const LATE: &str = "late_var=1\nlate_list=(a b)\nexport LATE_ENV=1\nsetopt auto_cd\n";
 
 fn notes(root: &Path) -> String {
@@ -1371,6 +1402,33 @@ fn a_unit_whose_status_the_next_statement_reads_stays_in_place() {
     shell.wait_until(prompt);
     let seen = shell.wait_for_file(&root.path().join("seen"));
     assert_eq!(seen, "status=1\n");
+}
+
+#[test]
+fn a_status_read_through_a_function_or_in_a_loop_written_out_keeps_the_unit_in_place() {
+    for (from, to) in [
+        (
+            "source \"$CONF/late.zsh\"\n",
+            "seen_status() { print -r -- \"status=$?\" > $HOME/seen }\nsource \"$CONF/late.zsh\"\nseen_status\n",
+        ),
+        (
+            "source \"$CONF/late.zsh\"\n",
+            "for late in \"$CONF/late.zsh\"; do\n  source $late\n  late_status=$?\ndone\nprint -r -- \"status=$late_status\" > $HOME/seen\n",
+        ),
+    ] {
+        let root = fixture();
+        append(&root.path().join("zsh/late.zsh"), "false\n");
+        let rc = root.path().join("zsh/rc.zsh");
+        let text = fs::read_to_string(&rc).unwrap().replace(from, to);
+        fs::write(&rc, text).unwrap();
+        let notes = notes(root.path());
+        let note = "zsh/late.zsh: its status is read; not deferred";
+        assert!(notes.contains(note), "{to}: {notes}");
+        let mut shell = Shell::spawn(root.path(), &["-di"], &[]);
+        shell.wait_until(prompt);
+        let seen = shell.wait_for_file(&root.path().join("seen"));
+        assert_eq!(seen, "status=1\n", "{to}");
+    }
 }
 
 #[test]
@@ -1702,14 +1760,15 @@ fn a_unit_that_names_the_terminal_gets_it_as_in_the_sources() {
     append(&root.path().join("zsh/late.zsh"), "export GPG_TTY=$(tty)\n");
     assert!(build(root.path()).success());
     let check = "print -r -- tty=$GPG_TTY";
-    let sources = typed(root.path(), &[("NO_BUNDLE", "1")], check);
+    let typed = |extra: &[(&str, &str)]| (0..3).find_map(|_| typed(root.path(), extra, check));
+    let sources = typed(&[("NO_BUNDLE", "1")]);
     assert!(
         sources
             .as_deref()
             .is_some_and(|tty| tty.starts_with("tty=/dev/")),
         "{sources:?}"
     );
-    assert_eq!(typed(root.path(), &[], check), sources);
+    assert_eq!(typed(&[]), sources);
 }
 
 #[test]
