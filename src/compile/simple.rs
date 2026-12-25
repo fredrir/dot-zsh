@@ -95,8 +95,9 @@ impl Compiler {
                 (None, true)
             }
             Some(Known::Exit) => (None, true),
-            Some(flow @ (Known::Break | Known::Continue)) if self.one_loop(args) => {
-                (None, self.leave_iterated_pass(flow == Known::Break))
+            Some(Known::Break | Known::Continue) => {
+                let count = self.loop_count(args);
+                (None, self.leave_loops(&name, count))
             }
             Some(Known::Source) => rules::source(self, args, rewrite, cx),
             Some(Known::Eval) => rules::eval(self, simple, args, rewrite, cx),
@@ -137,11 +138,13 @@ impl Compiler {
         Some(&simple.words[modifiers.len()..])
     }
 
-    // `break` and `continue` of the innermost loop: no count, or a count that is `1`
-    fn one_loop(&self, args: &[Word]) -> bool {
-        arguments::constants(args, &self.progress.state)
-            .iter()
-            .all(|count| count.as_deref() == Some("1"))
+    // how many loops `break` and `continue` leave: one, or the count they are given
+    fn loop_count(&self, args: &[Word]) -> Option<usize> {
+        match arguments::constants(args, &self.progress.state).as_slice() {
+            [] => Some(1),
+            [Some(count)] => count.parse().ok().filter(|count| *count > 0),
+            _ => None,
+        }
     }
 
     fn builtin(

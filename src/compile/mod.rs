@@ -112,7 +112,7 @@ pub(crate) struct Compiler {
     ended_shell: bool,
     place: Option<String>,
     dead: bool,
-    loops: Vec<Option<loops::Exits>>,
+    loops: Vec<loops::Frame>,
 }
 
 impl Compiler {

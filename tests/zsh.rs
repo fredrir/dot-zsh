@@ -1750,6 +1750,29 @@ fn an_option_word_the_build_cannot_expand_leaves_the_options_unknown() {
 }
 
 #[test]
+fn break_and_continue_end_the_pass_of_any_loop() {
+    picks(&[
+        "while true; do\n  d=$CONF/b\n  break\n  d=$CONF/a\ndone",
+        "until false; do\n  d=$CONF/b\n  break\n  d=$CONF/a\ndone",
+        "repeat 3; do\n  d=$CONF/b\n  break\n  d=$CONF/a\ndone",
+        "n=0\nwhile (( n < 2 )); do\n  (( n++ ))\n  d=$CONF/b\n  continue\n  d=$CONF/a\ndone",
+        "n=0\nwhile (( n < 3 )); do\n  (( n++ ))\n  if (( n == 2 )); then\n    d=$CONF/b\n    break\n  fi\n  d=$CONF/a\ndone",
+        "for x in $NOPE 1; do\n  d=$CONF/b\n  break\n  d=$CONF/a\ndone",
+        "for x in $NOPE 1 2; do\n  d=$CONF/b\n  [[ $x == 1 ]] && continue\n  break\n  d=$CONF/a\ndone",
+        "while true; do d=$CONF/b; break; d=$CONF/a; done",
+        "for y in 1 2; do\n  for x in $CONF/b $CONF/a; do\n    d=$x\n    break 2\n  done\n  d=$CONF/a\ndone",
+        "for y in 1 2; do\n  for x in $CONF/b $CONF/a; do\n    d=$x\n    continue 2\n  done\n  d=$CONF/a\ndone",
+        "for y in 1 2; do\n  while true; do\n    d=$CONF/b\n    break 2\n  done\n  d=$CONF/a\ndone",
+        "for x in 1 2; do\n  d=$CONF/b\n  break 5\n  d=$CONF/a\ndone",
+        "for x in 1 2; do\n  d=$CONF/b\n  break ${NOPE:-1}\n  d=$CONF/a\ndone",
+        "leave() { break }\nfor x in 1 2; do\n  d=$CONF/b\n  leave\n  d=$CONF/a\ndone",
+        "next() { continue }\nfor x in 1 2; do\n  d=$CONF/b\n  next\n  d=$CONF/a\ndone",
+        "for x in 1 2; do\n  () { break }\n  d=$CONF/a\ndone\nd=${d/%a/b}\n[[ $x == 1 ]] || d=$CONF/a",
+        "e=$CONF/a\nfor x in 1 2; do\n  { break } always { e=$CONF/b }\ndone\nd=$e",
+    ]);
+}
+
+#[test]
 fn code_zsh_runs_in_a_subshell_leaves_the_shell_as_it_was() {
     known_after(&[
         "d=$CONF/b\n{ d=x } &\nwait\nd=x | cat\ncoproc { d=x }\n( d=x )\n: $(d=x)\n[[ -n $HOME ]] && d=x | cat",
