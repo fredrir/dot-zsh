@@ -183,6 +183,31 @@ fn braces_end_parameter_names_and_keep_their_alternatives_whole() {
 }
 
 #[test]
+fn a_pattern_that_ends_in_a_slash_matches_directories_and_keeps_the_slash() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().display();
+    for name in ["a", "c"] {
+        std::fs::create_dir(root.path().join(name)).unwrap();
+    }
+    std::fs::write(root.path().join("file"), "").unwrap();
+    std::os::unix::fs::symlink("a", root.path().join("link")).unwrap();
+    std::os::unix::fs::symlink("file", root.path().join("other")).unwrap();
+    std::os::unix::fs::symlink("nowhere", root.path().join("dangling")).unwrap();
+    assert_eq!(
+        args(&format!("{base}/*/")),
+        Some(vec![
+            format!("{base}/a/"),
+            format!("{base}/c/"),
+            format!("{base}/link/"),
+        ])
+    );
+    assert_eq!(args(&format!("{base}/none*/(N)")), Some(Vec::new()));
+    assert_eq!(args(&format!("{base}/*//")), None);
+    std::fs::create_dir(root.path().join("a-b")).unwrap();
+    assert_eq!(args(&format!("{base}/*/")), None);
+}
+
+#[test]
 fn qualifiers_other_than_null_glob_are_not_modelled() {
     assert_eq!(args("/tmp/*(N-/)"), None);
 }

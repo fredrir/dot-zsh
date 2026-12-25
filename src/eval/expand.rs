@@ -775,9 +775,16 @@ impl Eval<'_> {
             require_literal_separator: true,
             require_literal_leading_dot: true,
         };
+        let directories = match chars {
+            [.., before, last] if last.value == '/' => {
+                (before.value != '/').then_some(())?;
+                "/"
+            }
+            _ => "",
+        };
         let mut matches = Vec::new();
         for path in crate::exec::observe::glob_with(&compile(chars, false)?, options).ok()? {
-            matches.push(path.ok()?.into_os_string().into_string().ok()?);
+            matches.push(path.ok()?.into_os_string().into_string().ok()? + directories);
         }
         matches.sort();
         let ordered = matches.windows(2).all(|pair| collates(&pair[0], &pair[1]));

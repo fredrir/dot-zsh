@@ -2355,6 +2355,37 @@ fn a_name_that_may_be_a_function_is_reported_with_the_statement_that_left_it_so(
     );
 }
 
+#[test]
+fn a_loop_over_directories_keeps_the_slash_zsh_ends_each_with() {
+    let root = fixture();
+    for name in ["one", "two"] {
+        let dir = root.path().join("plug").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{name}-load.zsh")), format!("{name}=$0\n")).unwrap();
+    }
+    fs::write(
+        root.path().join("zsh/parts/50-plug.zsh"),
+        "() {\n  local dir\n  for dir in $HOME/plug/*/; do\n    source $dir${dir:t}-load.zsh\n    seen+=($dir)\n  done\n}\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let plug = root.path().join("plug");
+    let bundle = bundle_text(root.path());
+    assert!(
+        bundle.contains(&format!("dir={}/one/\n", plug.display()))
+            && !bundle.contains("source $dir"),
+        "{bundle}"
+    );
+    assert_eq!(
+        same(root.path(), "print -rl -- $one $two $seen"),
+        format!(
+            "{0}/one/one-load.zsh\n{0}/two/two-load.zsh\n{0}/one/\n{0}/two/\n",
+            plug.display()
+        )
+    );
+}
+
 const LISTINGS: &str = r#"alias one='echo 1' two="it's"
 alias -g G='| cat'
 binding=$(bindkey '^I')
