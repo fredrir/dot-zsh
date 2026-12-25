@@ -83,7 +83,7 @@ impl Compiler {
         };
         self.progress.state.push_frame();
         let dead = std::mem::replace(&mut self.dead, true);
-        self.alias_exit_frame(|this| this.lists(script, &node.body.lists, true, edits, &body));
+        self.exit_frame(|this| this.lists(script, &node.body.lists, true, edits, &body));
         self.dead = dead;
         self.progress.state = saved;
         if edits.len() == before {
@@ -146,12 +146,10 @@ impl Compiler {
         let owned = lines.is_some();
         let (_, exits) = self.with_exit_traps(&body, |this| {
             this.without_loop_control(|this| {
-                this.alias_exit_frame(|this| {
-                    this.lists(script, &node.body.lists, owned, edits, &body)
-                })
+                this.exit_frame(|this| this.lists(script, &node.body.lists, owned, edits, &body))
             })
         });
-        self.join_alias_exits(exits);
+        self.join_exits(exits);
         if walk::sets_local_options(&node.body.lists) {
             self.progress.state.alias_table.option = option;
         }
@@ -202,12 +200,12 @@ impl Compiler {
         let option = self.progress.state.alias_table.option;
         let (_, exits) = self.with_exit_traps(&body, |this| {
             this.without_loop_control(|this| {
-                this.alias_exit_frame(|this| {
+                this.exit_frame(|this| {
                     this.lists(&script, lists, false, &mut Edits::default(), &body)
                 })
             })
         });
-        self.join_alias_exits(exits);
+        self.join_exits(exits);
         if walk::sets_local_options(lists) {
             self.progress.state.alias_table.option = option;
         }
@@ -230,9 +228,10 @@ impl Compiler {
                 continue;
             };
             let lists = &script.program.lists;
-            self.alias_exit_frame(|this| {
+            let (_, exits) = self.exit_frame(|this| {
                 this.lists(&script, lists, false, &mut Edits::default(), &inner)
             });
+            self.join_exits(exits);
         }
         result
     }

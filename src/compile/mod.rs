@@ -258,10 +258,10 @@ impl Compiler {
                 .set_zero(Some(path.display().to_string()))
         });
         let (ended, exits) = self.without_loop_control(|this| {
-            this.alias_exit_frame(|this| this.compile_lists(script, &mut edits, cx, !whole))
+            this.exit_frame(|this| this.compile_lists(script, &mut edits, cx, !whole))
         });
         self.ended_shell = ended && exits.is_empty();
-        self.join_alias_exits(exits);
+        self.join_exits(exits);
         if let Some(zero) = zero {
             self.progress.state.set_zero(zero);
         }

@@ -1784,8 +1784,12 @@ fn statements_after_a_return_on_its_line_do_not_run() {
             "e=$CONF/b; [[ -n $HOME ]] && return; e=$CONF/a\n",
         ),
         (
+            "parts/51-unsure.zsh",
+            "g=$CONF/b; [[ -d $PWD ]] && return; g=$CONF/a\n",
+        ),
+        (
             "parts/52-after.zsh",
-            "source $d/x.zsh\nfirst=$picked\nsource $e/x.zsh\n",
+            "source $d/x.zsh\nfirst=$picked\nsource $e/x.zsh\nsecond=$picked\nsource $g/x.zsh\n",
         ),
     ] {
         let path = root.path().join("zsh").join(name);
@@ -1794,8 +1798,21 @@ fn statements_after_a_return_on_its_line_do_not_run() {
     }
     let built = build(root.path(), &[]);
     assert!(built.success(), "{built:?}");
-    let report = same(root.path(), r#"print -r -- "$first $picked""#);
-    assert_eq!(report, "b b\n");
+    let report = same(root.path(), r#"print -r -- "$first $second $picked""#);
+    assert_eq!(report, "b b b\n");
+}
+
+#[test]
+fn a_return_the_build_cannot_decide_keeps_what_was_set_before_it() {
+    picks(&[
+        "f() { [[ -d $PWD ]] && { d=$CONF/b; return 0 }; d=$CONF/a }\nf",
+        "f() { d=$CONF/b; [[ -d $PWD ]] && return; d=$CONF/a }\nf",
+        "f() { d=$CONF/b; [[ -f $PWD ]] || return 1; d=$CONF/a }\nf",
+        "f() {\n  if [[ -d $PWD ]]; then\n    d=$CONF/b\n    return\n  fi\n  d=$CONF/a\n}\nf",
+        "f() { d=$CONF/b; for x in 1 2; do [[ -d $PWD ]] && return; done; d=$CONF/a }\nf",
+        "g() { [[ -d $PWD ]] && { REPLY=b; return 0 }; return 1 }\nf() { g && d=$CONF/$REPLY }\nf",
+        "() { d=$CONF/b; [[ -d $PWD ]] && return; d=$CONF/a }",
+    ]);
 }
 
 #[test]

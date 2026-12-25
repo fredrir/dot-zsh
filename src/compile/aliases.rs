@@ -14,6 +14,7 @@ use super::{Compiler, Cx, Origin, RAISE, STOPPED};
 use crate::diag::{Diagnostic, Undeferred, Unexpanded, Unknowable};
 use crate::eval::alias::{self, Kind, Left};
 use crate::eval::expand::{self, Env, Var};
+use crate::eval::state::State;
 use crate::exec::probe::{self, Expansion};
 use crate::syntax::edits::{Edit, Edits};
 use crate::syntax::known::Known;
@@ -321,19 +322,17 @@ impl Compiler {
         }
     }
 
-    pub(super) fn alias_exit_frame<R>(
-        &mut self,
-        run: impl FnOnce(&mut Self) -> R,
-    ) -> (R, Vec<alias::Table>) {
-        self.progress.alias_exits.push(Vec::new());
+    // what a function or file leaves behind is what any `return` in it left, or its end
+    pub(super) fn exit_frame<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> (R, Vec<State>) {
+        self.progress.exits.push(Vec::new());
         let result = run(self);
-        let exits = self.progress.alias_exits.pop().unwrap_or_default();
+        let exits = self.progress.exits.pop().unwrap_or_default();
         (result, exits)
     }
 
-    pub(super) fn join_alias_exits(&mut self, exits: Vec<alias::Table>) {
-        for table in exits {
-            self.progress.state.alias_table.merge(&table);
+    pub(super) fn join_exits(&mut self, exits: Vec<State>) {
+        for state in exits {
+            self.progress.state.merge(&state);
         }
     }
 
