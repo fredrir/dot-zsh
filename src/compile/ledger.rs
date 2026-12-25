@@ -1378,10 +1378,12 @@ fn alias_reads(text: &str) -> Vec<(Touch, Key)> {
         .collect()
 }
 
-// `=(list)` at the start of a word runs the list as any process substitution does
+// `=(list)` at the start of a word runs the list as any process substitution does; with more
+// behind it the build does not say where the list ends
 fn written_process(word: &Word) -> Option<std::result::Result<crate::syntax::Program, ()>> {
-    let list = word.text().strip_prefix("=(")?.strip_suffix(')')?;
-    Some(script::parse(list).map_err(drop))
+    let rest = word.text().strip_prefix("=(")?;
+    let list = rest.strip_suffix(')').ok_or(());
+    Some(list.and_then(|list| script::parse(list).map_err(drop)))
 }
 
 // `printf` reads the word for a number as arithmetic: a bare name is a parameter

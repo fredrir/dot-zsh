@@ -744,7 +744,7 @@ fn after_colon(after: &str) -> impl Iterator<Item = String> {
         .find_map(|mark| rest.strip_prefix(mark))
         .map(|array| name_of(array).to_string());
     let modified = |part: &&str| part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '&');
-    let counted = match array.is_some() || rest.starts_with(['-', '+', '=', '?', '#']) {
+    let counted = match array.is_some() || rest.starts_with(['-', '+', '=', '?', '#', ':']) {
         true => "",
         false => rest,
     };
