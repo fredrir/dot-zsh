@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::syntax::{Command, Cond, List, Logic, Program, Simple, Sublist};
+use crate::syntax::{Command, Cond, List, Logic, Part, Program, Simple, Sublist};
 
 use super::Compiler;
 use super::rules::{self, Helper};
@@ -196,8 +196,25 @@ impl Compiler {
             let name = expand::scalar(&script::word(name), self.env(decide))?;
             return Some(self.progress.state.command(&name)?.is_some());
         }
+        if let Some(number) = self.number(expr, decide) {
+            return Some(number);
+        }
         let (name, negated) = walk::command_test(expr)?;
         Some(self.progress.state.command(name)?.is_some() != negated)
+    }
+
+    // one `${...}` expansion whose value is a decimal number: no name to assign, no operator to apply
+    fn number(&self, expr: &str, decide: Decide) -> Option<bool> {
+        let word = script::word(expr);
+        let whole = matches!(word.parts()?.list.as_slice(), [Part::Param(param)] if param.braced);
+        if !whole || decide == Decide::Commands {
+            return None;
+        }
+        let value = expand::scalar(&word, self.env(decide))?;
+        let decimal = !value.starts_with('0')
+            && (1..=MAX_DIGITS).contains(&value.len())
+            && value.bytes().all(|byte| byte.is_ascii_digit());
+        (decimal || value == "0").then_some(decimal)
     }
 
     // the parameters zsh/parameter provides are set wherever the build's zsh loads it
@@ -239,6 +256,9 @@ impl Compiler {
 }
 
 const PARAMETER: &str = "zsh/parameter";
+
+// digits zsh reads as one integer, whatever its integer width
+const MAX_DIGITS: usize = 18;
 
 const PARAMETER_MODULE: &[&str] = &[
     "aliases",

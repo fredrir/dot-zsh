@@ -1587,6 +1587,36 @@ fn tests_of_modules_functions_and_chains_are_decided_where_the_build_knows_them(
 }
 
 #[test]
+fn values_the_build_computes_decide_the_tests_that_read_them() {
+    let otherwise = "then\n  d=$CONF/b\nelse\n  eval \"$NOPE\"\nfi";
+    known_after(&[
+        &format!("list=(a $CONF/b)\nif (( ${{list[(Ie)$CONF/b]}} )); {otherwise}"),
+        &format!("list=(a b)\nif (( ! ${{list[(I)$CONF/b]}} )); {otherwise}"),
+        &format!("n=0\nif (( ! ${{n}} )); {otherwise}"),
+        &format!("export out=\"$(probe --value)\"\nif [[ $out == 'folded value' ]]; {otherwise}"),
+        &format!("out=$(probe --value)\nif [[ $out == 'folded value' ]]; {otherwise}"),
+    ]);
+}
+
+#[test]
+fn values_zsh_may_compute_otherwise_are_left_to_it() {
+    let either = "then\n  d=$CONF/a\nelse\n  d=$CONF/b\nfi";
+    picks(&[
+        &format!(
+            "list=(x)\nsetopt ksh_arrays\nif (( ${{list[(Ie)x]}} )); {either}\nunsetopt ksh_arrays"
+        ),
+        &format!("list=('x*')\nif (( ! ${{list[(I)x*]}} )); {either}"),
+        &format!("list=(xy)\nlike='x*'\nif (( ! ${{list[(I)$like]}} )); {either}"),
+        &format!("n=00\nif (( ${{n}} )); {either}"),
+        &format!(
+            "out=\"$(probe --value)$(probe --value)\"\nif [[ $out == 'folded value' ]]; {either}"
+        ),
+        &format!("typeset -u out=\"$(probe --value)\"\nif [[ $out == 'folded value' ]]; {either}"),
+        &format!("typeset -u out='folded value'\nif [[ $out == 'folded value' ]]; {either}"),
+    ]);
+}
+
+#[test]
 fn a_value_arithmetic_reads_as_an_expression_assigns_what_it_names() {
     for case in [
         "e='n=1'\n(( $e ))",
@@ -1686,6 +1716,28 @@ fn code_after_which_the_build_knows_nothing_is_named_with_its_reason() {
             place.display()
         )
     );
+}
+
+const SEARCHED: &str = r#"if (( ! ${path[(Ie)$HOME/sbin]} )); then
+  export PATH="$HOME/sbin:$PATH"
+fi
+if (( ! ${path[(Ie)$HOME/sbin]} )); then
+  PATH="$HOME/missing:$PATH"
+fi
+"#;
+
+#[test]
+fn a_test_of_where_a_directory_is_on_the_search_path_keeps_the_path_known() {
+    let root = fixture();
+    fs::write(root.path().join("zsh/parts/35-path.zsh"), SEARCHED).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(!bundle.contains("\ncached_eval "), "{bundle}");
+    assert!(bundle.contains("tool_completion() {"), "{bundle}");
+    let report = same(root.path(), r#"print -r -- "$path[1] $(tool_completion)""#);
+    let sbin = root.path().join("sbin");
+    assert_eq!(report, format!("{} completed\n", sbin.display()));
 }
 
 #[test]

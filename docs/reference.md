@@ -266,7 +266,9 @@ What the build knows after code runs, for the decisions above:
 
 | Code | After it |
 | --- | --- |
-| Assignments, declarations, and builtins that set parameters (`read`, `print -v`, `getopts`, `zparseopts`, `zstyle -s`, ...) | Values the build computes; others unknown. Attributes count: `-U` arrays drop repeats, `-i`, `-l`, `-r` and the like leave later values unknown. |
+| Assignments, declarations, and builtins that set parameters (`read`, `print -v`, `getopts`, `zparseopts`, `zstyle -s`, ...) | Values the build computes; others unknown. A value that is all one `$(cmd)` or `"$(cmd)"` with `cmd` in `[fold].commands` is that command's output; in a declaration, only the quoted form. Attributes count: `-U` arrays drop repeats, `-i`, `-l`, `-r` and the like leave later values unknown. |
+| `${name[(i)word]}`, `${name[(I)word]}`, also with `e` | The index of the array element that is `word`, where `word` is text and scalar parameters. Left to zsh when `word` has quotes or other expansions, or anything zsh would match as a pattern. |
+| `(( ${...} ))` on one expansion; with `!`, `&&`, `\|\|` | Kept in the bundle. Only the arm that runs is followed when the expansion's value is a decimal number the build computes; both arms when it is not. |
 | Expansions that assign (`${name::=word}`, arithmetic, `=~` and `(#b)` matches) | What they assign is unknown. |
 | A parameter arithmetic reads (`(( $v ))`, `(( v ))`, `[[ $v -eq 1 ]]`) | When the build knows a value that assigns, what it assigns is unknown. A value it does not know is taken as a number. |
 | Pipelines, `&` jobs, coprocs, `( )` and `$( )` | Only the last stage of a pipeline changes the shell. |
@@ -291,7 +293,7 @@ Code the build cannot read: `eval` of text it cannot compute, a `source` of a pa
 | Folding | Commands run only while every exported parameter name is known. |
 | `[defer]` | Units that run before it stay in place. |
 
-The build warns once for each such statement: `<file>:<line>: <command>: <reason>; nothing known after it`. The reason names the parameters set outside the build that the unknown values come from, on every path that reaches the statement. Notes that follow only from it are not printed: units it keeps in place, and words after it that are not aliases the build knows.
+The build warns once for each such statement: `<file>:<line>: <command>: <reason>; nothing known after it`. The reason names the parameters set outside the build that the unknown values come from, on every path that reaches the statement.
 
 ## Runtime semantics
 
