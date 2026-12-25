@@ -46,6 +46,20 @@ impl Completions {
         text
     }
 
+    // the commands and the functions compinit sets from the script's file
+    pub(crate) fn binds(&self, script: &Script) -> Option<(Vec<String>, Vec<String>)> {
+        if !self.placed {
+            return None;
+        }
+        autoloadable(script)?;
+        let commands = script.text.lines().next()?.strip_prefix("#compdef ")?;
+        let functions = script.program.lists.iter().filter_map(defined).flatten();
+        Some((
+            commands.split_whitespace().map(str::to_string).collect(),
+            functions.collect(),
+        ))
+    }
+
     pub(crate) fn take(&mut self, script: &Script) -> Option<(PathBuf, Vec<(String, usize)>)> {
         if !self.placed {
             return None;

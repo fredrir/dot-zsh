@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use crate::syntax::{Command, List, Word};
 use glob::Pattern;
 
-use super::ledger::{self, ANY, COMPS, Names, Namespace, Touch, Unit};
+use super::ledger::{self, ANY, COMPS, Key, Names, Namespace, Touch, Unit};
+use super::rollback::Kept;
 use super::rules::{BUNDLED_DEFER, Helper, bundled_queue};
 use super::{Compiler, Cx, Mode};
 use crate::config;
@@ -82,6 +83,7 @@ impl Deferral {
 pub(super) struct Queued {
     path: PathBuf,
     token: String,
+    code: Option<usize>,
     original: String,
 }
 
@@ -99,7 +101,7 @@ impl Compiler {
         cx: &Cx,
         inline: impl FnOnce(&mut Self, &Cx) -> Option<String>,
     ) -> Option<String> {
-        if !(wanted && self.may_defer(cx)) {
+        if !(wanted && self.may_defer(cx) && self.selected(place, false)) {
             return inline(self, cx);
         }
         let (text, names) = self.collect_unit(cx, inline);
@@ -113,16 +115,104 @@ impl Compiler {
                     hazard(&program.lists).or_else(|| scope_hazard(&names, &program.lists));
                 (reason, calls_compinit(&program.lists))
             });
-        if let Some(reason) = reason {
-            self.kept_in_place(place, reason);
+        if let Some(reason) = reason.or_else(|| self.progress.ledger.spoiled.take()) {
+            self.refuse(place, false, reason, false);
             self.record_in_place(&names);
             return Some(text);
         }
-        let (head, tail) = self.wrapper(&text, compinit, place, names);
+        let (head, tail) = self.wrapper(&text, compinit, false, place, names);
         Some(format!("{head}{text}{tail}"))
     }
 
-    pub(super) fn queue_source(&mut self, args: &[Word], rewrite: bool, cx: &Cx) -> Option<String> {
+    // a unit an earlier pass kept in place is compiled as code no one selected
+    fn selected(&mut self, place: &Path, window: bool) -> bool {
+        let kept = self.sticky.in_place.get(&(place.to_path_buf(), window));
+        let Some(Kept { reason, settled }) = kept else {
+            return true;
+        };
+        if !settled {
+            self.kept_in_place(place, reason.clone());
+        }
+        false
+    }
+
+    // what was compiled as a unit differs from the same code compiled in place, so the target is compiled again
+    fn refuse(&mut self, place: &Path, window: bool, reason: Undeferred, settled: bool) {
+        let kept = Kept { reason, settled };
+        self.sticky
+            .in_place
+            .entry((place.to_path_buf(), window))
+            .or_insert(kept);
+        self.sticky.recompile = true;
+    }
+
+    // a queued unit leaves the status of queueing it, not of its last command
+    pub(super) fn status_read(&mut self, before: usize, next: Option<&List>) -> usize {
+        let units = self.progress.ledger.units.len();
+        if units == before || !next.is_some_and(walk::reads_status) {
+            return units;
+        }
+        let created: Vec<(PathBuf, bool)> = self.progress.ledger.units[before..]
+            .iter()
+            .map(|unit| (unit.place.clone(), unit.window))
+            .collect();
+        for (place, window) in created {
+            self.refuse(&place, window, Undeferred::StatusRead, false);
+        }
+        units
+    }
+
+    pub(super) fn units_refused(&mut self) -> bool {
+        let units = std::mem::take(&mut self.progress.ledger.units);
+        let kept = self.kept(&units);
+        for (index, unit) in units.iter().enumerate().filter(|(index, _)| kept[*index]) {
+            let mut others = kept.clone();
+            others[index] = false;
+            let conflicts = self.conflicts(&units, &others, unit);
+            let named = conflicts.iter().position(|reason| !unknown_names(reason));
+            if let Some(reason) = conflicts.get(named.unwrap_or(0)) {
+                self.refuse(&unit.place, unit.window, reason.clone(), true);
+            }
+        }
+        self.progress.ledger.units = units;
+        std::mem::take(&mut self.sticky.recompile)
+    }
+
+    pub(super) fn note_refused(&mut self) {
+        let settled: Vec<(PathBuf, Undeferred)> = self
+            .sticky
+            .in_place
+            .iter()
+            .filter(|(_, kept)| kept.settled)
+            .map(|((place, _), kept)| (place.clone(), kept.reason.clone()))
+            .collect();
+        for (place, reason) in settled {
+            self.kept_in_place(&place, reason);
+        }
+    }
+
+    fn kept(&self, units: &[Unit]) -> Vec<bool> {
+        let mut kept = vec![false; units.len()];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (index, unit) in units.iter().enumerate() {
+                if !kept[index] && !self.conflicts(units, &kept, unit).is_empty() {
+                    kept[index] = true;
+                    changed = true;
+                }
+            }
+        }
+        kept
+    }
+
+    pub(super) fn queue_source(
+        &mut self,
+        args: &[Word],
+        code: Option<usize>,
+        rewrite: bool,
+        cx: &Cx,
+    ) -> Option<String> {
         let [source, file] = args else {
             return None;
         };
@@ -145,6 +235,7 @@ impl Compiler {
         self.progress.queued.push(Queued {
             path,
             token: token.clone(),
+            code,
             original: format!("defer {} {}\n", source.text(), file.text()),
         });
         Some(token)
@@ -156,9 +247,10 @@ impl Compiler {
             .enumerate()
         {
             let bind = self.progress.origins.get(autosuggest::BIND).cloned();
-            let (compiled, _) = self.collect_unit(cx, |this, cx| {
+            let (compiled, names) = self.collect_unit(cx, |this, cx| {
                 this.inline_file(&queued.path, Mode::Function, true, cx)
             });
+            self.compiled_queued(queued.code, compiled.is_some().then_some(names));
             let binds = self
                 .progress
                 .origins
@@ -201,6 +293,7 @@ impl Compiler {
         &mut self,
         body: &str,
         compinit: bool,
+        window: bool,
         place: &Path,
         mut names: Names,
     ) -> (String, String) {
@@ -214,6 +307,7 @@ impl Compiler {
         let (fpath, unqueue, queue, completions) = if compinit {
             self.progress.ledger.compinit = Some(self.progress.ledger.units.len());
             names.defined.insert((Namespace::Var, COMPS.to_string()));
+            names.forget_read("fpath");
             let queue = QUEUE.replace("@DEFER@", defer);
             (FPATH, UNQUEUE, queue, self.progress.completions.place())
         } else {
@@ -227,10 +321,27 @@ impl Compiler {
             head: head.clone(),
             tail: tail.clone(),
             place: place.to_path_buf(),
+            window,
             names,
             after: self.progress.ledger.events.len(),
         });
         (completions + &head, tail)
+    }
+
+    // a completion script left to compinit is set where the compinit section runs
+    pub(super) fn bound_by_compinit(&mut self, script: &Script) -> bool {
+        let Some((commands, functions)) = self.progress.completions.binds(script) else {
+            return false;
+        };
+        let completions = commands
+            .into_iter()
+            .map(|command| (Namespace::Completion, command));
+        let functions = functions
+            .into_iter()
+            .map(|function| (Namespace::Function, function));
+        self.progress
+            .ledger
+            .bind_at_compinit(completions.chain(functions).collect())
     }
 
     fn kept_in_place(&mut self, place: &Path, reason: Undeferred) {
@@ -255,28 +366,30 @@ impl Compiler {
             |(touch, key)| match touch {
                 Touch::Queued(compinit) if !kept[*compinit] => None,
                 Touch::Queued(_) => Some((Touch::Define, key)),
+                Touch::Asked(compinit) if !kept[*compinit] => None,
+                Touch::Asked(_) => Some((Touch::Call, key)),
+                Touch::Undone | Touch::Code(_) => None,
                 touch => Some((*touch, key)),
             },
         );
+        let queued_before: Vec<(Touch, Key)> = self.progress.ledger.events[..unit.after]
+            .iter()
+            .filter_map(|(touch, _)| match touch {
+                Touch::Code(index) => Some(self.queued_touches(*index)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
         later_events
             .chain(later_units)
+            .chain(queued_before.iter().map(|(touch, key)| (*touch, key)))
             .filter_map(|(touch, key)| unit.names.conflict(touch, key))
             .collect()
     }
 
     pub(super) fn settle_deferral(&mut self, mut text: String) -> (String, usize) {
         let units = std::mem::take(&mut self.progress.ledger.units);
-        let mut kept = vec![false; units.len()];
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (index, unit) in units.iter().enumerate() {
-                if !kept[index] && !self.conflicts(&units, &kept, unit).is_empty() {
-                    kept[index] = true;
-                    changed = true;
-                }
-            }
-        }
+        let kept = self.kept(&units);
         for (unit, _) in units.iter().zip(&kept).filter(|(_, kept)| **kept) {
             let conflicts = self.conflicts(&units, &kept, unit);
             let named = conflicts.iter().position(|reason| !unknown_names(reason));
@@ -306,6 +419,7 @@ impl Compiler {
         if !self.inputs.deferral().compinit
             || origin.file_name().is_none_or(|name| name != "oh-my-zsh.sh")
             || !self.may_defer(cx)
+            || !self.selected(origin, true)
         {
             return None;
         }
@@ -345,12 +459,12 @@ impl Compiler {
                 .or_else(|| scope_hazard(&names, &program.lists)),
             Err(_) => Some(Undeferred::SectionUnparsed),
         };
-        if let Some(reason) = reason {
-            self.kept_in_place(origin, reason);
+        if let Some(reason) = reason.or_else(|| self.progress.ledger.spoiled.take()) {
+            self.refuse(origin, true, reason, false);
             self.record_in_place(&names);
             return;
         }
-        let (head, tail) = self.wrapper(&text, true, origin, names);
+        let (head, tail) = self.wrapper(&text, true, true, origin, names);
         edits.replace_bytes(bytes.start..bytes.start, head);
         edits.replace_bytes(bytes.end..bytes.end, tail);
     }

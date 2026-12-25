@@ -104,7 +104,12 @@ impl Compiler {
         let mut index = 0;
         let mut bodies: BTreeMap<usize, alias::Table> = BTreeMap::new();
         let mut parse = None;
+        let mut units = self.progress.ledger.units.len();
         for (position, segment) in segments.into_iter().enumerate() {
+            let start = segment
+                .as_ref()
+                .map_or(index, |segment| segment.lists.start);
+            units = self.status_read(units, lists.get(start));
             let in_section = section
                 .as_ref()
                 .filter(|section| section.segments.contains(&position));
@@ -126,9 +131,6 @@ impl Compiler {
             let unreached = ended.then(|| self.progress.effects());
             let dead = cx.in_dead_code();
             let cx = if unreached.is_some() { &dead } else { cx };
-            let start = segment
-                .as_ref()
-                .map_or(index, |segment| segment.lists.start);
             for (definition, _, lines) in single.iter().filter(|(_, call, _)| *call == start) {
                 let body = bodies.remove(definition);
                 let parse = body.as_ref().unwrap_or(cx.parse);
@@ -223,6 +225,10 @@ impl Compiler {
         cx: &Cx,
     ) -> (Option<String>, bool) {
         if list.background {
+            self.record_reads(std::slice::from_ref(&List {
+                background: false,
+                ..list.clone()
+            }));
             let text = lines.and_then(|lines| self.regenerated(script, list, lines, cx));
             return (text, false);
         }
@@ -233,14 +239,25 @@ impl Compiler {
             let text = text.or_else(|| open.then(|| self.guarded_tail(script, list, cx))?);
             return (text, ends);
         }
+        let stage = self.last_stage(&list.sublist.pipe);
         if list.sublist.coproc {
+            self.record_test(&stage.command);
             return (None, false);
         }
         if list.sublist.pipe.next.is_some() {
-            let stage = last_stage(&list.sublist.pipe);
             return self.command(script, &stage.command, None, edits, cx);
         }
         self.command(script, &list.sublist.pipe.command, lines, edits, cx)
+    }
+
+    // zsh runs every stage of a pipeline but the last in a subshell
+    pub(super) fn last_stage<'a>(&mut self, pipe: &'a Pipe) -> &'a Pipe {
+        let mut stage = pipe;
+        while let Some(next) = stage.next.as_deref() {
+            self.record_test(&stage.command);
+            stage = next;
+        }
+        stage
     }
 
     fn guarded_tail(&mut self, script: &Script, list: &List, cx: &Cx) -> Option<String> {
@@ -274,7 +291,10 @@ impl Compiler {
                 self.function(script, node, lines, edits, cx);
                 (None, false)
             }
-            Command::Subshell(_) => (None, false),
+            Command::Subshell(_) => {
+                self.record_test(cmd);
+                (None, false)
+            }
             Command::Case(node) => {
                 self.forget_node(cmd);
                 self.case(script, node, edits, cx);
@@ -322,13 +342,4 @@ pub(super) fn placeholder(text: String) -> String {
 pub(super) fn omitted(script: &Script, segment: &Segment) -> bool {
     let start = *segment.lines.start();
     start > 1 && script.lines(&(start - 1..=start - 1)).trim() == OMIT
-}
-
-// zsh runs every stage of a pipeline but the last in a subshell
-pub(super) fn last_stage(pipe: &Pipe) -> &Pipe {
-    let mut stage = pipe;
-    while let Some(next) = stage.next.as_deref() {
-        stage = next;
-    }
-    stage
 }

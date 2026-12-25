@@ -243,7 +243,10 @@ impl Compiler {
                 rules::helper(self, helper, args, rewrite)
             }
             Helper::OmzSource => rules::omz_source(self, args, rewrite, cx),
-            Helper::Defer => (self.queue_source(args, rewrite, cx), false),
+            Helper::Defer => {
+                let code = self.record_queued(args);
+                (self.queue_source(args, code, rewrite, cx), false)
+            }
             Helper::HasCmd => (None, false),
         }
     }
@@ -521,6 +524,7 @@ impl Compiler {
     fn declare(&mut self, command: Known, args: &[Word], reserved: bool) {
         let arguments = Arguments::read(args, &self.progress.state, true);
         if arguments.unknown {
+            self.record_assign(ANY, command == Known::Local);
             self.progress.state.forget_vars();
             if command != Known::Local {
                 self.progress.state.forget_functions();
@@ -539,12 +543,13 @@ impl Compiler {
             }
             return;
         }
+        let global = flags.contains('g') || command == Known::Export;
+        let local = command == Known::Local || (self.progress.state.in_function() && !global);
         if flags.contains('m') {
+            self.record_assign(ANY, local);
             self.progress.state.forget_vars();
             return;
         }
-        let global = flags.contains('g') || command == Known::Export;
-        let local = command == Known::Local || (self.progress.state.in_function() && !global);
         let array = flags.contains('a') || flags.contains('A');
         let attribute = attribute(command, &arguments);
         let exported = match command {
@@ -562,6 +567,7 @@ impl Compiler {
                 false => self.declared_argument(operand),
             };
             let Some(Declared { name, value }) = declared else {
+                self.record_assign(ANY, local);
                 self.progress.state.forget_vars();
                 continue;
             };
@@ -588,20 +594,23 @@ impl Compiler {
                     self.progress.state.set(name, empty.clone());
                 }
                 None if flags.contains('p') => {}
-                None => match self.progress.state.var(name) {
-                    Var::Unset => self.progress.state.set(name, empty.clone()),
-                    Var::Scalar(_) if array => {
-                        self.record_assign(name, local);
-                        self.progress.state.set(name, empty.clone());
+                None => {
+                    self.record_assign(name, local);
+                    match self.progress.state.var(name) {
+                        Var::Unset => self.progress.state.set(name, empty.clone()),
+                        Var::Scalar(_) if array => self.progress.state.set(name, empty.clone()),
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
             }
             if let Some(attribute) = attribute {
                 self.progress.state.mark(name, attribute);
             }
             if let Some(exported) = exported {
                 self.progress.state.export(name, exported);
+                if !local {
+                    self.record_export(name);
+                }
             }
         }
     }

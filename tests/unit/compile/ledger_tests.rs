@@ -18,7 +18,10 @@ fn body(text: &str) -> Names {
 fn commands_define_names_in_the_shell_tables() {
     assert_eq!(
         touches("alias", &["-g", "ll=ls -l", "la"]),
-        vec![define(Namespace::Alias, "ll")]
+        vec![
+            (Touch::Call, (Namespace::Var, "aliases[la]".into())),
+            define(Namespace::Alias, "ll")
+        ]
     );
     assert_eq!(
         touches("unalias", &["ga", "gc"]),
@@ -185,7 +188,10 @@ fn builtin_runs_the_command_it_names() {
     );
     assert_eq!(
         touches("command", &["alias", "ll=ls -l"]),
-        vec![(Touch::Call, (Namespace::Function, "command".into()))]
+        vec![
+            (Touch::Call, (Namespace::Var, "path".into())),
+            (Touch::Call, (Namespace::Exported, ANY.into()))
+        ]
     );
 }
 
@@ -259,7 +265,11 @@ fn what_a_callee_sets_in_its_callers_locals_stays_local() {
     }
     let run = |text: &str| {
         ledger
-            .running(&read_body(&parse(text).unwrap().lists, true), &|_, _| false)
+            .running(
+                &read_body(&parse(text).unwrap().lists, true),
+                Scope::Here,
+                &|_, _| false,
+            )
             .0
     };
     let reply = define(Namespace::Var, "REPLY");
@@ -316,7 +326,7 @@ fn assignments_to_table_entries_define_what_they_name() {
     ] {
         assert!(names.defined.contains(&(key.0, key.1.into())), "{key:?}");
     }
-    assert!(names.called.contains(&(Namespace::Var, COMPS.into())));
+    assert!(names.called.contains(&(Namespace::Var, NAMED.into())));
     let runtime = body("aliases[$name]=x\n_comps=()");
     assert!(runtime.defined.contains(&(Namespace::Alias, "*".into())));
     assert!(
@@ -438,7 +448,7 @@ fn functions_a_called_function_defines_are_known_to_later_calls() {
     let outer = read_body(&parse("inner() { REPLY=1 }\ninner").unwrap().lists, true);
     ledger.bodies.insert("outer".to_string(), outer);
     let call = read_body(&parse("outer").unwrap().lists, true);
-    let (touches, functions) = ledger.running(&call, &|_, _| false);
+    let (touches, functions) = ledger.running(&call, Scope::Here, &|_, _| false);
     assert!(touches.contains(&define(Namespace::Var, "REPLY")));
     assert!(functions.contains_key("inner"));
 }
@@ -634,9 +644,9 @@ fn a_call_to_a_function_the_build_has_not_read_may_change_anything() {
     let ledger = Ledger::default();
     let call = read_body(&parse("helper").unwrap().lists, true);
     let opaque = |name: &str, _: bool| name == "helper";
-    let (touches, _) = ledger.running(&call, &opaque);
+    let (touches, _) = ledger.running(&call, Scope::Here, &opaque);
     assert!(touches.contains(&define(Namespace::Var, ANY)));
-    let (touches, _) = ledger.running(&call, &|_, _| false);
+    let (touches, _) = ledger.running(&call, Scope::Here, &|_, _| false);
     assert!(!touches.contains(&define(Namespace::Var, ANY)));
 }
 

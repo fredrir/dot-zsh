@@ -204,6 +204,7 @@ pub(in crate::compile) fn cached_eval(
     };
     if rewrite
         && !cx.analysis
+        && compiler.bound_by_compinit(&script)
         && let Some((file, functions)) = compiler.progress.completions.take(&script)
     {
         for (function, line) in functions {

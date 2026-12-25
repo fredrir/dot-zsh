@@ -5,11 +5,13 @@ use std::rc::Rc;
 
 use crate::syntax::{Command, Function as Definition, List, Word};
 
+use super::ledger::OptionMark;
 use super::statements::omitted;
 use super::{Compiler, Cx, Mode};
 use crate::diag::{Redefinition, Unknowable};
 use crate::eval::alias;
-use crate::eval::expand::{self, Opaque};
+use crate::eval::expand::{self, Env, Opaque};
+use crate::eval::options::Opt;
 use crate::eval::state::Function;
 use crate::integrations::compinit;
 use crate::syntax::edits::Edits;
@@ -137,6 +139,7 @@ impl Compiler {
             origin: None,
             ..*cx
         };
+        let options = self.progress.ledger.option_mark();
         self.progress.state.push_frame();
         self.progress.state.set_zero(Some("(anon)".to_string()));
         let option = self.progress.state.alias_table.option;
@@ -151,6 +154,14 @@ impl Compiler {
         self.join_alias_exits(exits);
         if walk::sets_local_options(&node.body.lists) {
             self.progress.state.alias_table.option = option;
+        }
+        self.leave_function(&options);
+    }
+
+    // zsh puts every option back when a function returns with `local_options` set
+    fn leave_function(&mut self, options: &OptionMark) {
+        if self.progress.state.option(Opt::LocalOptions) == Some(true) {
+            self.progress.ledger.undo_options(options);
         }
         self.progress.state.pop_frame();
     }
@@ -184,6 +195,7 @@ impl Compiler {
             ..*cx
         };
         self.sticky.calls.push(name.to_string());
+        let options = self.progress.ledger.option_mark();
         self.progress.state.push_frame();
         self.progress.state.set_positional(values);
         self.progress.state.set_zero(Some(name.to_string()));
@@ -199,7 +211,7 @@ impl Compiler {
         if walk::sets_local_options(lists) {
             self.progress.state.alias_table.option = option;
         }
-        self.progress.state.pop_frame();
+        self.leave_function(&options);
         self.sticky.calls.pop();
     }
 

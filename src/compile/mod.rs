@@ -172,7 +172,9 @@ impl Compiler {
             let text = self
                 .compile(&script, &cx.in_file(&file), false)
                 .map(|text| self.compile_queued(text, &cx));
-            if text.is_err() || !self.overlay_regenerated() {
+            let again = text.is_ok() && (self.overlay_regenerated() | self.units_refused());
+            if !again {
+                self.note_refused();
                 return text.map_err(|reason| Error::Script {
                     path: path.to_path_buf(),
                     reason,

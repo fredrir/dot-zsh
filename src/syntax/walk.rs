@@ -491,6 +491,21 @@ pub(crate) fn local_option(arg: &str) -> bool {
     LOCAL_OPTIONS.contains(&option_name(arg).as_str())
 }
 
+// the code these statements run in subshells of their own: substitutions outside function bodies
+pub(crate) fn forked(lists: &[List]) -> Vec<&[List]> {
+    let mut out = Vec::new();
+    super::tree::words_outside_functions(lists, &mut |word| {
+        let expansions = word.expansions();
+        let substituted = expansions.substitutions.iter().map(|found| &found.body);
+        out.extend(
+            substituted
+                .chain(&expansions.processes)
+                .map(|program| program.lists.as_slice()),
+        );
+    });
+    out
+}
+
 pub(crate) fn any_word(lists: &[List], test: &dyn Fn(&str) -> bool) -> bool {
     let mut found = false;
     super::tree::all_words(lists, &mut |word| found |= test(word.text()));

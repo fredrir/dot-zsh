@@ -886,3 +886,342 @@ fn a_file_queued_with_defer_source_is_compiled_into_the_bundle() {
     );
     assert_eq!(bundle, run(&[("NO_BUNDLE", "1")]));
 }
+
+const LATE: &str = "late_var=1\nlate_list=(a b)\nexport LATE_ENV=1\nsetopt extended_glob\n";
+
+fn notes(root: &Path) -> String {
+    let built = build(root);
+    assert!(built.success(), "{built:?}");
+    built.stderr
+}
+
+#[test]
+fn later_code_that_reads_what_a_unit_sets_keeps_the_unit_in_place() {
+    for line in [
+        "[[ -n $late_var ]] && seen=1",
+        "if (( $+late_var )); then seen=1; fi",
+        "case $late_var in 1) seen=1 ;; esac",
+        "[[ -v late_var ]] && seen=1",
+        "(( late_var > 0 )) && seen=1",
+        "integer seen=late_var",
+        "seen=$#late_list",
+        "seen=$(print -r -- $late_var)",
+        "print -r -- $late_var | read seen",
+        "( [[ -n $late_var ]] ) && seen=1",
+        "(( $+functions[late_fn] )) && seen=1",
+        "seen=$functions[late_fn]",
+        "[[ $parameters[late_var] == scalar ]] && seen=1",
+        "whence late_fn >/dev/null && seen=1",
+        "seen=$(functions late_fn)",
+        "typeset -p late_var >/dev/null 2>&1 && seen=1",
+        "set | grep -q '^late_var' && seen=1",
+        "[[ -o extended_glob ]] && seen=1",
+        "seen=$options[extendedglob]",
+        "/usr/bin/printenv LATE_ENV >/dev/null && seen=1",
+        "seen=$(/usr/bin/printenv LATE_ENV)",
+    ] {
+        let root = fixture();
+        append(&root.path().join("zsh/late.zsh"), LATE);
+        append(&root.path().join("zsh/after.zsh"), &format!("{line}\n"));
+        let notes = notes(root.path());
+        assert!(notes.contains("zsh/late.zsh: "), "{line}: {notes}");
+        assert!(notes.contains("; not deferred"), "{line}: {notes}");
+    }
+}
+
+#[test]
+fn later_code_that_leaves_a_unit_alone_does_not_keep_it_in_place() {
+    for line in [
+        "0=${(%):-%x}",
+        "unset -f -m 'other_*'",
+        "named() { alias \"$1\"=\"$2\" }\nnamed zz 'print z'",
+        "scoped() { setopt local_options no_extended_glob; : }\nscoped",
+        "has() { (( $+functions[$1] )) }\nhas mark",
+        "(( $+functions[compdef] )) && compdef _after other-cmd",
+    ] {
+        let root = fixture();
+        let unit = LATE.replace("export LATE_ENV=1\n", "");
+        append(&root.path().join("zsh/late.zsh"), &unit);
+        append(&root.path().join("zsh/after.zsh"), &format!("{line}\n"));
+        let built = build(root.path());
+        assert!(built.success(), "{line}: {built:?}");
+        assert!(built.stdout.contains("4 deferred"), "{line}: {built:?}");
+    }
+}
+
+#[test]
+fn a_command_test_the_build_decides_reads_nothing_when_the_unit_runs() {
+    let root = fixture();
+    append(
+        &root.path().join("zsh/late.zsh"),
+        "if (( $+commands[tool] )); then\n  late_tool=1\nfi\n",
+    );
+    append(&root.path().join("zsh/after.zsh"), "path+=($HOME/none)\n");
+    let notes = notes(root.path());
+    assert!(!notes.contains("zsh/late.zsh"), "{notes}");
+    let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert!(!bundle.contains("commands[tool]"), "{bundle}");
+}
+
+const VARYING: &str = "if [[ -n $SOME_ENV ]]; then\n  alias lg='print a'\nelse\n  alias lg='print b'\nfi\nlate_alias_fn() { lg }\n";
+
+fn body(root: &Path, extra: &[(&str, &str)]) -> String {
+    let file = root.join("body");
+    let _ = fs::remove_file(&file);
+    let mut shell = Shell::spawn(root, &["-di"], extra);
+    shell.wait_until(prompt);
+    shell.type_keys("functions late_alias_fn >| $HOME/body\r");
+    let body = shell.wait_for_file(&file);
+    shell.type_keys("exit\r");
+    shell.finish();
+    body
+}
+
+#[test]
+fn a_unit_with_an_alias_the_build_cannot_expand_stays_in_place() {
+    let root = fixture();
+    append(&root.path().join("zsh/late.zsh"), VARYING);
+    let notes = notes(root.path());
+    assert!(
+        notes.contains("zsh/late.zsh: aliases: not known on every path; not deferred"),
+        "{notes}"
+    );
+    let bundle = body(root.path(), &[]);
+    assert!(bundle.contains("print b"), "{bundle}");
+    assert_eq!(bundle, body(root.path(), &[("NO_BUNDLE", "1")]));
+}
+
+#[test]
+fn a_unit_kept_in_place_is_compiled_as_code_no_one_selected() {
+    for (unit, reason) in [
+        ("late_var=1\n", "var late_var changed later"),
+        (VARYING, "aliases: not known on every path"),
+        ("typeset late_local=1\n", "declaration without -g"),
+    ] {
+        let selected = fixture();
+        let plain = fixture();
+        for root in [&selected, &plain] {
+            append(
+                &root.path().join("zsh/late.zsh"),
+                &format!("{VARYING}{unit}"),
+            );
+            append(
+                &root.path().join("zsh/after.zsh"),
+                "print -r -- $late_var > /dev/null\n",
+            );
+        }
+        let config = plain.path().join("config.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(&config, text.replace("\"zsh/late.zsh\", ", "")).unwrap();
+        let bundle = |root: &Path| {
+            let text = fs::read_to_string(root.join(".cache/build/zshrc.zsh")).unwrap();
+            let body: Vec<&str> = text.lines().skip(2).collect();
+            body.join("\n").replace(&root.display().to_string(), "~")
+        };
+        let kept = notes(selected.path());
+        assert!(kept.contains("zsh/late.zsh: "), "{reason}: {kept}");
+        assert!(kept.contains("; not deferred"), "{reason}: {kept}");
+        assert!(!notes(plain.path()).contains("zsh/late.zsh: "), "{reason}");
+        assert_eq!(bundle(selected.path()), bundle(plain.path()), "{reason}");
+        assert!(body(selected.path(), &[]).contains("print b"), "{reason}");
+    }
+}
+
+#[test]
+fn a_unit_whose_status_the_next_statement_reads_stays_in_place() {
+    let root = fixture();
+    append(&root.path().join("zsh/late.zsh"), "false\n");
+    let rc = root.path().join("zsh/rc.zsh");
+    let text = fs::read_to_string(&rc).unwrap().replace(
+        "source \"$CONF/late.zsh\"\n",
+        "source \"$CONF/late.zsh\"\nprint -r -- \"status=$?\" > $HOME/seen\n",
+    );
+    fs::write(&rc, text).unwrap();
+    let notes = notes(root.path());
+    assert!(
+        notes.contains("zsh/late.zsh: its status is read; not deferred"),
+        "{notes}"
+    );
+    let mut shell = Shell::spawn(root.path(), &["-di"], &[]);
+    shell.wait_until(prompt);
+    let seen = shell.wait_for_file(&root.path().join("seen"));
+    assert_eq!(seen, "status=1\n");
+}
+
+#[test]
+fn code_queued_before_a_unit_that_changes_what_the_unit_sets_keeps_the_unit_in_place() {
+    let queued_first = |code: &str| {
+        let root = fixture();
+        let rc = root.path().join("zsh/rc.zsh");
+        let text = fs::read_to_string(&rc).unwrap().replace(
+            "source \"$CONF/late.zsh\"\n",
+            &format!("defer {code}\nsource \"$CONF/late.zsh\"\n"),
+        );
+        fs::write(&rc, text).unwrap();
+        notes(root.path())
+    };
+    let changed = queued_first("'late_fn() { print queued }'");
+    assert!(
+        changed.contains("zsh/late.zsh: function late_fn changed later; not deferred"),
+        "{changed}"
+    );
+    let asked = queued_first("'(( $+functions[late_fn] )) && mark early'");
+    assert!(
+        asked.contains("zsh/late.zsh: function late_fn changed later; not deferred"),
+        "{asked}"
+    );
+    let unread = queued_first("\"$LATER_CODE\"");
+    assert!(unread.contains("zsh/late.zsh: "), "{unread}");
+    let apart = queued_first("'mark early'");
+    assert!(!apart.contains("zsh/late.zsh"), "{apart}");
+}
+
+#[test]
+fn completion_scripts_are_inlined_when_the_compinit_section_stays_in_place() {
+    let root = fixture();
+    executable(&root.path().join("bin/comptool"), COMPLETION);
+    fs::write(
+        root.path().join("zsh/late.zsh"),
+        "mark late\ncached_eval comptool-completion comptool --completions zsh\n",
+    )
+    .unwrap();
+    append(
+        &root.path().join("zsh/after.zsh"),
+        "typeset -g bound=$#_comps\n",
+    );
+    let stderr = notes(root.path());
+    let omz = root.path().join("omz/oh-my-zsh.sh");
+    assert!(
+        stderr.contains(&format!(
+            "dot-zsh: {}: var _comps changed later; not deferred\n",
+            omz.display()
+        )),
+        "{stderr}"
+    );
+    let completions = root.path().join(".cache/build/zshrc.completions");
+    assert!(!completions.join("_comptool").exists());
+    let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert!(!bundle.contains("zshrc.completions"), "{bundle}");
+    assert!(bundle.contains("_comptool()"), "{bundle}");
+    let run = |extra: &[(&str, &str)]| {
+        Shell::spawn(root.path(), &["-di", "-c", COMPLETED], extra).finish()
+    };
+    let expected = "comp=_comptool fpath=0\r\ncompleting\r\n";
+    let (bundled, sources) = (run(&[]), run(&[("NO_BUNDLE", "1")]));
+    assert!(bundled.contains(expected), "{bundled}");
+    assert!(sources.contains(expected), "{sources}");
+}
+
+const SCRIPT: &str = "cached_eval comptool-completion comptool --completions zsh\n";
+
+fn left_to_compinit(file: &str, text: &str) -> (tempfile::TempDir, bool, String) {
+    let root = fixture();
+    executable(&root.path().join("bin/comptool"), COMPLETION);
+    append(&root.path().join(file), text);
+    let stderr = notes(root.path());
+    let script = root.path().join(".cache/build/zshrc.completions/_comptool");
+    let placed = script.exists();
+    (root, placed, stderr)
+}
+
+fn bound(root: &Path, extra: &[(&str, &str)]) -> String {
+    let file = root.join("bound");
+    let _ = fs::remove_file(&file);
+    let mut shell = Shell::spawn(root, &["-di"], extra);
+    shell.wait_until(prompt);
+    shell.type_keys("print -r -- $_comps[comptool] >| $HOME/bound\r");
+    let bound = shell.wait_for_file(&file);
+    shell.type_keys("exit\r");
+    shell.finish();
+    bound
+}
+
+#[test]
+fn a_completion_script_is_inlined_when_code_since_the_compinit_section_touches_what_it_sets() {
+    for before in [
+        "_other() { : }\ncompdef _other comptool\n",
+        "mark \"bound=$_comps[comptool]\"\n",
+        "[[ -n $_comps[comptool] ]] && mark bound\n",
+        "mark \"bound=${#${(k)_comps}}\"\n",
+        "_comptool() { : }\n",
+        "(( $+functions[_comptool] )) && mark defined\n",
+    ] {
+        for file in ["zsh/late.zsh", "zsh/after.zsh"] {
+            let (_, placed, stderr) = left_to_compinit(file, &format!("{before}{SCRIPT}"));
+            assert!(!placed, "{file} {before} {stderr}");
+        }
+    }
+    for before in [
+        "_other() { : }\ncompdef _other othertool\n",
+        "mark \"bound=$_comps[othertool]\"\n",
+        "_othertool() { : }\n",
+    ] {
+        let (_, placed, stderr) = left_to_compinit("zsh/late.zsh", &format!("{before}{SCRIPT}"));
+        assert!(placed, "{before} {stderr}");
+    }
+    let (root, _, _) = left_to_compinit(
+        "zsh/after.zsh",
+        &format!("_other() {{ : }}\ncompdef _other comptool\n{SCRIPT}"),
+    );
+    assert_eq!(bound(root.path(), &[]), "_comptool\n");
+    assert_eq!(bound(root.path(), &[("NO_BUNDLE", "1")]), "_comptool\n");
+}
+
+#[test]
+fn a_completion_script_startup_uses_after_it_keeps_the_compinit_section_in_place() {
+    for after in [
+        "(( $+functions[_comptool] )) && mark defined\n",
+        "mark \"body=$functions[_comptool]\"\n",
+        "_comptool\n",
+        "_comptool() { : }\n",
+    ] {
+        let (root, placed, stderr) = left_to_compinit("zsh/after.zsh", &format!("{SCRIPT}{after}"));
+        let omz = root.path().join("omz/oh-my-zsh.sh");
+        assert!(!placed, "{after} {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "dot-zsh: {}: function _comptool changed later; not deferred\n",
+                omz.display()
+            )),
+            "{after} {stderr}"
+        );
+    }
+    let script = format!("{SCRIPT}cached_eval comptool2-completion comptool2 --completions zsh\n");
+    let root = fixture();
+    executable(&root.path().join("bin/comptool"), COMPLETION);
+    executable(
+        &root.path().join("bin/comptool2"),
+        &COMPLETION.replace("completing", "second"),
+    );
+    append(&root.path().join("zsh/late.zsh"), &script);
+    assert!(build(root.path()).success());
+    let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert!(bundle.contains("print -r -- second"), "{bundle}");
+    assert!(!bundle.contains("print -r -- completing"), "{bundle}");
+}
+
+#[test]
+fn a_file_oh_my_zsh_sources_is_deferred_when_files_names_it() {
+    let root = fixture();
+    let config = root.path().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap().replace(
+        "\"zsh/late.zsh\"",
+        "\"omz/plugins/beta/beta.plugin.zsh\", \"zsh/late.zsh\"",
+    );
+    fs::write(&config, text).unwrap();
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(built.stdout.contains("5 deferred"), "{built:?}");
+    let typed = root.path().join("typed");
+    let mut shell = Shell::spawn(root.path(), &["-di"], &[]);
+    shell.wait_until(prompt);
+    shell.type_keys(&format!("cp $HOME/order.log {}\r", typed.display()));
+    let order = shell.wait_for_file(&typed);
+    assert_eq!(
+        order.split_whitespace().collect::<Vec<_>>(),
+        [
+            "main", "locals", "after", "prompt", "compinit", "alpha", "beta", "tool", "late",
+            "queued"
+        ]
+    );
+}
