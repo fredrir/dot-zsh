@@ -1604,6 +1604,25 @@ fn tests_of_modules_functions_and_chains_are_decided_where_the_build_knows_them(
 }
 
 #[test]
+fn tests_of_what_zsh_sets_as_it_starts_are_decided_until_startup_changes_it() {
+    known_after(&[
+        "f() { d=$CONF/b; [ -n \"$ZSH_VERSION\" ] || { d=$CONF/a; return 1 } }\nf",
+        "f() { d=$CONF/b; [[ -n $ZSH_VERSION ]] || { d=$CONF/a; return 1 } }\nf",
+        "d=$CONF/b\n[[ -z \"${ZSH_NAME}\" ]] && d=$CONF/a",
+        "d=$CONF/b\n[[ \"$(emulate)\" = zsh ]] || d=$CONF/a",
+        "x=1\nd=$CONF/b\n[ -z \"$x\" ] && d=$CONF/a",
+    ]);
+    picks(&[
+        "ZSH_VERSION=\n[ -n \"$ZSH_VERSION\" ] || d=$CONF/b",
+        "unset ZSH_VERSION\n[[ -n $ZSH_VERSION ]] || d=$CONF/b",
+        "eval \"${NOPE:-ZSH_NAME=}\"\n[[ -n $ZSH_NAME ]] || d=$CONF/b",
+        "f() { local ZSH_VERSION; [[ -n $ZSH_VERSION ]] || d=$CONF/b }\nf",
+        "f() { emulate -L sh; [[ \"$(emulate)\" = zsh ]] || d=$CONF/b }\nf",
+        "x=\n[ -n $x ] && d=$CONF/b",
+    ]);
+}
+
+#[test]
 fn values_the_build_computes_decide_the_tests_that_read_them() {
     let otherwise = "then\n  d=$CONF/b\nelse\n  eval \"$NOPE\"\nfi";
     known_after(&[

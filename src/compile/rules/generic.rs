@@ -289,7 +289,7 @@ impl Compiler {
             })
     }
 
-    fn emulation_is_zsh(&self) -> bool {
+    pub(in crate::compile) fn emulation_is_zsh(&self) -> bool {
         !self.sticky.emulation_changed
             && self.progress.state.options.known()
             && !self.shadowed("emulate")

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::syntax::{Command, Cond, List, Logic, Part, Program, Simple, Sublist};
+use crate::syntax::{Command, Cond, List, Logic, Part, Program, Simple, Sublist, Word};
 
 use super::Compiler;
 use super::rules::{self, Helper};
@@ -63,6 +63,19 @@ impl Compiler {
                         let name = expand::arg(name, self.env(decide))?;
                         Some(self.progress.state.command(&name)?.is_some())
                     }
+                    [test, operator, operand, close]
+                        if test.text() == "["
+                            && close.text() == "]"
+                            && matches!(operator.text(), "-n" | "-z") =>
+                    {
+                        let words = expand::words(operand, self.env(decide));
+                        let value = words.and_then(|words| match words.as_slice() {
+                            [value] => Some(value.clone()),
+                            _ => None,
+                        });
+                        self.filled(value, quoted(operand.text()), decide)
+                            .map(|filled| filled == (operator.text() == "-n"))
+                    }
                     [test, left, operator, right, close]
                         if test.text() == "["
                             && close.text() == "]"
@@ -97,10 +110,14 @@ impl Compiler {
                 {
                     return Some(truth);
                 }
-                let value = expand::scalar(operand, env)?;
+                let value = expand::scalar(operand, env);
+                if let "-n" | "-z" = operator.text() {
+                    let read = operand.text();
+                    let filled = self.filled(value, quoted(read).or(Some(read)), decide)?;
+                    return Some(filled == (operator.text() == "-n"));
+                }
+                let value = value?;
                 match operator.text() {
-                    "-n" => Some(!value.is_empty()),
-                    "-z" => Some(value.is_empty()),
                     _ if decide == Decide::Commands || !value.starts_with('/') => None,
                     "-e" | "-a" => Some(Path::new(&value).exists()),
                     "-f" => Some(Path::new(&value).is_file()),
@@ -120,7 +137,7 @@ impl Compiler {
                 if let Some(truth) = self.caller_is(left.text(), name, decide) {
                     return Some(truth == (operator != "!="));
                 }
-                let left = expand::scalar(left, env)?;
+                let left = expand::scalar(left, env).or_else(|| self.emulation(left, decide))?;
                 let pattern = expand::pattern(right, env)?;
                 let options = glob::MatchOptions {
                     case_sensitive: true,
@@ -131,6 +148,26 @@ impl Compiler {
             }
             Cond::Regex(..) | Cond::Module(..) => None,
         }
+    }
+
+    // whether one word is a string with something in it: a value the build knows, or a parameter zsh itself sets when it starts
+    fn filled(&self, value: Option<String>, read: Option<&str>, decide: Decide) -> Option<bool> {
+        if let Some(value) = value {
+            return Some(!value.is_empty());
+        }
+        let read = read?;
+        let name = read
+            .strip_prefix("${")
+            .and_then(|rest| rest.strip_suffix('}'))
+            .or_else(|| read.strip_prefix('$'))?;
+        (decide == Decide::State && self.progress.state.set_by_shell(name)).then_some(true)
+    }
+
+    // `$(emulate)` names the emulation, which is zsh's own until startup code changes it
+    fn emulation(&self, word: &Word, decide: Decide) -> Option<String> {
+        let top = decide == Decide::State && !self.progress.state.in_function();
+        let asked = matches!(word.text(), "$(emulate)" | "\"$(emulate)\"");
+        (top && asked && self.emulation_is_zsh()).then(|| "zsh".to_string())
     }
 
     // at startup `$funcstack[1]` is a path, `(anon)`, `(eval)`, a bundle wrapper or a function a call runs
@@ -295,6 +332,11 @@ const PARAMETER_MODULE: &[&str] = &[
     "userdirs",
     "usergroups",
 ];
+
+fn quoted(text: &str) -> Option<&str> {
+    text.strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+}
 
 fn split_at_last_top_level<'a>(expr: &'a str, operator: &str) -> Option<(&'a str, &'a str)> {
     let mut depth = 0usize;

@@ -336,6 +336,13 @@ impl State {
         self.set(name, Var::Unknown);
     }
 
+    // zsh gives these a value as it starts, whatever the environment held
+    pub(crate) fn set_by_shell(&self, name: &str) -> bool {
+        matches!(name, "ZSH_VERSION" | "ZSH_NAME" | "ZSH_PATCHLEVEL")
+            && !self.forgotten
+            && !self.vars.contains_key(name)
+    }
+
     pub(crate) fn shape(&self, name: &str) -> Option<&str> {
         self.shapes.get(name).map(String::as_str)
     }
