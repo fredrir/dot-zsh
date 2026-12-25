@@ -297,6 +297,8 @@ pub enum Unknowable {
     Output,
     #[error("read otherwise with rc_quotes")]
     RcQuotes,
+    #[error("text zsh reads otherwise")]
+    ReadOtherwise,
     #[error("runs code at points it does not know")]
     Fires,
     #[error("runs code in an expansion")]

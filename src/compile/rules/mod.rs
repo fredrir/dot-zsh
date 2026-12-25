@@ -55,8 +55,12 @@ impl Compiler {
             Ok(_) => None,
             Err(reason @ (Declined::RcQuotes | Declined::ReadsOn | Declined::ReservedName)) => {
                 self.progress.rewind(mark);
+                let unknown = match reason {
+                    Declined::RcQuotes => Unknowable::RcQuotes,
+                    _ => Unknowable::ReadOtherwise,
+                };
                 self.left_to_runtime(inner.origin, reason);
-                self.lose("source", Unknowable::RcQuotes);
+                self.lose("source", unknown);
                 self.unknown_code();
                 None
             }
