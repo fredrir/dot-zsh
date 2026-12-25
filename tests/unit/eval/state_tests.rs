@@ -45,15 +45,15 @@ fn parameters_the_shell_sets_itself_are_not_unset() {
 fn path_and_its_array_stay_tied() {
     let mut state = state();
     state.prepend_path(&[PathBuf::from("/opt/bin"), PathBuf::from("/usr/bin")]);
-    assert_eq!(
-        state.var("path"),
-        Var::Array(vec!["/opt/bin".into(), "/usr/bin".into()])
-    );
+    assert_eq!(state.var("path"), Var::Unknown);
+    assert_eq!(state.var("PATH"), Var::Unknown);
     state.set("PATH", Var::Scalar("/x:/y".into()));
     assert_eq!(
         state.var("path"),
         Var::Array(vec!["/x".into(), "/y".into()])
     );
+    state.prepend_path(&[PathBuf::from("/opt/bin"), PathBuf::from("/y")]);
+    assert_eq!(state.var("PATH"), Var::Scalar("/opt/bin:/y:/x".into()));
 }
 
 #[test]
@@ -209,7 +209,10 @@ fn merged_one_by_one(mine: &State, other: &State) -> State {
         state.vars.insert(name, Var::Unknown);
     }
     if state.path != other.path {
-        state.path = None;
+        state.path = match (&state.path, &other.path) {
+            (Some(mine), Some(theirs)) => mine.join(theirs),
+            _ => None,
+        };
     }
     let union = |names: &mut Names, other: &Names| {
         names.names.extend(other.names.iter().cloned());

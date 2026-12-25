@@ -305,6 +305,22 @@ fn native_expansions_stand_for_the_command_they_replace() {
 }
 
 #[test]
+fn a_listing_made_in_the_shell_stands_for_its_substitution() {
+    assert!(rewritten(
+        "\tkey=${${:-\"$((_dot_zsh_listed(bindkey '^I')))\"}:+\"${_dot_zsh_listing-$(bindkey '^I')}\"}${_dot_zsh_listed_failed:+$( (( 0 )) )} ",
+        "\tkey=$(bindkey '^I') "
+    ));
+    assert!(rewritten(
+        "\ttypeset -g old=\"${${${${:-$((_dot_zsh_listed(builtin bindkey '^I')))}:+${_dot_zsh_listing-$( builtin bindkey '^I' )}}##* }:-none}\" all=\"${${:-$((_dot_zsh_listed(alias)))}:+${_dot_zsh_listing-$(alias)}}\" ",
+        "\ttypeset -g old=\"${${$( builtin bindkey '^I' )##* }:-none}\" all=\"$(alias)\" "
+    ));
+    assert!(!rewritten(
+        "\tkey=\"${${:-$((_dot_zsh_listed(bindkey '^I')))}:+${_dot_zsh_listing-$(bindkey '^J')}}\" ",
+        "\tkey=\"$(bindkey '^J')\" "
+    ));
+}
+
+#[test]
 fn a_backslash_the_build_puts_before_a_word_runs_the_same() {
     assert!(rewritten(
         "\t\\grep --color=auto x | \\ls -F -l",

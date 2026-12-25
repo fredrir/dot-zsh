@@ -2,12 +2,13 @@ use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::Path;
 
-use crate::syntax::{Command, List, Pipe, Simple};
+use crate::syntax::{Command, List, Pipe, Simple, Word};
 
 use super::branches::dropped_returns;
 use super::{Compiler, Cx};
 use crate::diag::Diagnostic;
 use crate::eval::alias;
+use crate::eval::options::Opt;
 use crate::integrations::compinit;
 use crate::syntax::edits::Edits;
 use crate::syntax::script::{Script, Segment};
@@ -242,7 +243,12 @@ impl Compiler {
         let dead = self.dead;
         self.dead |= cx.scope.dead;
         let watch = self.watch(list);
+        let scanned = self.progress.state.options.get(Opt::HashListAll);
         let result = self.watched(script, list, lines, edits, cx);
+        let scans = self.progress.state.options.get(Opt::HashListAll);
+        if scanned == Some(true) && scans == Some(false) {
+            self.table_shown();
+        }
         self.noticed(watch);
         self.place = place;
         self.dead = dead;
@@ -258,6 +264,10 @@ impl Compiler {
         cx: &Cx,
     ) -> (Option<String>, bool) {
         if list.background {
+            // `a && b &` runs `a` here and only `b` in the background
+            if let Some(front) = in_front(list) {
+                self.watched(script, &front, None, edits, cx);
+            }
             self.record_reads(std::slice::from_ref(&List {
                 background: false,
                 ..list.clone()
@@ -372,26 +382,59 @@ impl Compiler {
                 (None, false)
             }
             Command::Try(node) => {
-                let (ends, left) = self.without_loop_control(|this| {
+                let (ends, returned, stopped) = self.without_loop_control(|this| {
                     this.tried(|this| this.lists(script, &node.body.lists, false, edits, cx))
                 });
                 let ends = self.lists(script, &node.always.lists, false, edits, cx) || ends;
-                if left {
+                if returned {
                     self.leaves();
+                }
+                if stopped {
+                    self.may_stop();
                 }
                 (None, ends)
             }
-            Command::Redirected(inner, _) => {
+            Command::Redirected(inner, redirects) => {
+                let targets: Vec<&Word> = redirects.iter().map(|to| &to.target).collect();
+                self.targets_may_stop(&targets);
                 self.forget_node(cmd);
                 self.command(script, inner, None, edits, cx)
             }
+            Command::Time(Some(timed)) => {
+                let list = List {
+                    sublist: (**timed).clone(),
+                    line: cx.line,
+                    ..List::of(cmd.clone())
+                };
+                let lists = std::slice::from_ref(&list);
+                (None, self.lists(script, lists, false, edits, cx))
+            }
             other => {
                 let list = List::of(other.clone());
+                if let Command::Arith(expression) = other {
+                    self.arithmetic_may_stop(expression.text());
+                }
+                self.names_may_stop(std::slice::from_ref(&list));
                 self.forget(std::slice::from_ref(&list));
                 (None, false)
             }
         }
     }
+}
+
+// the chain a background list runs in the shell itself: all but its last pipeline
+fn in_front(list: &List) -> Option<List> {
+    list.sublist.next.as_ref()?;
+    let mut front = List {
+        background: false,
+        ..list.clone()
+    };
+    let mut node = &mut front.sublist;
+    while node.next.as_ref()?.1.next.is_some() {
+        node = &mut node.next.as_mut()?.1;
+    }
+    node.next = None;
+    Some(front)
 }
 
 const AFTER: [char; 4] = [';', ' ', '\t', '\n'];

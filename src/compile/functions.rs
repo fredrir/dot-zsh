@@ -17,7 +17,7 @@ use crate::integrations::compinit;
 use crate::syntax::edits::Edits;
 use crate::syntax::known::Known;
 use crate::syntax::scan::{self, ZeroForm};
-use crate::syntax::script::{Script, Segment};
+use crate::syntax::script::{self, Script, Segment};
 use crate::syntax::walk;
 
 const CALLS: usize = 8;
@@ -112,23 +112,22 @@ impl Compiler {
                 fingerprint: node.fingerprint(),
                 body: node.body.lists.as_slice().into(),
             };
-            let names: Vec<String> = node
-                .names
-                .iter()
-                .map(|name| name.text().to_string())
-                .collect();
+            let Some(names) = self.defined_names(node) else {
+                self.progress.state.forget_functions();
+                return;
+            };
             self.record_alias_body(&names, &node.body.lists);
-            for name in names {
-                self.record_function(&name, &node.body.lists);
-                self.progress.state.define_function(&name, function.clone());
+            for name in &names {
+                self.record_function(name, &node.body.lists);
+                self.progress.state.define_function(name, function.clone());
+                if let Some(signal) = name.strip_prefix("TRAP") {
+                    self.trap_function(name, signal, &node.body.lists, cx);
+                }
             }
             if !cx.analysis
                 && let Some(location) = cx.location()
             {
-                self.define(
-                    node.names.iter().map(|name| name.text().to_string()),
-                    &location,
-                );
+                self.define(names, &location);
             }
             return;
         }
@@ -137,6 +136,21 @@ impl Compiler {
         }
         let owned = lines.is_some() && !names_file(&node.body.lists);
         self.anonymous(script, node, owned, edits, cx);
+    }
+
+    // The names a definition gives its function: each as zsh reads the word,
+    // without its quotes and with what it expands to. None when the build
+    // cannot read one, and then any name may be the function.
+    fn defined_names(&self, node: &Definition) -> Option<Vec<String>> {
+        let state = &self.progress.state;
+        let read = |name: &Word| {
+            let text = name.text();
+            match text.contains(['$', '`', '\'', '"', '\\']) {
+                true => expand::arg(&script::word(text), state),
+                false => Some(text.to_string()),
+            }
+        };
+        node.names.iter().map(read).collect()
     }
 
     /// Runs the body of an anonymous function where it stands; `owned` lets its lines be rewritten.
@@ -153,9 +167,15 @@ impl Compiler {
             origin: None,
             ..*cx
         };
+        let arguments = node.arguments.iter().flatten();
+        let values = arguments
+            .map(|argument| expand::words(argument, &self.progress.state))
+            .collect::<Option<Vec<_>>>()
+            .map(|values| values.concat());
         let options = self.progress.ledger.option_mark();
         let stops = self.calling();
         self.progress.state.push_frame();
+        self.progress.state.set_positional(values);
         self.progress.state.set_zero(Some("(anon)".to_string()));
         let option = self.progress.state.alias_table.option;
         self.with_exit_traps(&body, |this| {

@@ -89,7 +89,11 @@ impl Inherited {
             .chain(state.exported().map(str::to_string))
             .collect();
         for name in names {
-            match state.var(&name) {
+            let value = match name.as_str() {
+                "PATH" => state.followed_path().map_or(Var::Unknown, Var::Scalar),
+                _ => state.var(&name),
+            };
+            match value {
                 Var::Scalar(value) => {
                     env.insert(name.into(), value.into());
                 }

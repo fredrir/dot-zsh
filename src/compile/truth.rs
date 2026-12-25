@@ -5,6 +5,7 @@ use crate::syntax::{Command, Cond, List, Logic, Operation, Part, Program, Simple
 use super::Compiler;
 use super::rules::{self, Helper};
 use crate::eval::expand::{self, Env, Opaque, Var};
+use crate::eval::options::Opt;
 use crate::exec::observe;
 use crate::exec::probe;
 use crate::syntax::known::Known;
@@ -42,12 +43,14 @@ impl Compiler {
         match cmd {
             Command::Cond(cond) => self.cond(cond, decide),
             Command::Arith(expr) => self.arithmetic_truth(expr.text(), decide),
+            // a load is known for what follows it and is never a test to cut: it has to run
             Command::Simple(simple)
                 if simple.assigns.is_empty()
                     && simple.redirects.iter().all(rules::discards_stderr)
                     && let Some(module) = zmodload_module(simple) =>
             {
-                self.sticky.modules.get(&module).copied()
+                let loads = self.sticky.modules.get(&module).copied();
+                loads.filter(|_| decide == Decide::State)
             }
             Command::Simple(simple) if simple.assigns.is_empty() && simple.redirects.is_empty() => {
                 let words = &simple.words;
@@ -62,7 +65,7 @@ impl Compiler {
                             && self.helper_matches(Helper::HasCmd) =>
                     {
                         let name = expand::arg(name, self.env(decide))?;
-                        Some(self.progress.state.listed(&name)?.is_some())
+                        self.is_command(&name, decide)
                     }
                     [test, operator, operand, close]
                         if test.text() == "["
@@ -219,6 +222,9 @@ impl Compiler {
 
     fn arithmetic_truth(&self, expr: &str, decide: Decide) -> Option<bool> {
         let expr = expr.trim();
+        if binds_looser(expr) {
+            return None;
+        }
         for operator in ["||", "&&"] {
             if let Some((left, right)) = split_at_last_top_level(expr, operator) {
                 let left = self.arithmetic_truth(left, decide);
@@ -257,13 +263,22 @@ impl Compiler {
         }
         if let Some(name) = command_test_expansion(expr) {
             let name = expand::scalar(&script::word(name), self.env(decide))?;
-            return Some(self.progress.state.listed(&name)?.is_some());
+            return self.is_command(&name, decide);
         }
         if let Some(number) = self.number(expr, decide) {
             return Some(number);
         }
         let (name, negated) = walk::command_test(expr)?;
-        Some(self.progress.state.listed(name)?.is_some() != negated)
+        Some(self.is_command(name, decide)? != negated)
+    }
+
+    // `$+commands[name]` is not a subscript with `ksh_arrays` on, and arithmetic refuses it
+    // and a test that is cut out no longer fills the table of commands
+    fn is_command(&self, name: &str, decide: Decide) -> Option<bool> {
+        let state = &self.progress.state;
+        let subscripts = state.options.get(Opt::KshArrays) == Some(false);
+        let cut = decide == Decide::Commands && self.sticky.table_shown;
+        state.lists(name).filter(|_| subscripts && !cut)
     }
 
     // one `${...}` expansion whose value is a decimal number: no name to assign, no operator to apply
@@ -361,6 +376,30 @@ const PARAMETER_MODULE: &[&str] = &[
     "usergroups",
 ];
 
+// An operator zsh applies after `||` and `&&`, outside every bracket: `,`,
+// `? :`, `^^` or an assignment. The expression is then not its parts at `||`
+// and `&&`, and the build does not decide it.
+fn binds_looser(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut depth = 0usize;
+    bytes.iter().enumerate().any(|(at, byte)| {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        let before = at.checked_sub(1).and_then(|at| bytes.get(at));
+        let after = bytes.get(at + 1);
+        depth == 0
+            && match byte {
+                b',' | b'?' | b':' => true,
+                b'^' => after == Some(&b'^'),
+                b'=' => !matches!(before, Some(b'=' | b'!' | b'<' | b'>')) && after != Some(&b'='),
+                _ => false,
+            }
+    })
+}
+
 fn split_at_last_top_level<'a>(expr: &'a str, operator: &str) -> Option<(&'a str, &'a str)> {
     let mut depth = 0usize;
     let mut found = None;
@@ -407,6 +446,11 @@ fn set_test(expr: &str) -> Option<&str> {
         .or_else(|| expr.strip_prefix("$+"))?;
     let plain = !name.is_empty() && name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric());
     plain.then_some(name)
+}
+
+/// Whether the command does something besides giving a status the build knows.
+pub(super) fn acts(command: &Command) -> bool {
+    matches!(command, Command::Simple(simple) if zmodload_module(simple).is_some())
 }
 
 fn zmodload_module(simple: &Simple) -> Option<String> {

@@ -135,8 +135,12 @@ fn substituted(compiler: &Compiler, inner: &str) -> Option<Vec<String>> {
 }
 
 fn output(compiler: &mut Compiler, argv: &[String]) -> Option<Script> {
+    let program = argv
+        .first()
+        .is_some_and(|name| !compiler.not_the_program(name));
     if !compiler.folder.applies(argv, &compiler.progress.state)
         || !compiler.progress.state.exports_known()
+        || !program
     {
         return None;
     }
@@ -225,7 +229,7 @@ fn native_substitute(
     original: &str,
 ) -> Option<(String, &'static str)> {
     let substitute = substitutes::substitute(argv)?;
-    if !compiler.progress.state.exports_known() {
+    if !compiler.progress.state.exports_known() || compiler.not_the_program(&argv[0]) {
         return None;
     }
     let build_path;
@@ -282,6 +286,15 @@ impl Compiler {
         path.to_str()
             .filter(|path| quote::is_plain_path(path) && !path.contains("//"))
             .map(str::to_string)
+    }
+
+    /// Whether zsh may run something other than the program on the search
+    /// path for a command of this name: a function, an alias, a builtin.
+    pub(in crate::compile) fn not_the_program(&self, name: &str) -> bool {
+        !name.contains('/')
+            && (SHELL_WORDS.split_whitespace().any(|word| word == name)
+                || self.shadowed(name)
+                || self.progress.state.opaque(name, false))
     }
 
     fn shadowed(&self, name: &str) -> bool {

@@ -385,6 +385,17 @@ impl Compiler {
         }
     }
 
+    /// Whether the statement is one zsh may have to read when it runs, for an
+    /// alias the build knows on some paths only. An edit of its text would keep
+    /// it from being left to zsh that way.
+    pub(super) fn read_at_runtime(&self, text: &str, cx: &Cx) -> bool {
+        !cx.scope.deferral_suspended
+            && lexer::words(text).is_some_and(|words| {
+                alias::plan(text, &words, cx.parse, &self.sticky.alias_seen)
+                    .is_err_and(|left| runtime_parse_fits(text, &left, cx))
+            })
+    }
+
     fn runtime_parse(&mut self, text: &str, range: Range<usize>, edits: &mut Edits) {
         let words: BTreeSet<String> = lexer::words(text)
             .unwrap_or_default()

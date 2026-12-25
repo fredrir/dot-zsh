@@ -53,10 +53,14 @@ impl Compiler {
                 Some(text)
             }
             Ok(_) => None,
-            Err(Declined::RcQuotes) => {
+            Err(reason @ (Declined::RcQuotes | Declined::ReadsOn | Declined::ReservedName)) => {
                 self.progress.rewind(mark);
-                self.left_to_runtime(inner.origin, Declined::RcQuotes);
-                self.lose("source", Unknowable::RcQuotes);
+                let unknown = match reason {
+                    Declined::RcQuotes => Unknowable::RcQuotes,
+                    _ => Unknowable::ReadOtherwise,
+                };
+                self.left_to_runtime(inner.origin, reason);
+                self.lose("source", unknown);
                 self.unknown_code();
                 None
             }

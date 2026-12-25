@@ -456,7 +456,7 @@ fn cached_eval_caches_only_complete_output_and_hides_its_locals() {
     assert!(ran.success() && ran.stderr.is_empty(), "{ran:?}");
     assert_eq!(
         ran.stdout,
-        "seen=unset,unset,2,tool\nok=0 ok\nseen=unset,unset,2,tool\nagain=0\nbad=0 0\ngone=0\nbad.zsh ok.zsh empty bad.zsh\n"
+        "seen=unset,unset,2,tool\nok=0 ok\nseen=unset,unset,2,tool\nagain=0\nbad=0 0\ngone=0\nok.zsh empty\n"
     );
 }
 
@@ -466,8 +466,7 @@ const SPY: &str =
 const RECORDED: &str = "#!/bin/sh\necho \"$1\" >> \"$SPY_LOG\"\ncase $1 in\n  ok) printf 'ok_fn() { print -r -- ok }\\n' ;;\n  fail) printf 'partial_fn() { :; }\\n'; exit 3 ;;\n  term) printf 'partial_fn() { :; }\\n'; kill -TERM $$ ;;\nesac\n";
 
 #[test]
-fn cached_eval_keeps_a_failure_until_the_command_is_newer_and_starts_no_process_it_can_do_without()
-{
+fn cached_eval_caches_no_failure_and_starts_no_process_it_can_do_without() {
     let home = tree_pairs(&[("helpers.zsh", HELPERS), ("bin/", ""), ("spy/", "")]);
     executable(&home.path().join("bin/tool"), RECORDED);
     for name in ["mkdir", "mv", "rm"] {
@@ -496,11 +495,11 @@ fn cached_eval_keeps_a_failure_until_the_command_is_newer_and_starts_no_process_
     assert!(ran.success() && ran.stderr.is_empty(), "{ran:?}");
     assert_eq!(
         ran.stdout,
-        "dir=0\nok=0 ok\nbad=0\nterm=0\npartial=0\nagain.zsh bad.zsh ok.zsh empty bad.zsh\n"
+        "dir=0\nok=0 ok\nbad=0\nterm=0\npartial=0\nagain.zsh ok.zsh empty\n"
     );
     assert_eq!(
         fs::read_to_string(log).unwrap(),
-        "mkdir\nok\nmv\nok\nmv\nfail\nmv\nterm\nrm\nterm\nrm\nfail\nmv\n"
+        "ok\nmkdir\nmv\nok\nmv\nfail\nfail\nterm\nterm\nfail\n"
     );
 }
 

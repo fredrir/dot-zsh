@@ -10,6 +10,7 @@ use glob::Pattern;
 
 use super::expand::{Env, Var};
 use super::options::{Opt, Options, Snapshot};
+use super::search::{Held, Search};
 use super::shared::Shared;
 use crate::exec::observe;
 use crate::syntax::List;
@@ -77,6 +78,15 @@ const SPECIAL: &[&str] = &[
     "widgets",
     "zsh_eval_context",
     "zsh_scheduled_events",
+];
+
+// lower-case names the environment holds by convention
+const ENVIRONMENT: &[&str] = &[
+    "all_proxy",
+    "ftp_proxy",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
 ];
 
 const TIED: &[(&str, &str)] = &[
@@ -217,7 +227,7 @@ pub(crate) struct State {
     attributes: Shared<BTreeMap<String, Attribute>>,
     pub options: Options,
     host: Shared<String>,
-    path: Option<Shared<Vec<PathBuf>>>,
+    path: Option<Search>,
     pub functions: Shared<BTreeMap<String, Function>>,
     opaque: Names,
     // the statement after which any name may be a function
@@ -251,7 +261,7 @@ impl State {
             options: Options::default(),
             ambient: ambient.into(),
             host: host.into(),
-            path: Some(path.into()),
+            path: Some(Search::started(path)),
             functions: Shared::default(),
             opaque: Names::default(),
             any_function_since: None,
@@ -284,7 +294,7 @@ impl State {
             None => self.exported.any = true,
         }
         if name == "PATH" || name == "path" {
-            self.path = searched(&value);
+            self.path = Search::whole(&value);
             return;
         }
         if let Some(partner) = partner(name) {
@@ -320,13 +330,19 @@ impl State {
         }
     }
 
+    pub(crate) fn readonly(&self, name: &str) -> bool {
+        self.attributes.get(name) == Some(&Attribute::Readonly)
+    }
+
     pub(crate) fn mark(&mut self, name: &str, attribute: Attribute) {
         let names = [Some(name), partner(name)];
         for name in names.into_iter().flatten() {
             let strongest = strongest(self.attributes.get(name).copied(), attribute);
             put(&mut self.attributes, name, strongest);
-            if attribute != Attribute::Readonly {
-                let current = self.var(name);
+            let current = self.var(name);
+            // no directory is found sooner or later for being listed once
+            let searched = matches!(name, "PATH" | "path") && attribute == Attribute::Unique;
+            if attribute != Attribute::Readonly && !(searched && current == Var::Unknown) {
                 let value = self.stored(name, current);
                 self.restore(name, value);
             }
@@ -337,7 +353,7 @@ impl State {
         forget_key(&mut self.snapshots, name);
         forget_key(&mut self.causes, name);
         match name {
-            "PATH" | "path" => self.path = searched(&value),
+            "PATH" | "path" => self.path = Search::whole(&value),
             _ => put(&mut self.vars, name, value),
         }
     }
@@ -490,14 +506,25 @@ impl State {
 
     pub(crate) fn prepend_path(&mut self, dirs: &[PathBuf]) {
         if let Some(path) = &mut self.path {
-            let mut next: Vec<PathBuf> = dirs.to_vec();
-            next.extend(path.iter().cloned());
-            let mut seen = BTreeSet::new();
-            next.retain(|dir| seen.insert(dir.clone()));
-            if **path != next {
-                *path = next.into();
-            }
+            path.prepend(dirs);
         }
+    }
+
+    /// The search path, for a value that names the one it replaces.
+    pub(crate) fn search(&self) -> Option<&Search> {
+        self.path.as_ref()
+    }
+
+    /// `PATH` as a command the build runs sees it, where the build knows one.
+    pub(crate) fn followed_path(&self) -> Option<String> {
+        self.path.as_ref()?.followed()
+    }
+
+    /// Takes the search path such a value makes; the parameter is assigned as `set` does it.
+    pub(crate) fn set_search(&mut self, name: &str, search: Search) {
+        let plain = matches!(self.attributes.get(name), None | Some(Attribute::Unique));
+        self.set(name, Var::Unknown);
+        self.path = plain.then_some(search);
     }
 
     #[allow(clippy::option_option)]
@@ -509,12 +536,13 @@ impl State {
             let path = PathBuf::from(name);
             return Some(is_executable(&path).then_some(path));
         }
-        let path = self.path.as_ref()?;
-        Some(
-            path.iter()
-                .map(|dir| dir.join(name))
-                .find(|candidate| is_executable(candidate)),
-        )
+        self.path.as_ref()?.first(|dir| {
+            let candidate = dir.join(name);
+            match is_executable(&candidate) {
+                true => Held::Answer(candidate),
+                false => Held::Nothing,
+            }
+        })
     }
 
     /// What zsh's command table holds for `name` once it has scanned the search
@@ -524,24 +552,48 @@ impl State {
     /// not know the search path or that zsh scans all of it.
     #[allow(clippy::option_option)]
     pub(crate) fn listed(&self, name: &str) -> Option<Option<String>> {
+        self.tabled(self.path.as_ref()?, name, |file| file)
+    }
+
+    /// Whether the table lists the name, also where the paths through the
+    /// code would each find it in another file.
+    pub(crate) fn lists(&self, name: &str) -> Option<bool> {
+        let found = self.tabled(self.path.as_ref()?, name, |_| ())?;
+        Some(found.is_some())
+    }
+
+    /// `listed` among the directories compiled code put ahead of what the
+    /// shell starts with: the file is the one whatever it starts with.
+    pub(crate) fn listed_ahead(&self, name: &str) -> Option<String> {
+        let ahead = self.path.as_ref()?.ahead();
+        self.tabled(&ahead, name, |file| file)?
+    }
+
+    #[allow(clippy::option_option)]
+    fn tabled<T: PartialEq>(
+        &self,
+        search: &Search,
+        name: &str,
+        answer: impl Fn(String) -> T,
+    ) -> Option<Option<T>> {
         let scans = self.options.get(Opt::HashListAll) == Some(true);
         if name.is_empty() || name.contains('/') || !scans {
             return None;
         }
-        for dir in self.path.as_ref()? {
-            let dir = dir.to_str()?;
-            if !dir.starts_with('/') {
-                continue;
-            }
+        search.first(|dir| {
+            let Some(dir) = dir.to_str().filter(|dir| dir.starts_with('/')) else {
+                return match dir.to_str() {
+                    Some(_) => Held::Nothing,
+                    None => Held::Unsure,
+                };
+            };
             let file = format!("{dir}/{name}");
-            if absent(Path::new(&file))? {
-                continue;
+            match absent(Path::new(&file)) {
+                Some(true) => Held::Nothing,
+                Some(false) if runs(dir, name, &file) => Held::Answer(answer(file)),
+                _ => Held::Unsure,
             }
-            let runs =
-                scanned(dir) && names(Path::new(dir), name) && is_executable(Path::new(&file));
-            return runs.then_some(Some(file));
-        }
-        Some(None)
+        })
     }
 
     pub(crate) fn push_frame(&mut self) {
@@ -634,7 +686,10 @@ impl State {
             self.merge_var(&name, other);
         }
         if self.path != other.path {
-            self.path = None;
+            self.path = match (&self.path, &other.path) {
+                (Some(mine), Some(theirs)) => mine.join(theirs),
+                _ => None,
+            };
         }
         self.exported.merge(&other.exported);
         self.merge_attributes(other);
@@ -737,17 +792,8 @@ impl State {
 impl Env for State {
     fn var(&self, name: &str) -> Var {
         if name == "PATH" || name == "path" {
-            return match &self.path {
-                Some(dirs) if name == "path" => Var::Array(
-                    dirs.iter()
-                        .map(|dir| dir.to_string_lossy().into_owned())
-                        .collect(),
-                ),
-                Some(dirs) => std::env::join_paths(dirs).map_or(Var::Unknown, |joined| {
-                    Var::Scalar(joined.to_string_lossy().into_owned())
-                }),
-                None => Var::Unknown,
-            };
+            let path = self.path.as_ref();
+            return path.map_or(Var::Unknown, |path| path.value(name));
         }
         if name.bytes().all(|byte| byte.is_ascii_digit()) {
             return self.positional(name);
@@ -769,7 +815,7 @@ impl Env for State {
         let shell_local = name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-        if shell_local && !SPECIAL.contains(&name) {
+        if shell_local && !SPECIAL.contains(&name) && !ENVIRONMENT.contains(&name) {
             Var::Unset
         } else {
             Var::Unknown
@@ -801,12 +847,8 @@ fn partner(name: &str) -> Option<&'static str> {
     }
 }
 
-fn searched(value: &Var) -> Option<Shared<Vec<PathBuf>>> {
-    match value {
-        Var::Scalar(value) => Some(search_path(OsStr::new(value)).into()),
-        Var::Array(values) => Some(values.iter().map(PathBuf::from).collect()),
-        _ => None,
-    }
+fn runs(dir: &str, name: &str, file: &str) -> bool {
+    scanned(dir) && names(Path::new(dir), name) && is_executable(Path::new(file))
 }
 
 pub(crate) fn search_path(value: &OsStr) -> Vec<PathBuf> {

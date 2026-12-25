@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::syntax::{Command, Flow, List, Program, Simple, Try};
 
 use super::ledger::{ANY, Namespace};
-use super::{Compiler, Cx, Mode, RESUME, block, rules};
+use super::{Compiler, Cx, Mode, RESUME, block, listings, rules};
 use crate::diag::Diagnostic;
 use crate::eval::alias;
 use crate::eval::expand;
@@ -124,10 +124,22 @@ impl Compiler {
             } else if let Some((replacement, helper)) =
                 rules::substitute(self, inner, original, place)
             {
+                // text standing for a substitution inside `${...}` would be read as a name there
+                let replacement = match (substitution.in_param, helper) {
+                    (true, None) => quote::held(&replacement),
+                    _ => replacement,
+                };
                 let range = substitution.range.clone();
                 candidates
                     .edits
                     .push((range, replacement, Kind::Native(helper)));
+            } else if let Some(replacement) =
+                listings::listed(layer.lists, layer.range.start, text, substitution)
+                    .filter(|_| !self.read_at_runtime(text, cx))
+            {
+                let range = substitution.range.clone();
+                let helper = Kind::Native(Some(listings::HELPER));
+                candidates.edits.push((range, replacement, helper));
             }
         }
         for (range, answer) in self.lookups.iter().filter(|_| place.current) {
@@ -296,8 +308,8 @@ impl Compiler {
             .map(|word| expand::words(word, &self.progress.state))
             .collect::<Option<Vec<_>>>()?
             .concat();
-        if !self.folder.applies(&argv, &self.progress.state) || !self.progress.state.exports_known()
-        {
+        let known = self.progress.state.exports_known() && !self.not_the_program(&argv[0]);
+        if !self.folder.applies(&argv, &self.progress.state) || !known {
             return None;
         }
         match self.folder.run(&argv, &self.progress.state) {
@@ -461,10 +473,9 @@ fn prompt_replacement(origin: &Path, zero: &ZeroRef) -> Option<String> {
     let origin = origin
         .to_str()
         .filter(|origin| quote::is_plain_path(origin))?;
-    Some(if zero.in_param {
-        format!("${{:-{origin}}}")
-    } else {
-        origin.to_string()
+    Some(match zero.in_param {
+        true => quote::held(origin),
+        false => origin.to_string(),
     })
 }
 

@@ -6,11 +6,13 @@ use crate::syntax::{For, List, Simple, Word};
 
 use super::effects::unknown_parameters;
 use super::ledger::Recorded;
+use super::rules::Helper;
 use super::{Compiler, Cx, rules};
 use crate::diag::Unknowable;
 use crate::eval::expand::{self, Var};
 use crate::eval::state::State;
 use crate::syntax::edits::Edits;
+use crate::syntax::known::Known;
 use crate::syntax::quote;
 use crate::syntax::script::{self, Script};
 use crate::syntax::walk;
@@ -70,13 +72,17 @@ impl Compiler {
         let effects = self.progress.effects();
         let began = self.progress.ledger.begin();
         let body = if never { body.in_dead_code() } else { body };
+        let reported = self.progress.diagnostics.unknown_after();
         let exits = self
             .written(|this| this.lists(script, &node.body.lists, lines.is_some(), edits, &body));
         if never {
             self.progress.undo_effects(effects);
         }
         match counted {
-            true => self.progress.state = end,
+            true => {
+                self.progress.diagnostics.forget_unknown_after(reported);
+                self.progress.state = end;
+            }
             false => {
                 self.join(&exits);
                 self.progress.state.merge(&end);
@@ -327,21 +333,53 @@ impl Compiler {
             return None;
         }
         let mark = self.progress.mark();
+        let (text, exits) = self.in_loop(true, |this| this.unrolled(var, values, &simples, cx));
+        // a `break` or `continue` a command reached needs the loop
+        if text.is_none() || !exits.breaks.is_empty() || !exits.continues.is_empty() {
+            self.progress.rewind(mark);
+            return None;
+        }
+        text
+    }
+
+    // whether the command runs no code but files it reads with `source`: the
+    // builtin, not a function of its name, or a helper the build recognizes
+    fn sources(&self, simple: &Simple) -> bool {
+        let words = walk::words(simple);
+        let Some(name) = walk::invoked(&words).first() else {
+            return false;
+        };
+        if let Some(helper) = Helper::parse(name) {
+            return helper.folds() && self.helper_matches(helper);
+        }
+        let function = self.callable(name).is_some() || self.progress.state.opaque(name, true);
+        walk::named(name) == Some(Known::Source) && !function
+    }
+
+    fn unrolled(
+        &mut self,
+        var: &str,
+        values: &[String],
+        simples: &[(&Simple, usize)],
+        cx: &Cx,
+    ) -> Option<String> {
         let mut text = String::new();
         for value in values {
             self.progress.state.set(var, Var::Scalar(value.clone()));
             text.push_str(&format!("{var}={}\n", quote::word(value)));
-            for (simple, line) in &simples {
+            for (simple, line) in simples {
                 let cx = &cx.at_line(*line);
+                let file = self.sources(simple);
                 let (replacement, ends) = self.simple(simple, true, cx);
-                let piece = match (ends, replacement) {
-                    (false, Some(piece)) => Some(piece),
-                    (false, None) => script::reprint(simple).map(|text| self.alias_piece(text, cx)),
-                    (true, _) => None,
-                };
-                let Some(piece) = piece else {
-                    self.progress.rewind(mark);
+                // code the build did not read may hold a `break` or `continue`;
+                // a file does not: zsh takes one there as outside every loop
+                if !(simple.words.is_empty() || file || self.progress.state.knows()) {
                     return None;
+                }
+                let piece = match (ends, replacement) {
+                    (false, Some(piece)) => piece,
+                    (false, None) => self.alias_piece(script::reprint(simple)?, cx),
+                    (true, _) => return None,
                 };
                 text.push_str(&piece);
                 if !piece.ends_with('\n') {

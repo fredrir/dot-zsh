@@ -110,6 +110,21 @@ impl Known {
         )
     }
 
+    /// A builtin that ends code or reads more of it: with a function of its
+    /// name defined, the function is what runs.
+    pub(crate) fn ends_or_reads(self) -> bool {
+        matches!(
+            self,
+            Self::Source
+                | Self::Eval
+                | Self::Exit
+                | Self::Return
+                | Self::Break
+                | Self::Continue
+                | Self::Emulate
+        )
+    }
+
     pub(crate) fn declares(self) -> bool {
         matches!(
             self,

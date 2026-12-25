@@ -182,6 +182,9 @@ pub(in crate::compile) fn cached_eval(
         return unfollowed(compiler);
     };
     let (name, command) = (&argv[0], &argv[1..]);
+    if compiler.not_the_program(&command[0]) {
+        return unfollowed(compiler);
+    }
     let state = &compiler.progress.state;
     let shadowed = !command[0].contains('/') && state.listed(&command[0]).flatten().is_none();
     match compiler.progress.state.command(&command[0]) {
