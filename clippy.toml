@@ -12,6 +12,8 @@ disallowed-methods = [
   { path = "std::fs::canonicalize", replacement = "crate::exec::observe::canonicalize" },
   { path = "std::fs::exists", replacement = "crate::exec::observe::exists" },
   { path = "std::fs::File::open", reason = "unrecorded; read through crate::exec::observe" },
+  { path = "std::fs::OpenOptions::open", reason = "unrecorded when it reads; read through crate::exec::observe" },
+  { path = "std::fs::copy", reason = "unrecorded; read through crate::exec::observe" },
   { path = "std::path::Path::exists", replacement = "crate::exec::observe::exists" },
   { path = "std::path::Path::try_exists", replacement = "crate::exec::observe::exists" },
   { path = "std::path::Path::is_file", replacement = "crate::exec::observe::is_file" },

@@ -31,6 +31,7 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+#[expect(clippy::disallowed_methods, reason = "opens a new file to write")]
 pub(crate) fn staging(path: &Path, suffix: &str) -> Result<NamedTempFile> {
     let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(Error::NoParent(path.to_path_buf()));
