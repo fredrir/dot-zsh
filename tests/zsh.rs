@@ -3306,6 +3306,34 @@ fn a_loop_of_cached_commands_is_written_out_until_code_the_build_cannot_read_has
 }
 
 #[test]
+fn a_loop_that_sources_through_what_may_be_a_function_is_not_unrolled() {
+    let root = fixture();
+    fs::create_dir_all(root.path().join("zsh/loop")).unwrap();
+    for name in ["one", "two"] {
+        let file = root.path().join(format!("zsh/loop/{name}.zsh"));
+        fs::write(file, format!("looped+=({name})\n")).unwrap();
+    }
+    fs::write(
+        root.path().join("zsh/parts/50-loop.zsh"),
+        "leave() { break }\n[[ -n $UNKNOWN ]] && source() { \"$UNKNOWN\"; builtin source \"$@\" }\nfor file in $CONF/loop/one.zsh $CONF/loop/two.zsh; do\n  source $file\ndone\nafter_loop=1\n",
+    )
+    .unwrap();
+    assert!(build(root.path(), &[]).success());
+    assert!(bundle_text(root.path()).contains("\nfor file in $CONF/loop/one.zsh"));
+    let report = r#"print -r -- "looped=$looped after=${after_loop-unset}""#;
+    for (unknown, looped) in [("", "one two"), ("leave", "")] {
+        let sources = shell(root.path(), false, report, &[("UNKNOWN", unknown)]);
+        let bundle = shell(root.path(), true, report, &[("UNKNOWN", unknown)]);
+        assert_eq!(
+            sources.stdout,
+            format!("looped={looped} after=1\n"),
+            "{sources:?}"
+        );
+        assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+    }
+}
+
+#[test]
 fn a_loop_whose_body_leaves_it_by_a_word_it_computes_is_not_unrolled() {
     let root = fixture();
     fs::create_dir_all(root.path().join("zsh/loop")).unwrap();

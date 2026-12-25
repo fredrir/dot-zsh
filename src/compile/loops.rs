@@ -352,8 +352,7 @@ impl Compiler {
         if let Some(helper) = Helper::parse(name) {
             return helper.folds() && self.helper_matches(helper);
         }
-        let function = self.callable(name).is_some() || self.progress.state.opaque(name, true);
-        walk::named(name) == Some(Known::Source) && !function
+        walk::named(name) == Some(Known::Source) && !self.progress.state.met_function(name)
     }
 
     fn unrolled(
