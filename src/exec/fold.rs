@@ -15,7 +15,7 @@ const FORM: &str = "output-form";
 pub(crate) struct Folder {
     allowed: Vec<Vec<String>>,
     timeout: Duration,
-    runs: BTreeMap<(Vec<String>, Vars), Outcome>,
+    runs: BTreeMap<(Vec<String>, Vars), (Outcome, bool)>,
     pub inherited: Inherited,
     pub cache: Cache,
 }
@@ -92,11 +92,12 @@ impl Folder {
     fn output(&mut self, argv: &[String], state: &State, keep: bool) -> Result<Outcome> {
         let env = self.inherited.command(state);
         let run = (argv.to_vec(), env);
-        if let Some(previous) = self.runs.get(&run) {
+        let ran = self.runs.get(&run).filter(|(_, kept)| *kept || !keep);
+        if let Some((previous, _)) = ran {
             return Ok(previous.clone());
         }
         let result = self.execute(argv, state, &run.1, keep)?;
-        self.runs.insert(run, result.clone());
+        self.runs.insert(run, (result.clone(), keep));
         Ok(result)
     }
 
@@ -118,3 +119,7 @@ impl Folder {
             .get_or_run(key, || cache::run(argv, &program, env, timeout))
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/exec/fold_tests.rs"]
+mod tests;

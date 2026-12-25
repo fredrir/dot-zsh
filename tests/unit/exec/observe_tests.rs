@@ -248,6 +248,8 @@ fn the_clock_and_a_command_run_outside_the_cache_make_the_record_volatile() {
         record(|| process::output(&mut Command::new("true"), Duration::from_secs(5)));
     assert!(ran.unwrap().status.success());
     assert!(command.volatile);
+    let (ran, untimed) = record(|| process::output(&mut Command::new("true"), Duration::ZERO));
+    assert!(ran.is_err() && untimed.volatile);
     let ((), marked) = record(volatile);
     assert!(marked.volatile);
 }

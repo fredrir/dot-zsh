@@ -33,10 +33,10 @@ pub(crate) struct Captured {
 }
 
 pub(crate) fn output(command: &mut Command, timeout: Duration) -> io::Result<Captured> {
+    observe::volatile();
     if timeout.is_zero() {
         return Err(io::Error::new(ErrorKind::TimedOut, "command timed out"));
     }
-    observe::volatile();
     let started = Instant::now();
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut group = Group::spawn(command)?;
