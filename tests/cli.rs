@@ -534,6 +534,26 @@ fn cached_eval_output_the_build_cannot_hold_runs_like_the_sources() {
     assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
 }
 
+#[test]
+fn cached_eval_of_a_command_a_function_shadows_runs_like_the_sources() {
+    let rc = SHIPPED_RC.replace(
+        "has_cmd tool &&",
+        "tool() { print -r -- 'tool_fn() { print -r -- wrapped }' }\nhas_cmd tool &&",
+    );
+    let home = tree_pairs(&[
+        (".zshrc", rc.as_str()),
+        (".zshenv", "export XDG_CACHE_HOME=$HOME/.cache\n"),
+        ("bin/", ""),
+    ]);
+    executable(&home.path().join("bin/tool"), TOOL);
+    assert!(dot_zsh(home.path()).run().success());
+    let report = "print -r -- $(tool_fn)";
+    let sources = startup(home.path(), report, true);
+    assert_eq!(sources.stdout, "wrapped\n", "{sources:?}");
+    let bundle = startup(home.path(), report, false);
+    assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+}
+
 const PORTABLE_RC: &str = "# dot-zsh: omit
 if [[ -z $DOT_ZSH_SKIP && -r ${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/zshrc.zsh ]]; then
   source ${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/zshrc.zsh
