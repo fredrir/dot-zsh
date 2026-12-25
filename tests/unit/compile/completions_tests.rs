@@ -69,6 +69,8 @@ fn anything_else_is_not() {
         CLAP.replace("then\n    _tool \"$@\"", "then\n    _other \"$@\""),
         CLAP.replace("[ \"$funcstack[1]\" = \"_tool\" ]", "[[ -n $x ]]"),
         COBRA.replace("compdef _other other", "zstyle ':completion:*' menu yes"),
+        COBRA.replace("compdef _other other\n", ""),
+        CLAP.replace("else\n    compdef _tool tool\n", ""),
         COBRA
             .replace("#compdef other", "#compdef ../other")
             .replace("compdef _other other", ":"),
