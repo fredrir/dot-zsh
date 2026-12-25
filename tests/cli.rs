@@ -460,6 +460,38 @@ fn cached_eval_caches_only_complete_output_and_hides_its_locals() {
     );
 }
 
+const SPY: &str =
+    "#!/bin/sh\necho \"${0##*/}\" >> \"$SPY_LOG\"\nPATH=/usr/bin:/bin exec \"${0##*/}\" \"$@\"\n";
+
+#[test]
+fn cached_eval_runs_only_a_file_and_no_process_it_can_do_without() {
+    let home = tree_pairs(&[("helpers.zsh", HELPERS), ("bin/", ""), ("spy/", "")]);
+    executable(&home.path().join("bin/tool"), CACHED);
+    for name in ["mkdir", "mv", "rm"] {
+        executable(&home.path().join("spy").join(name), SPY);
+    }
+    let script = "source ~/helpers.zsh\n\
+        cached_eval dir ~/bin; print -r -- dir=$?\n\
+        cached_eval ok tool ok >/dev/null; cached_eval again tool ok >/dev/null\n\
+        cached_eval ok tool ok >/dev/null; print -r -- ok=$? $(ok_fn)\n\
+        cached_eval bad tool fail; print -r -- bad=$?\n\
+        print -rl -- ~/.cache/dot-zsh/eval/*(N:t)";
+    let (bin, spy) = (home.path().join("bin"), home.path().join("spy"));
+    let log = home.path().join("spy.log");
+    let ran = Bin::new("zsh")
+        .args(["-fc", script])
+        .home(home.path())
+        .env(
+            "PATH",
+            format!("{}:{}:/usr/bin:/bin", spy.display(), bin.display()),
+        )
+        .env("SPY_LOG", &log)
+        .run();
+    assert!(ran.success() && ran.stderr.is_empty(), "{ran:?}");
+    assert_eq!(ran.stdout, "dir=0\nok=0 ok\nbad=0\nagain.zsh\nok.zsh\n");
+    assert_eq!(fs::read_to_string(log).unwrap(), "mkdir\nmv\nmv\nrm\n");
+}
+
 const PORTABLE_RC: &str = "# dot-zsh: omit
 if [[ -z $DOT_ZSH_SKIP && -r ${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/zshrc.zsh ]]; then
   source ${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/zshrc.zsh
