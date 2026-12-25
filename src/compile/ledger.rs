@@ -85,6 +85,7 @@ pub(super) enum Touch {
     Call,
     Queued(usize),
     Asked(usize),
+    Code(usize),
     Undone,
     Ends,
 }
@@ -189,6 +190,15 @@ pub(super) struct Ledger {
     snapshots: BTreeMap<String, OptionMark>,
     pub compinit: Option<usize>,
     pub spoiled: Option<Undeferred>,
+    code: Vec<Code>,
+}
+
+// code the startup files queue with `defer`, which runs once startup is over
+#[derive(Debug)]
+enum Code {
+    Unread,
+    Read(Body),
+    Compiled(Names),
 }
 
 pub(super) struct Mark {
@@ -465,6 +475,45 @@ impl Compiler {
             std::mem::replace(&mut self.progress.ledger.collecting, outer).unwrap_or_default();
         self.progress.ledger.collected += 1;
         (result, names)
+    }
+
+    // a unit queued after this code runs after it, where the sources run the unit first
+    pub(super) fn record_queued(&mut self, args: &[Word]) -> Option<usize> {
+        if self.progress.ledger.collecting.is_some() {
+            return None;
+        }
+        let state = &self.progress.state;
+        let values: Option<Vec<String>> = args.iter().map(|arg| expand::arg(arg, state)).collect();
+        let program = values.and_then(|values| script::parse(&values.join(" ")).ok());
+        let code = program.map_or(Code::Unread, |program| {
+            Code::Read(read_body(&program.lists, false))
+        });
+        let ledger = &mut self.progress.ledger;
+        ledger.code.push(code);
+        let index = ledger.code.len() - 1;
+        ledger
+            .events
+            .push((Touch::Code(index), (Namespace::Var, ANY.to_string())));
+        Some(index)
+    }
+
+    pub(super) fn compiled_queued(&mut self, code: Option<usize>, names: Option<Names>) {
+        if let Some(code) = code.and_then(|index| self.progress.ledger.code.get_mut(index)) {
+            *code = names.map_or(Code::Unread, Code::Compiled);
+        }
+    }
+
+    pub(super) fn queued_touches(&self, index: usize) -> Vec<(Touch, Key)> {
+        let state = &self.progress.state;
+        let opaque = |name: &str, read: bool| state.opaque(name, read);
+        match self.progress.ledger.code.get(index) {
+            None | Some(Code::Unread) => unknown(),
+            Some(Code::Read(body)) => self.progress.ledger.running(body, Scope::Called, &opaque).0,
+            Some(Code::Compiled(names)) => names
+                .touches()
+                .map(|(touch, key)| (touch, key.clone()))
+                .collect(),
+        }
     }
 
     pub(super) fn record_in_place(&mut self, names: &Names) {

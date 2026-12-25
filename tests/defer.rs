@@ -1026,3 +1026,47 @@ fn a_unit_kept_in_place_is_compiled_as_code_no_one_selected() {
         assert!(body(selected.path(), &[]).contains("print b"), "{reason}");
     }
 }
+
+#[test]
+fn a_unit_whose_status_the_next_statement_reads_stays_in_place() {
+    let root = fixture();
+    append(&root.path().join("zsh/late.zsh"), "false\n");
+    let rc = root.path().join("zsh/rc.zsh");
+    let text = fs::read_to_string(&rc).unwrap().replace(
+        "source \"$CONF/late.zsh\"\n",
+        "source \"$CONF/late.zsh\"\nprint -r -- \"status=$?\" > $HOME/seen\n",
+    );
+    fs::write(&rc, text).unwrap();
+    let notes = notes(root.path());
+    assert!(
+        notes.contains("zsh/late.zsh: its status is read; not deferred"),
+        "{notes}"
+    );
+    let mut shell = Shell::spawn(root.path(), &["-di"], &[]);
+    shell.wait_until(prompt);
+    let seen = shell.wait_for_file(&root.path().join("seen"));
+    assert_eq!(seen, "status=1\n");
+}
+
+#[test]
+fn code_queued_before_a_unit_that_changes_what_the_unit_sets_keeps_the_unit_in_place() {
+    let queued_first = |code: &str| {
+        let root = fixture();
+        let rc = root.path().join("zsh/rc.zsh");
+        let text = fs::read_to_string(&rc).unwrap().replace(
+            "source \"$CONF/late.zsh\"\n",
+            &format!("defer {code}\nsource \"$CONF/late.zsh\"\n"),
+        );
+        fs::write(&rc, text).unwrap();
+        notes(root.path())
+    };
+    let changed = queued_first("'late_fn() { print queued }'");
+    assert!(
+        changed.contains("zsh/late.zsh: function late_fn changed later; not deferred"),
+        "{changed}"
+    );
+    let unread = queued_first("\"$LATER_CODE\"");
+    assert!(unread.contains("zsh/late.zsh: "), "{unread}");
+    let apart = queued_first("'mark early'");
+    assert!(!apart.contains("zsh/late.zsh"), "{apart}");
+}

@@ -203,7 +203,10 @@ impl Compiler {
                 rules::helper(self, helper, args, rewrite)
             }
             Helper::OmzSource => rules::omz_source(self, args, rewrite, cx),
-            Helper::Defer => (self.queue_source(args, rewrite, cx), false),
+            Helper::Defer => {
+                let code = self.record_queued(args);
+                (self.queue_source(args, code, rewrite, cx), false)
+            }
             Helper::HasCmd => (None, false),
         }
     }

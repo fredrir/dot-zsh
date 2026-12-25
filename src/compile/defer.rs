@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::syntax::{Command, List, Word};
 use glob::Pattern;
 
-use super::ledger::{self, ANY, COMPS, Names, Namespace, Touch, Unit};
+use super::ledger::{self, ANY, COMPS, Key, Names, Namespace, Touch, Unit};
 use super::rollback::Kept;
 use super::rules::{BUNDLED_DEFER, Helper, bundled_queue};
 use super::{Compiler, Cx, Mode};
@@ -83,6 +83,7 @@ impl Deferral {
 pub(super) struct Queued {
     path: PathBuf,
     token: String,
+    code: Option<usize>,
     original: String,
 }
 
@@ -145,6 +146,20 @@ impl Compiler {
         self.sticky.recompile = true;
     }
 
+    // a queued unit leaves the status of queueing it, not of its last command
+    pub(super) fn status_read(&mut self, before: usize, next: Option<&List>) {
+        if self.progress.ledger.units.len() == before || !next.is_some_and(walk::reads_status) {
+            return;
+        }
+        let created: Vec<(PathBuf, bool)> = self.progress.ledger.units[before..]
+            .iter()
+            .map(|unit| (unit.place.clone(), unit.window))
+            .collect();
+        for (place, window) in created {
+            self.refuse(&place, window, Undeferred::StatusRead, false);
+        }
+    }
+
     pub(super) fn units_refused(&mut self) -> bool {
         let units = std::mem::take(&mut self.progress.ledger.units);
         let kept = self.kept(&units);
@@ -189,7 +204,13 @@ impl Compiler {
         kept
     }
 
-    pub(super) fn queue_source(&mut self, args: &[Word], rewrite: bool, cx: &Cx) -> Option<String> {
+    pub(super) fn queue_source(
+        &mut self,
+        args: &[Word],
+        code: Option<usize>,
+        rewrite: bool,
+        cx: &Cx,
+    ) -> Option<String> {
         let [source, file] = args else {
             return None;
         };
@@ -212,6 +233,7 @@ impl Compiler {
         self.progress.queued.push(Queued {
             path,
             token: token.clone(),
+            code,
             original: format!("defer {} {}\n", source.text(), file.text()),
         });
         Some(token)
@@ -223,9 +245,10 @@ impl Compiler {
             .enumerate()
         {
             let bind = self.progress.origins.get(autosuggest::BIND).cloned();
-            let (compiled, _) = self.collect_unit(cx, |this, cx| {
+            let (compiled, names) = self.collect_unit(cx, |this, cx| {
                 this.inline_file(&queued.path, Mode::Function, true, cx)
             });
+            self.compiled_queued(queued.code, compiled.is_some().then_some(names));
             let binds = self
                 .progress
                 .origins
@@ -327,12 +350,21 @@ impl Compiler {
                 Touch::Queued(_) => Some((Touch::Define, key)),
                 Touch::Asked(compinit) if !kept[*compinit] => None,
                 Touch::Asked(_) => Some((Touch::Call, key)),
-                Touch::Undone => None,
+                Touch::Undone | Touch::Code(_) => None,
                 touch => Some((*touch, key)),
             },
         );
+        let queued_before: Vec<(Touch, Key)> = self.progress.ledger.events[..unit.after]
+            .iter()
+            .filter_map(|(touch, _)| match touch {
+                Touch::Code(index) => Some(self.queued_touches(*index)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
         later_events
             .chain(later_units)
+            .chain(queued_before.iter().map(|(touch, key)| (*touch, key)))
             .filter_map(|(touch, key)| unit.names.conflict(touch, key))
             .collect()
     }

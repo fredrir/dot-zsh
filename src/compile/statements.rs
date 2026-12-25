@@ -85,7 +85,13 @@ impl Compiler {
         let mut index = 0;
         let mut bodies: BTreeMap<usize, alias::Table> = BTreeMap::new();
         let mut parse = None;
+        let mut units = self.progress.ledger.units.len();
         for (position, segment) in segments.into_iter().enumerate() {
+            let first = segment
+                .as_ref()
+                .map_or(index, |segment| segment.lists.start);
+            self.status_read(units, lists.get(first));
+            units = self.progress.ledger.units.len();
             let in_section = section
                 .as_ref()
                 .filter(|section| section.segments.contains(&position));
