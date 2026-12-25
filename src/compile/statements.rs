@@ -249,6 +249,7 @@ impl Compiler {
         if scanned == Some(true) && scans == Some(false) {
             self.table_shown();
         }
+        self.names_directories();
         self.noticed(watch);
         self.place = place;
         self.dead = dead;

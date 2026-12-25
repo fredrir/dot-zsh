@@ -577,6 +577,14 @@ impl State {
         }
     }
 
+    /// Whether the build has met `name` as a function on some path that
+    /// leads here.
+    pub(crate) fn met_function(&self, name: &str) -> bool {
+        self.functions.contains_key(name)
+            || self.opaque.contains(name)
+            || self.perhaps.contains_key(name)
+    }
+
     /// Every name that is a function or may be one.
     pub(crate) fn function_names(&self) -> Vec<String> {
         let read = self.functions.keys();

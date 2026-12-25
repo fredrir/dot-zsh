@@ -1383,6 +1383,39 @@ fn a_hook_array_code_the_build_cannot_read_may_have_added_to_ends_what_it_knows(
     }
 }
 
+#[test]
+fn a_function_zsh_asks_for_directory_names_runs_where_the_build_does_not_know() {
+    let report = r#"print -r -- "$which""#;
+    let namer = "{ [[ $1 == [nd] ]] && dir=$HOME/a; reply=($HOME 1); return 0 }";
+    for (registered, asked) in [
+        (format!("zsh_directory_name() {namer}"), ": ~[here]"),
+        (format!("zsh_directory_name() {namer}"), "shown=${(%):-%~}"),
+        (
+            format!("namer() {namer}\nzsh_directory_name_functions+=(namer)"),
+            "shown=${(D)HOME}",
+        ),
+        (
+            format!(
+                "namer() {namer}\nautoload -Uz add-zsh-hook\nadd-zsh-hook zsh_directory_name namer"
+            ),
+            "print -D $HOME >/dev/null",
+        ),
+    ] {
+        let root = fixture();
+        later_choice(root.path(), &format!("{registered}\n{asked}\n"));
+        let built = build(root.path(), &[]);
+        let note = "zsh_directory_name: runs code at points it does not know";
+        assert!(
+            built.success() && built.stderr.contains(note),
+            "{asked}: {built:?}"
+        );
+        let sources = shell(root.path(), false, report, &[]);
+        let bundle = shell(root.path(), true, report, &[]);
+        assert_eq!(sources.stdout, "a\n", "{asked}: {sources:?}");
+        assert_eq!(bundle.stdout, sources.stdout, "{asked}: {bundle:?}");
+    }
+}
+
 const REFUSED_WORDS: &[&str] = &[
     ": $HOME/nonexistent/*\n",
     "files=($HOME/nonexistent/*.zsh)\n",

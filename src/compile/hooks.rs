@@ -2,10 +2,10 @@
 //! `popd` without `-q` call `chpwd` and then each function `chpwd_functions`
 //! names, in a sourced file as at the prompt, and a name that is no function
 //! is passed over. Nothing else zsh calls by name runs while startup code
-//! does: `precmd`, `preexec`, `periodic` and `zshaddhistory` wait for the
-//! prompt, `auto_cd` is not applied to a word of a file or a function, and
-//! `command_not_found_handler` runs in the process zsh forked for the
-//! command.
+//! does, but for `zsh_directory_name`: `precmd`, `preexec`, `periodic` and
+//! `zshaddhistory` wait for the prompt, `auto_cd` is not applied to a word
+//! of a file or a function, and `command_not_found_handler` runs in the
+//! process zsh forked for the command.
 //!
 //! The build does not need the array's value to follow the change, only
 //! every word it may hold: where paths that gave it other values have
@@ -26,6 +26,10 @@ use crate::eval::state::{HOOK_ARRAYS, State};
 
 const CHANGED: &str = "chpwd";
 const ARRAY: &str = "chpwd_functions";
+
+// asked for the name of a directory, and for the directory of a name
+const NAMER: &str = "zsh_directory_name";
+const NAMERS: &str = "zsh_directory_name_functions";
 
 // stands for what the array held before, in a value that names it
 const HELD: &str = "\u{2}held\u{2}";
@@ -91,6 +95,24 @@ impl Compiler {
             members.extend(before);
         }
         Some((array.to_string(), members))
+    }
+
+    /// zsh calls `zsh_directory_name`, and each function
+    /// `zsh_directory_name_functions` names, wherever it shortens a directory
+    /// to a name or meets `~[name]`: in the `%~` of a prompt expansion, in
+    /// `${(D)name}`, `print -D` and `dirs`. The build does not look for
+    /// those places: once such a function may be there, it runs code at
+    /// points the build does not know.
+    pub(super) fn names_directories(&mut self) {
+        let state = &self.progress.state;
+        if self.dead || !state.knows() {
+            return;
+        }
+        let listed = state.members(NAMERS).is_none_or(|names| !names.is_empty());
+        if state.met_function(NAMER) || listed {
+            self.lose(NAMER, Unknowable::Fires);
+            self.unknown_code();
+        }
     }
 
     /// A directory change: the build does not follow where to.
