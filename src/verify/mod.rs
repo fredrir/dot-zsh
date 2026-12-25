@@ -70,10 +70,7 @@ pub fn verify(config: Option<&Path>, direct: bool) -> Result<Verified> {
         .filter(|built| built.changed)
         .map(|built| built.path)
         .collect();
-    let kept = tempfile::Builder::new()
-        .prefix("dot-zsh-verify-kept.")
-        .tempdir()
-        .map_err(Error::Scratch)?;
+    let kept = observe::scratch("dot-zsh-verify-kept.").map_err(Error::Scratch)?;
     let (bundle_kept, sources_kept) = (kept.path().join("bundle"), kept.path().join("sources"));
     for dir in [&bundle_kept, &sources_kept] {
         std::fs::create_dir(dir).context(Action::Create, dir)?;
@@ -97,10 +94,7 @@ pub fn verify(config: Option<&Path>, direct: bool) -> Result<Verified> {
             &completions,
             bundles.first().filter(|_| direct).map(PathBuf::as_path),
         ),
-        scratch: tempfile::Builder::new()
-            .prefix("dot-zsh-verify.")
-            .tempdir()
-            .map_err(Error::Scratch)?,
+        scratch: observe::scratch("dot-zsh-verify.").map_err(Error::Scratch)?,
     };
     let expected = Expected {
         completions: completions.clone(),
@@ -188,7 +182,7 @@ impl Sides<'_> {
 // what this start dumps is dropped, and so is its failure: the start that is
 // compared fails the same way
 fn warm(side: &Launch, startup: &Startup) {
-    let Ok(scratch) = tempfile::Builder::new().prefix("dot-zsh-verify.").tempdir() else {
+    let Ok(scratch) = observe::scratch("dot-zsh-verify.") else {
         return;
     };
     let _ = shell::run(side, scratch.path(), startup, HOOK, shell::TIMEOUT);

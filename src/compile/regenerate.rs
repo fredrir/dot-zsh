@@ -148,10 +148,7 @@ fn sandbox(origin: &Path, zsh: &Var, job: &str) -> Option<String> {
 }
 
 fn run(zsh: &Path, code: &str, name: &str, env: &Vars) -> Result<Outcome> {
-    let scratch = tempfile::Builder::new()
-        .prefix("dot-zsh-completion.")
-        .tempdir()
-        .map_err(Error::Scratch)?;
+    let scratch = observe::scratch("dot-zsh-completion.").map_err(Error::Scratch)?;
     let completions = scratch.path().join("completions");
     std::fs::create_dir_all(&completions).context(Action::Create, &completions)?;
     let mut command = Command::new(zsh);

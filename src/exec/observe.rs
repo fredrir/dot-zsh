@@ -28,6 +28,7 @@ use std::time::SystemTime;
 use glob::{GlobResult, MatchOptions, Pattern, PatternError};
 use nix::unistd::AccessFlags;
 use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) enum Question {
@@ -578,6 +579,14 @@ fn failure(error: &io::Error) -> u64 {
         .number(code)
         .bytes(error.kind().to_string().as_bytes())
         .finish()
+}
+
+/// A new directory for scratch files, removed when dropped. Whether one can
+/// be made is no question a record can hold, so a build that makes one
+/// outside a kept command leaves no record.
+pub(crate) fn scratch(prefix: &str) -> io::Result<TempDir> {
+    volatile();
+    tempfile::Builder::new().prefix(prefix).tempdir()
 }
 
 /// This program's file, links resolved, and what `stat` gives for it.
