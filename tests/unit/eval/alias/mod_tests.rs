@@ -1,0 +1,98 @@
+use super::*;
+
+// `merge` as it was before tables shared their maps
+fn merged_one_by_one(
+    left: &BTreeMap<String, Entry>,
+    right: &BTreeMap<String, Entry>,
+) -> BTreeMap<String, Entry> {
+    let mut left = left.clone();
+    let names: BTreeSet<String> = left.keys().chain(right.keys()).cloned().collect();
+    for name in names {
+        let (one, other) = (left.get(&name), right.get(&name));
+        if one == other {
+            continue;
+        }
+        let global = match (one.map(Entry::global), other.map(Entry::global)) {
+            (None, Some(global)) | (Some(global), None) => global,
+            (Some(one), Some(other)) if one == other => one,
+            _ => None,
+        };
+        left.insert(name, Entry::Unknown { global });
+    }
+    left
+}
+
+fn changed(table: &Table, steps: &[usize]) -> Table {
+    let mut table = table.clone();
+    for step in steps {
+        let name = ["ll", "la", "gs", "zsh"][step % 4];
+        let kind = [Kind::Regular, Kind::Global, Kind::Suffix][step / 4 % 3];
+        match step / 12 % 6 {
+            0 => table.define(kind, name, Some(format!("text {}", step % 2))),
+            1 => table.define(kind, name, None),
+            2 => table.remove(kind == Kind::Suffix, name),
+            3 => table.maybe_remove(kind == Kind::Suffix, name),
+            4 => table.forget(name),
+            _ => table.remove_where(kind == Kind::Suffix, |candidate| candidate < name),
+        }
+    }
+    table
+}
+
+#[test]
+fn merging_leaves_what_merging_name_by_name_left() {
+    let steps = |seed: usize, count: usize| -> Vec<usize> {
+        (0..count)
+            .map(|at| (seed * 31 + at * 17 + seed / 7) % 72)
+            .collect()
+    };
+    for seed in 0..2000 {
+        let base = changed(&Table::default(), &steps(seed, seed % 5));
+        let left = changed(&base, &steps(seed + 1, seed % 4));
+        let right = changed(&base, &steps(seed + 2, seed / 4 % 4));
+        let mut merged = left.clone();
+        merged.merge(&right);
+        assert_eq!(
+            *merged.names,
+            merged_one_by_one(&left.names, &right.names),
+            "seed {seed}"
+        );
+        assert_eq!(
+            *merged.suffixes,
+            merged_one_by_one(&left.suffixes, &right.suffixes),
+            "seed {seed}"
+        );
+    }
+}
+
+#[test]
+fn a_change_between_two_tables_is_applied_to_a_third() {
+    let before = changed(&Table::default(), &[0, 5, 14]);
+    let mut after = before.clone();
+    after.define(Kind::Regular, "ll", Some("ls -l".into()));
+    after.remove(false, "la");
+    let mut target = changed(&Table::default(), &[1, 2]);
+    let untouched = target.clone();
+    target.apply(&before, &before);
+    assert!(target.names.same(&untouched.names));
+    target.apply(&before, &after);
+    assert_eq!(target.names.get("ll"), after.names.get("ll"));
+    assert!(!target.names.contains_key("la") && target.names.contains_key("gs"));
+    assert!(target.suffixes.same(&untouched.suffixes));
+}
+
+#[test]
+fn a_clone_shares_what_neither_table_has_written_since() {
+    let first = changed(&Table::default(), &[0, 5, 14]);
+    let mut second = first.clone();
+    second.remove(false, "absent");
+    second.define(Kind::Regular, "ll", Some("text 0".into()));
+    second.merge(&first);
+    assert!(second.names.same(&first.names) && second.suffixes.same(&first.suffixes));
+    second.define(Kind::Regular, "ll", Some("other".into()));
+    assert!(!second.names.same(&first.names) && second.suffixes.same(&first.suffixes));
+    assert_eq!(
+        first.names.get("ll"),
+        changed(&Table::default(), &[0]).names.get("ll")
+    );
+}

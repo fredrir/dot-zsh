@@ -8,6 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) use plan::{Left, apply, mentioned, mentioned_anywhere, plan};
 
+use super::shared::Shared;
+
+type Entries = Shared<BTreeMap<String, Entry>>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
     Known { text: String, global: bool },
@@ -25,8 +29,8 @@ impl Entry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Table {
-    names: BTreeMap<String, Entry>,
-    suffixes: BTreeMap<String, Entry>,
+    names: Entries,
+    suffixes: Entries,
     any: bool,
     pub option: Option<bool>,
 }
@@ -34,8 +38,8 @@ pub(crate) struct Table {
 impl Default for Table {
     fn default() -> Self {
         Self {
-            names: BTreeMap::new(),
-            suffixes: BTreeMap::new(),
+            names: Entries::default(),
+            suffixes: Entries::default(),
             any: false,
             option: Some(true),
         }
@@ -58,46 +62,41 @@ impl Table {
             },
             |text| Entry::Known { text, global },
         );
-        match kind {
-            Kind::Suffix => self.suffixes.insert(name.to_string(), entry),
-            _ => self.names.insert(name.to_string(), entry),
-        };
+        put(self.entries(kind == Kind::Suffix), name, entry);
+    }
+
+    fn entries(&mut self, suffix: bool) -> &mut Entries {
+        if suffix {
+            &mut self.suffixes
+        } else {
+            &mut self.names
+        }
     }
 
     pub(crate) fn remove(&mut self, suffix: bool, name: &str) {
-        match suffix {
-            true => self.suffixes.remove(name),
-            false => self.names.remove(name),
-        };
+        let table = self.entries(suffix);
+        if table.contains_key(name) {
+            table.remove(name);
+        }
     }
 
     pub(crate) fn remove_where(&mut self, suffix: bool, matches: impl Fn(&str) -> bool) {
-        let table = if suffix {
-            &mut self.suffixes
-        } else {
-            &mut self.names
-        };
-        table.retain(|name, _| !matches(name));
+        let table = self.entries(suffix);
+        if table.keys().any(|name| matches(name)) {
+            table.retain(|name, _| !matches(name));
+        }
     }
 
     pub(crate) fn maybe_remove(&mut self, suffix: bool, name: &str) {
-        let table = if suffix {
-            &mut self.suffixes
-        } else {
-            &mut self.names
-        };
-        if let Some(entry) = table.get_mut(name) {
-            *entry = Entry::Unknown {
-                global: entry.global(),
-            };
+        let table = self.entries(suffix);
+        if let Some(global) = table.get(name).map(Entry::global) {
+            put(table, name, Entry::Unknown { global });
         }
     }
 
     pub(crate) fn forget(&mut self, name: &str) {
-        self.names
-            .insert(name.to_string(), Entry::Unknown { global: None });
-        self.suffixes
-            .insert(name.to_string(), Entry::Unknown { global: None });
+        put(&mut self.names, name, Entry::Unknown { global: None });
+        put(&mut self.suffixes, name, Entry::Unknown { global: None });
     }
 
     pub(crate) fn names(&self, name: &str) -> bool {
@@ -175,37 +174,56 @@ impl Table {
     }
 }
 
-fn merge_entries(left: &mut BTreeMap<String, Entry>, right: &BTreeMap<String, Entry>) {
-    let names: BTreeSet<String> = left.keys().chain(right.keys()).cloned().collect();
-    for name in names {
-        let (one, other) = (left.get(&name), right.get(&name));
-        if one == other {
-            continue;
-        }
-        let global = match (one.map(Entry::global), other.map(Entry::global)) {
-            (None, Some(global)) | (Some(global), None) => global,
-            (Some(one), Some(other)) if one == other => one,
-            _ => None,
-        };
-        left.insert(name, Entry::Unknown { global });
+fn put(entries: &mut Entries, name: &str, entry: Entry) {
+    if entries.get(name) != Some(&entry) {
+        entries.insert(name.to_string(), entry);
     }
 }
 
-fn apply_entries(
-    target: &mut BTreeMap<String, Entry>,
-    before: &BTreeMap<String, Entry>,
-    after: &BTreeMap<String, Entry>,
-) {
+fn merge_entries(left: &mut Entries, right: &Entries) {
+    if left.same(right) {
+        return;
+    }
+    let differing = |(name, one): (&String, &Entry)| {
+        let other = right.get(name);
+        (other != Some(one)).then(|| (name.clone(), merged(Some(one), other)))
+    };
+    let only_right = |(name, other): (&String, &Entry)| {
+        (!left.contains_key(name)).then(|| (name.clone(), merged(None, Some(other))))
+    };
+    let unknown: Vec<(String, Entry)> = left
+        .iter()
+        .filter_map(differing)
+        .chain(right.iter().filter_map(only_right))
+        .collect();
+    for (name, entry) in unknown {
+        put(left, &name, entry);
+    }
+}
+
+/// What is known of a name whose entries differ: at most which kind it is.
+fn merged(one: Option<&Entry>, other: Option<&Entry>) -> Entry {
+    let global = match (one.map(Entry::global), other.map(Entry::global)) {
+        (None, Some(global)) | (Some(global), None) => global,
+        (Some(one), Some(other)) if one == other => one,
+        _ => None,
+    };
+    Entry::Unknown { global }
+}
+
+fn apply_entries(target: &mut Entries, before: &Entries, after: &Entries) {
+    if before.same(after) {
+        return;
+    }
     let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
     for name in names {
         match (before.get(name), after.get(name)) {
             (old, new) if old == new => {}
-            (_, Some(entry)) => {
-                target.insert(name.clone(), entry.clone());
-            }
-            (_, None) => {
+            (_, Some(entry)) => put(target, name, entry.clone()),
+            (_, None) if target.contains_key(name) => {
                 target.remove(name);
             }
+            (_, None) => {}
         }
     }
 }
@@ -277,3 +295,7 @@ impl Seen {
             .chain(self.suffixes.iter())
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/eval/alias/mod_tests.rs"]
+mod tests;
