@@ -1708,6 +1708,48 @@ fn quoted_precommand_modifiers_still_modify_the_command() {
 }
 
 #[test]
+fn options_and_command_names_are_read_as_the_words_zsh_passes() {
+    known_after(&[
+        "'builtin' 'local' '-a' 'names'\nd=$CONF/b",
+        "'typeset' '-g' d=$CONF/b",
+        "typeset \"-g\" d=$CONF/b",
+        "\\typeset -g d=$CONF/b",
+        "k=-g\ntypeset $k d=$CONF/b",
+    ]);
+    picks(&[
+        "d=$CONF/b\nf() { d=$CONF/a }\nunset '-f' f\nf 2>/dev/null",
+        "d=$CONF/b\nf() { d=$CONF/a }\nk=-f\nunset $k f\nf 2>/dev/null",
+        "d=$CONF/b\nf() { d=$CONF/a }\nunfunction \"-m\" 'f*'\nf 2>/dev/null",
+        "d=$CONF/b\nf() { d=$CONF/a }\ndisable '-f' f\nf 2>/dev/null",
+        "f() { d=$CONF/b }\ndisable -f f\nenable -f f\nf",
+        "chpwd() { d=$CONF/a }\nd=$CONF/b\ncd '-q' $CONF",
+        "emulate zsh '-c' 'd=$CONF/b'",
+        "k=builtin\n$k eval d=$CONF/b",
+        "for x in $CONF/b $CONF/a; do\n  d=$x\n  break '1'\ndone",
+        "alias '-g' GX=$CONF/b\nset -- GX\nd=$1",
+        "'typeset' d=$CONF/{a,b}",
+        "e=$CONF/a\ntypeset -a e\nd=$CONF/b$e",
+        "f() { typeset -g -- d=$CONF/b }\nf",
+        "d=$CONF/b\nf() { d=$CONF/a }\nunset -f -- f\nf 2>/dev/null",
+    ]);
+}
+
+#[test]
+fn an_option_word_the_build_cannot_expand_leaves_the_options_unknown() {
+    picks(&[
+        "d=$CONF/b\nf() { d=$CONF/a }\nunset \"-${NOPE:-f}\" f\nf 2>/dev/null",
+        "d=$CONF/b\nf() { d=$CONF/a }\nunset ${NOPE:--f} f\nf 2>/dev/null",
+        "d=$CONF/b\nf() { d=$CONF/a }\nunfunction ${NOPE:-f}\nf 2>/dev/null",
+        "typeset ${NOPE:--g} d=$CONF/b",
+        "print \"-${NOPE:-v}\" d $CONF/b",
+        "printf -${NOPE:-v} d %s $CONF/b",
+        "zstyle :x d $CONF/b\nzstyle \"-${NOPE:-s}\" :x d d",
+        "emulate zsh -${NOPE:-c} 'd=$CONF/b'",
+        "f() { d=$CONF/b }\nunfunction f\nfunctions \"-${NOPE:-u}\" f\nfpath=($CONF/fn $fpath)\nmkdir -p $CONF/fn\nprint 'd=$CONF/b' >$CONF/fn/f\nf",
+    ]);
+}
+
+#[test]
 fn code_zsh_runs_in_a_subshell_leaves_the_shell_as_it_was() {
     known_after(&[
         "d=$CONF/b\n{ d=x } &\nwait\nd=x | cat\ncoproc { d=x }\n( d=x )\n: $(d=x)\n[[ -n $HOME ]] && d=x | cat",

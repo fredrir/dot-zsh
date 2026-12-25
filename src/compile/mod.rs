@@ -2,6 +2,7 @@
 //! rewrites what that state decides: sources, helpers and folded commands.
 
 mod aliases;
+mod arguments;
 mod bindkey;
 mod branches;
 mod changes;
