@@ -162,7 +162,10 @@ impl Compiler {
             }
             Some(Known::Set) => self.set(args),
             Some(Known::AddZshHook) => self.add_zsh_hook(args, effects),
-            Some(command) if command.declares() => self.declare(command, args),
+            Some(command) if command.declares() => {
+                let args: Vec<Word> = args.iter().map(option_word).collect();
+                self.declare(command, &args);
+            }
             _ => self.apply(effects),
         }
     }
@@ -704,4 +707,14 @@ fn append(current: Var, value: Var) -> Var {
             Var::Array(out)
         }
     }
+}
+
+// a quoted option such as '-a' is the option, not a name to declare
+fn option_word(arg: &Word) -> Word {
+    let option = expand::arg(arg, &expand::Opaque).filter(|text| {
+        text != arg.text()
+            && text.starts_with(['-', '+'])
+            && text[1..].bytes().all(|byte| byte.is_ascii_alphanumeric())
+    });
+    option.map_or_else(|| arg.clone(), |text| script::word(&text))
 }

@@ -1921,3 +1921,24 @@ fn a_cached_command_that_could_not_finish_is_left_to_run() {
         assert!(!bundle.contains("cached_eval broken-init"), "{bundle}");
     }
 }
+
+#[test]
+fn a_declaration_with_quoted_options_declares_the_names_it_lists() {
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/50-quoted.zsh"),
+        "'builtin' 'local' '-a' 'quoted_opts'\nquoted_opts+=('aliases')\n'builtin' 'typeset' '-g' 'quoted_global'=\"$#quoted_opts\"\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    assert!(
+        !built.stderr.contains("nothing known after it"),
+        "{built:?}"
+    );
+    let report = same(
+        root.path(),
+        r#"print -r -- "global=$quoted_global local=${quoted_opts-unset}""#,
+    );
+    assert!(report.contains("global=1 local=aliases"), "{report}");
+}
