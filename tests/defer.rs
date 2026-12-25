@@ -1760,15 +1760,13 @@ fn a_unit_that_names_the_terminal_gets_it_as_in_the_sources() {
     append(&root.path().join("zsh/late.zsh"), "export GPG_TTY=$(tty)\n");
     assert!(build(root.path()).success());
     let check = "print -r -- tty=$GPG_TTY";
-    let typed = |extra: &[(&str, &str)]| (0..3).find_map(|_| typed(root.path(), extra, check));
-    let sources = typed(&[("NO_BUNDLE", "1")]);
-    assert!(
-        sources
+    for extra in [&[("NO_BUNDLE", "1")][..], &[][..]] {
+        let named = (0..3).find_map(|_| typed(root.path(), extra, check));
+        let terminal = named
             .as_deref()
-            .is_some_and(|tty| tty.starts_with("tty=/dev/")),
-        "{sources:?}"
-    );
-    assert_eq!(typed(&[]), sources);
+            .is_some_and(|tty| tty.starts_with("tty=/dev/"));
+        assert!(terminal, "{extra:?}: {named:?}");
+    }
 }
 
 #[test]

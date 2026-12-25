@@ -71,6 +71,14 @@ const MODULES: &[Module] = &[
         &["strftime"],
     ),
     module("zsh/deltochar", &[], &[]),
+    module(
+        "zsh/files",
+        &[],
+        &[
+            "zf_chgrp", "zf_chmod", "zf_chown", "zf_ln", "zf_mkdir", "zf_mv", "zf_rm", "zf_rmdir",
+            "zf_sync",
+        ],
+    ),
     module("zsh/langinfo", &["langinfo"], &[]),
     module("zsh/mapfile", &["mapfile"], &[]),
     module("zsh/mathfunc", MATH, &[]),
@@ -170,7 +178,8 @@ pub(super) fn zmodload(values: &[String], flags: &str) -> Vec<(Touch, Key)> {
             .iter()
             .map(|name| (Touch::Call, (Namespace::Module, (*name).to_string())))
             .collect(),
-        () if flags.contains(['a', 'A', 'R', 'F']) => vec![define(Namespace::Module, ANY)],
+        () if flags.contains(['a', 'A', 'R']) => vec![define(Namespace::Module, ANY)],
+        () if flags.contains('F') => named.first().map(|name| loads(name)).unwrap_or_default(),
         () => named.iter().flat_map(|name| loads(name)).collect(),
     }
 }

@@ -213,7 +213,7 @@ impl Names {
     // what the code sets that all later code may go by
     pub(super) fn sets_ambient(&self) -> Option<&Key> {
         self.defined.iter().find(|(kind, name)| match kind {
-            Namespace::Setting => true,
+            Namespace::Setting => name != ANY,
             Namespace::Var => AMBIENT.contains(&name.as_str()),
             _ => false,
         })
@@ -592,7 +592,11 @@ impl Ledger {
                     (Touch::Call, (Namespace::Function, callee)) => {
                         let nested = defined.get(callee.as_str()).copied();
                         let called = nested.or_else(|| self.bodies.get(callee));
-                        if nested.is_none() && (callee == ANY || opaque(callee, called.is_some())) {
+                        let shipped = called.is_none() && SHIPPED.contains(&callee.as_str());
+                        if shipped {
+                        } else if nested.is_none()
+                            && (callee == ANY || opaque(callee, called.is_some()))
+                        {
                             touches.extend(unknown());
                         } else if let Some(called) = called {
                             if seen.insert((callee, inner.clone(), forked)) {
@@ -1831,6 +1835,9 @@ fn started(name: &str) -> Vec<(Touch, Key)> {
     match () {
         () if HARMLESS.contains(&name) || SHIPPED.contains(&name) => Vec::new(),
         () if BUILTINS.contains(&name) => unmodelled(name),
+        () if modules::of_builtin(name).is_some() => {
+            modules::builtin_reads(name).into_iter().collect()
+        }
         () => external(name),
     }
 }
