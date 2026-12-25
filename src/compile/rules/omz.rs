@@ -38,7 +38,8 @@ pub(in crate::compile) fn omz_source(
     let Some(path) = path else {
         return (rewrite.then(|| ":\n".to_string()), false);
     };
-    let wanted = compiler.inputs.deferral().plugin(&relative);
+    let deferral = compiler.inputs.deferral();
+    let wanted = deferral.plugin(&relative) || deferral.file(&path);
     let text = compiler.deferred(wanted, &path, cx, |compiler, cx| {
         compiler
             .inline_file(&path, Mode::Function, rewrite, cx)

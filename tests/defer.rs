@@ -1199,3 +1199,29 @@ fn a_completion_script_startup_uses_after_it_keeps_the_compinit_section_in_place
     assert!(bundle.contains("print -r -- second"), "{bundle}");
     assert!(!bundle.contains("print -r -- completing"), "{bundle}");
 }
+
+#[test]
+fn a_file_oh_my_zsh_sources_is_deferred_when_files_names_it() {
+    let root = fixture();
+    let config = root.path().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap().replace(
+        "\"zsh/late.zsh\"",
+        "\"omz/plugins/beta/beta.plugin.zsh\", \"zsh/late.zsh\"",
+    );
+    fs::write(&config, text).unwrap();
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(built.stdout.contains("5 deferred"), "{built:?}");
+    let typed = root.path().join("typed");
+    let mut shell = Shell::spawn(root.path(), &["-di"], &[]);
+    shell.wait_until(prompt);
+    shell.type_keys(&format!("cp $HOME/order.log {}\r", typed.display()));
+    let order = shell.wait_for_file(&typed);
+    assert_eq!(
+        order.split_whitespace().collect::<Vec<_>>(),
+        [
+            "main", "locals", "after", "prompt", "compinit", "alpha", "beta", "tool", "late",
+            "queued"
+        ]
+    );
+}

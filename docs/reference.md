@@ -149,7 +149,7 @@ The `[system]` table is used by a target with `system = true`.
 | `compinit` | boolean | `false` | Defer oh-my-zsh's statements from the dump path to `_omz_source`. |
 | `plugins` | array of strings | `[]` | oh-my-zsh plugin names; glob patterns. |
 | `evals` | array of strings | `[]` | `cached_eval` names; glob patterns. |
-| `files` | array of strings | `[]` | Sourced files; glob patterns, read as [paths](#paths). |
+| `files` | array of strings | `[]` | Sourced files, a file oh-my-zsh sources among them; glob patterns, read as [paths](#paths). |
 
 ### Fold
 
