@@ -5,6 +5,7 @@ use super::plan::{Plan, Zsh};
 use crate::compile;
 use crate::compile::regenerate::Generated;
 use crate::diag::{Action, Diagnostic, Diagnostics, Error, IoContext, Result, ZshError};
+use crate::emit::wordcode::Staged;
 use crate::emit::{self, compdump, completions, wordcode};
 use crate::exec;
 use crate::exec::cache::Cache;
@@ -102,6 +103,7 @@ impl Writer {
         artifacts: &Artifacts,
         diagnostics: &mut Diagnostics,
     ) -> Result<Written> {
+        let staged = self.staged(plan, &artifacts.bundle)?;
         let completions = artifacts.completions.changes();
         self.apply(|| completions.apply())?;
         let completions = completions.written();
@@ -119,12 +121,13 @@ impl Writer {
             changed |= self.remove(path)?;
         }
         changed |= self.bundle(&artifacts.bundle)?;
-        changed |= self.wordcode(
-            &plan.zsh,
-            &artifacts.bundle.path,
-            &plan.inherited,
-            diagnostics,
-        );
+        changed |= match staged {
+            Some(staged) => staged.install(&artifacts.bundle.path).map(|()| true)?,
+            None => {
+                let bundle = &artifacts.bundle.path;
+                self.wordcode(&plan.zsh, bundle, &plan.inherited, diagnostics)?
+            }
+        };
         changed |= self.sync(&artifacts.origins.path, &artifacts.origins.text)?;
         if let Guard::Write { file, sources } = &artifacts.guard {
             let stale = emit::guard_stale(&file.path, &file.text, sources);
@@ -193,6 +196,19 @@ impl Writer {
         Ok(true)
     }
 
+    // wordcode for the bundle that is to be written, compiled aside where
+    // there is a zsh to read it: a bundle zsh cannot parse stops the build
+    // before any write
+    fn staged(&self, plan: &Plan, bundle: &File) -> Result<Option<Staged>> {
+        let Ok(zsh) = &plan.zsh else {
+            return Ok(None);
+        };
+        if self.dry_run || !differs(&bundle.path, &bundle.text) {
+            return Ok(None);
+        }
+        wordcode::stage(&zsh.path, &bundle.path, &bundle.text, &plan.inherited.zsh())
+    }
+
     fn bundle(&self, file: &File) -> Result<bool> {
         if !differs(&file.path, &file.text) {
             return Ok(false);
@@ -216,20 +232,21 @@ impl Writer {
         bundle: &Path,
         inherited: &Inherited,
         diagnostics: &mut Diagnostics,
-    ) -> bool {
+    ) -> Result<bool> {
         let compiled = match zsh {
             Err(error) => Err(Error::from(error.clone())),
             Ok(zsh) if wordcode::current(bundle, &wordcode::path(bundle), &zsh.version) => {
-                return false;
+                return Ok(false);
             }
-            Ok(_) if self.dry_run => return true,
+            Ok(_) if self.dry_run => return Ok(true),
             Ok(zsh) => wordcode::compile(&zsh.path, bundle, &inherited.zsh()),
         };
         match compiled {
-            Ok(()) => true,
+            Ok(()) => Ok(true),
+            Err(unparsed @ Error::BundleUnparsed { .. }) => Err(unparsed),
             Err(error) => {
                 diagnostics.warn(Diagnostic::WordcodeLeft(error));
-                false
+                Ok(false)
             }
         }
     }

@@ -67,6 +67,18 @@ pub enum Error {
     ZcompileFailed { path: PathBuf, stderr: String },
     #[error("zcompile {}: {status}", .path.display())]
     ZcompileExited { path: PathBuf, status: ExitStatus },
+    #[error(
+        "{}:{line}: zsh cannot parse the bundle {near}: {statement}{}",
+        .path.display(),
+        if *.written { "" } else { "; not written, the bundle there is as it was" }
+    )]
+    BundleUnparsed {
+        path: PathBuf,
+        line: usize,
+        near: String,
+        statement: String,
+        written: bool,
+    },
     #[error("{}: no mtime", .0.display())]
     NoMtime(PathBuf),
     #[error("{}: not built", .0.display())]

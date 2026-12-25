@@ -2505,6 +2505,60 @@ fn a_loop_over_a_glob_of_commands_compiles_the_commands_there_at_build_time() {
 }
 
 #[test]
+fn a_bundle_zsh_cannot_parse_never_replaces_the_one_that_is_there() {
+    let root = fixture();
+    let part = root.path().join("zsh/parts/50-late.zsh");
+    fs::write(&part, "late=first\n").unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let output = root.path().join(".cache/build");
+    let kept = |name: &str| fs::read(output.join(name)).unwrap();
+    let before = (kept("zshrc.zsh"), kept("zshrc.zsh.zwc"));
+    let stamp = fs::metadata(output.join("zshrc.zsh.zwc"))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    fs::write(&part, "late=second\nbroken=1 &\n").unwrap();
+    let failed = build(root.path(), &[]);
+    assert!(!failed.success() && failed.stdout.is_empty(), "{failed:?}");
+    let bundle = output.join("zshrc.zsh").display().to_string();
+    let told = failed.stderr.trim_end();
+    assert!(
+        told.starts_with(&format!("dot-zsh: {bundle}:"))
+            && told.ends_with(": zsh cannot parse the bundle near `&': broken=1 &; not written, the bundle there is as it was"),
+        "{failed:?}"
+    );
+    assert_eq!((kept("zshrc.zsh"), kept("zshrc.zsh.zwc")), before);
+    let unchanged = fs::metadata(output.join("zshrc.zsh.zwc"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(unchanged, stamp);
+    let left: Vec<String> = fs::read_dir(&output)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with('.'))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    let old = shell(root.path(), true, "print -r -- $late", &[]);
+    assert_eq!(old.stdout, "first\n", "{old:?}");
+    let dry = build(root.path(), &["--dry-run"]);
+    assert!(
+        dry.success() && dry.stdout.contains("would update"),
+        "{dry:?}"
+    );
+
+    fs::write(&part, "late=third\n").unwrap();
+    let rebuilt = build(root.path(), &[]);
+    assert!(
+        rebuilt.success() && rebuilt.stdout.contains("updated"),
+        "{rebuilt:?}"
+    );
+    assert_eq!(same(root.path(), "print -r -- $late"), "third\n");
+}
+
+#[test]
 fn a_loop_over_files_whose_names_begin_with_a_dot_reads_them() {
     let root = fixture();
     fs::write(root.path().join(".zsh_local"), "local_one=1\n").unwrap();

@@ -560,3 +560,26 @@ fn a_compile_that_fails_after_taking_an_answer_for_granted_runs_no_command_twice
     let log = fs::read_to_string(home.path().join("log")).unwrap();
     assert_eq!(log.lines().count(), 1, "{failed:?}");
 }
+
+#[test]
+fn a_build_whose_bundle_zsh_cannot_parse_leaves_no_record() {
+    let home = home();
+    build(home.path());
+    build(home.path());
+    assert!(record(home.path()).exists());
+    let kept = bundle(home.path());
+    let part = home.path().join("conf/part.zsh");
+    fs::write(&part, "part=two\nbroken=1 &\n").unwrap();
+    for _ in 0..2 {
+        let failed = dot_zsh(home.path()).run();
+        assert!(!failed.success(), "{failed:?}");
+        let told = "zsh cannot parse the bundle near `&': broken=1 &";
+        assert!(failed.stderr.contains(told), "{failed:?}");
+        assert!(!record(home.path()).exists());
+        assert_eq!(bundle(home.path()), kept);
+    }
+    fs::write(&part, "part=two\n").unwrap();
+    assert!(build(home.path()).stdout.contains("  updated  "));
+    build(home.path());
+    assert!(record(home.path()).exists());
+}
