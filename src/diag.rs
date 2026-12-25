@@ -325,6 +325,10 @@ pub enum Declined {
     TopLevelReturn,
     #[error("a command or eval the build cannot read may return")]
     MayReturn,
+    #[error("asks how it is being run")]
+    AsksHowRun,
+    #[error("a word with an open ( that zsh reads on past its line")]
+    ReadsOn,
     #[error("prompt file reference not rewritable")]
     PromptReference,
     #[error("$0 reference with no source file")]

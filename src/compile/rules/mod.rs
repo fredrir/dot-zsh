@@ -53,9 +53,9 @@ impl Compiler {
                 Some(text)
             }
             Ok(_) => None,
-            Err(Declined::RcQuotes) => {
+            Err(reason @ (Declined::RcQuotes | Declined::ReadsOn)) => {
                 self.progress.rewind(mark);
-                self.left_to_runtime(inner.origin, Declined::RcQuotes);
+                self.left_to_runtime(inner.origin, reason);
                 self.lose("source", Unknowable::RcQuotes);
                 self.unknown_code();
                 None

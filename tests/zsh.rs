@@ -2797,6 +2797,51 @@ fn a_test_of_where_a_directory_is_on_the_search_path_keeps_the_path_known() {
 }
 
 #[test]
+fn a_file_that_asks_for_its_frames_or_line_stays_a_source() {
+    for (asks, report) in [
+        ("top=${funcstack[1]:t}\n", "print -r -- $top"),
+        (
+            "\nline=$LINENO\nwhere=${funcsourcetrace[1]##*/}\n",
+            "print -r -- $line $where",
+        ),
+        ("print x*(\nafter=1\n", "print -r -- ${after-unset}"),
+    ] {
+        let root = fixture();
+        let part = root.path().join("zsh/parts/50-asks.zsh");
+        fs::write(&part, asks).unwrap();
+        let built = build(root.path(), &[]);
+        assert!(built.success(), "{built:?}");
+        assert!(
+            built
+                .stderr
+                .starts_with(&format!("dot-zsh: {}: a", part.display()))
+                && built.stderr.contains("; left to runtime\n"),
+            "{built:?}"
+        );
+        let bundle = bundle_text(root.path());
+        assert!(
+            !bundle.contains(asks.trim_start().lines().next().unwrap()),
+            "{bundle}"
+        );
+        let sources = shell(root.path(), false, report, &[]);
+        assert_eq!(
+            shell(root.path(), true, report, &[]).stdout,
+            sources.stdout,
+            "{asks}"
+        );
+    }
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/50-asks.zsh"),
+        "asked() { depth=$#funcstack line=$LINENO }\nif [ \"$funcstack[1]\" = \"_asked\" ]; then called=1; fi\nasked\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    assert!(bundle_text(root.path()).contains("\nasked() { depth=$#funcstack line=$LINENO }\n"));
+}
+
+#[test]
 fn a_command_a_function_alias_or_builtin_may_shadow_is_left_to_the_shell() {
     let report = r#"print -r -- "$folded $(tool_completion 2>/dev/null)""#;
     for (shadow, expected) in [

@@ -573,6 +573,24 @@ pub(crate) fn any_word(lists: &[List], test: &dyn Fn(&str) -> bool) -> bool {
     found
 }
 
+/// Whether a word of a simple command passes the test: one it assigns, one
+/// of its arguments, or what it redirects to. The text of a here-document is
+/// not such a word.
+pub(crate) fn command_word(lists: &[List], test: &dyn Fn(&str) -> bool) -> bool {
+    simples(lists).into_iter().any(|simple| {
+        let assigned = simple
+            .assigns
+            .iter()
+            .flat_map(|assign| match &assign.value {
+                Value::Scalar(word) => std::slice::from_ref(word),
+                Value::Array(words) => words.as_slice(),
+            });
+        let targets = simple.redirects.iter().map(|redirect| &redirect.target);
+        let mut words = assigned.chain(&simple.words).chain(targets);
+        words.any(|word| test(word.text()))
+    })
+}
+
 pub(crate) fn sets_options(lists: &[List]) -> bool {
     commands(lists)
         .into_iter()

@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 
 use crate::diag::{Declined, Diagnostic, Diagnostics, Error, Result};
 use crate::eval::alias;
+use crate::eval::expand;
 use crate::eval::options::Opt;
 use crate::eval::state::State;
 use crate::exec::cache::Cache;
@@ -257,8 +258,8 @@ impl Compiler {
     }
 
     fn compile(&mut self, script: &Script, cx: &Cx, whole: bool) -> Result<String, Declined> {
-        if cx.mode != Mode::Function && self.reads_rc_quotes(&script.program.lists) {
-            return Err(Declined::RcQuotes);
+        if let Some(reason) = self.read_otherwise(&script.program.lists, cx, whole) {
+            return Err(reason);
         }
         let mut edits = Edits::default();
         let table = whole.then(|| self.progress.state.alias_table.clone());
@@ -354,6 +355,18 @@ impl Compiler {
         })
     }
 
+    // text zsh reads, or that reads itself, otherwise in the bundle than where it stands
+    fn read_otherwise(&self, lists: &[List], cx: &Cx, whole: bool) -> Option<Declined> {
+        if cx.mode != Mode::Function && self.reads_rc_quotes(lists) {
+            return Some(Declined::RcQuotes);
+        }
+        if walk::command_word(lists, &expand::reads_on) {
+            return Some(Declined::ReadsOn);
+        }
+        let file = cx.mode != Mode::Root && !whole;
+        (file && asks_how_run(lists)).then_some(Declined::AsksHowRun)
+    }
+
     fn reads_rc_quotes(&self, lists: &[List]) -> bool {
         let unsure = self.progress.state.options.get(Opt::RcQuotes) != Some(false)
             || walk::any_word(lists, &|word| {
@@ -368,6 +381,37 @@ impl Compiler {
             self.progress.helpers.push(helper);
         }
     }
+}
+
+// What tells code outside every function how it is being run: read from a
+// file, from the text of an `eval`, at which line. Compiled into the bundle it
+// would be told otherwise.
+const HOW_RUN: &[&str] = &[
+    "ZSH_EVAL_CONTEXT",
+    "zsh_eval_context",
+    "funcstack",
+    "functrace",
+    "funcfiletrace",
+    "funcsourcetrace",
+    "LINENO",
+];
+
+fn asks_how_run(lists: &[List]) -> bool {
+    let top = walk::top_level_text(lists);
+    let words: Vec<&str> = top.lines().collect();
+    words.iter().enumerate().any(|(at, word)| {
+        let asks = HOW_RUN.iter().any(|name| word.contains(name));
+        asks && !called_to_complete(word, words.get(at + 2).copied())
+    })
+}
+
+// What a completion script asks to tell a call of its function from being
+// read: whether the function on top is the one it defines. Read from a file
+// or compiled into the bundle, none by that name is.
+fn called_to_complete(word: &str, against: Option<&str>) -> bool {
+    let top = matches!(word.trim_matches('"'), "$funcstack[1]" | "${funcstack[1]}");
+    let function = against.map(|name| name.trim_matches(['"', '\'']));
+    top && function.is_some_and(|name| name.starts_with('_') && name.bytes().all(quote::is_plain))
 }
 
 // How many returns of a file the text layer rewrote; a file compiled into the bundle may hold no other.

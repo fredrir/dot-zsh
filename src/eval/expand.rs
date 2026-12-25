@@ -87,6 +87,22 @@ pub(crate) fn may_refuse(word: &Word, env: &dyn Env) -> bool {
     malformed || unmatched || (named && on(Opt::Nomatch) != Some(false))
 }
 
+/// Whether zsh reads the word on past where the build's reading of it ends:
+/// after a `(` it does not close zsh takes blanks and line ends as part of
+/// the word, up to the `)` that closes it or the end of the text.
+pub(crate) fn reads_on(word: &str) -> bool {
+    let bare = unquoted(word, &Opaque);
+    let mut depth = 0_usize;
+    for c in bare {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth > 0
+}
+
 /// Whether zsh may refuse the word where it matches no pattern but still
 /// looks names up: a `~name` or `=name` at its start, a `~name` after a `:`
 /// of a value that is `assigned`, or one a `${name:-~word}` falls back to.
