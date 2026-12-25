@@ -60,7 +60,7 @@ pub(super) fn compile(plan: &Plan, target: &Target, cache: Cache) -> Result<Comp
 
 fn once(plan: &Plan, target: &Target, cache: Cache) -> Result<Compiled> {
     let zsh = plan.zsh.as_ref().ok();
-    let _asked =
+    let asked =
         zsh.map(|zsh| filenames::asking(&zsh.path, plan.inherited.zsh(), &plan.path, &cache));
     let mut compiler = Compiler::new(settings(plan, target, cache)?);
     let (section, aliases) = match &target.system {
@@ -87,6 +87,9 @@ fn once(plan: &Plan, target: &Target, cache: Cache) -> Result<Compiled> {
         compiler.apply_aliases(&aliases.rcs);
     }
     let body = compiler.root(&target.entry)?;
+    for pattern in asked.iter().flat_map(filenames::Asked::left) {
+        compiler.report(Diagnostic::LocaleOrders(pattern), true);
+    }
     let mut output = compiler.finish(text + &body)?;
     place_completions(&mut output);
     Ok(Compiled {

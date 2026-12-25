@@ -18,6 +18,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::thread;
 
 use super::cache::{self, Cache, Key, Outcome};
@@ -87,6 +88,7 @@ struct Asking {
     env: Vars,
     search: Vec<PathBuf>,
     cache: Cache,
+    left: Rc<RefCell<BTreeSet<String>>>,
 }
 
 thread_local! {
@@ -94,11 +96,22 @@ thread_local! {
 }
 
 /// Ends, when dropped, what `asking` began.
-pub(crate) struct Asked(Option<Asking>);
+pub(crate) struct Asked {
+    before: Option<Asking>,
+    left: Rc<RefCell<BTreeSet<String>>>,
+}
+
+impl Asked {
+    /// The patterns left to zsh since `asking` because the locales the
+    /// system lists do not put their files in one order.
+    pub(crate) fn left(&self) -> Vec<String> {
+        self.left.borrow().iter().cloned().collect()
+    }
+}
 
 impl Drop for Asked {
     fn drop(&mut self) {
-        ASKING.set(self.0.take());
+        ASKING.set(self.before.take());
     }
 }
 
@@ -106,13 +119,16 @@ impl Drop for Asked {
 /// asked of `zsh`, given `env`, and the answers kept in `cache`; `locale`
 /// is looked for in `search`. Elsewhere a pattern is left to zsh.
 pub(crate) fn asking(zsh: &Path, env: Vars, search: &[PathBuf], cache: &Cache) -> Asked {
+    let left = Rc::default();
     let asking = Asking {
         zsh: zsh.to_path_buf(),
         env,
         search: search.to_vec(),
         cache: cache.clone(),
+        left: Rc::clone(&left),
     };
-    Asked(ASKING.replace(Some(asking)))
+    let before = ASKING.replace(Some(asking));
+    Asked { before, left }
 }
 
 #[cfg(not(test))]
@@ -129,6 +145,7 @@ fn unasked() -> Option<Asking> {
         env: environment.inherited().zsh(),
         search: environment.path(),
         cache: Cache::default(),
+        left: Rc::default(),
     })
 }
 
@@ -154,11 +171,14 @@ pub(crate) fn generated(parts: &[Vec<Piece>], locale: Option<&Locale>) -> Option
     ];
     let key = Key::new(&identity, &asking.zsh, &asking.env);
     let (zsh, env) = (asking.zsh.clone(), asking.env.clone());
-    let printed = asking
+    let answer = asking
         .cache
         .get_or_run(key, || ask(&zsh, &env, &source, &orders))
-        .ok()?
         .ok()?;
+    if answer.as_ref().is_err_and(|failure| failure == DIFFERS) {
+        asking.left.borrow_mut().insert(source);
+    }
+    let printed = answer.ok()?;
     let words: Vec<String> = printed.split_terminator('\0').map(str::to_string).collect();
     listed.holds(parts, &words).then_some(words)
 }

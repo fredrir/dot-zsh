@@ -2657,6 +2657,11 @@ fn a_loop_whose_order_is_the_locales_stays_a_loop_until_the_locale_is_known() {
         bundle_text(root.path()).contains("for file in"),
         other.is_some()
     );
+    let note = format!(
+        "dot-zsh: {}/zsh/mixed/*.zsh(N): the order of these files is the locale's; left to zsh unless LANG, LC_ALL, LC_COLLATE and LC_CTYPE are in ambient\n",
+        root.path().display()
+    );
+    assert_eq!(built.stderr.contains(&note), other.is_some(), "{built:?}");
     assert_eq!(both("C"), "Ba\n");
     if let Some(other) = other {
         assert_eq!(both(other), "aB\n");

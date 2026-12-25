@@ -422,6 +422,7 @@ pub enum Diagnostic {
     },
     FoldFailed(String),
     CachedEvalUnparsed(Vec<String>),
+    LocaleOrders(String),
     CachedEvalUnheld {
         command: Vec<String>,
         reason: &'static str,
@@ -474,6 +475,11 @@ impl fmt::Display for Diagnostic {
                 formatter,
                 "cached_eval {}: output does not parse",
                 command.join(" ")
+            ),
+            Self::LocaleOrders(pattern) => write!(
+                formatter,
+                "{pattern}: the order of these files is the locale's; left to zsh unless \
+                 LANG, LC_ALL, LC_COLLATE and LC_CTYPE are in ambient"
             ),
             Self::CachedEvalUnheld { command, reason } => {
                 write!(
