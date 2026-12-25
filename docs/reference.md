@@ -24,6 +24,7 @@ Install with `cargo install --locked --git https://github.com/fredrir/dot-zsh`.
   - [Build cache](#build-cache)
   - [Unchanged inputs](#unchanged-inputs)
   - [Completion dump](#completion-dump)
+  - [Wordcode of the dump](#wordcode-of-the-dump)
 - [Compilation model](#compilation-model)
   - [Build order](#build-order)
   - [Bundle layout](#bundle-layout)
@@ -184,7 +185,8 @@ The `output` key in the config sets the build directory; the paths here use the 
 | `~/.cache/dot-zsh/zshrc.rcs.zsh` | Guard sourced by `~/.zshenv`; written only when every global startup file compiled. |
 | `~/.local/share/dot-zsh/helpers.zsh` | The [helpers](#helpers); written when missing or different. Its directory is `${XDG_DATA_HOME:-$HOME/.local/share}/dot-zsh`, not `output`. |
 | `$ZSH_CACHE_DIR/completions/_NAME` | Completion file an oh-my-zsh plugin's background job rewrites on each start; written by the build. |
-| `<dump>.fpath` | Stamp beside a completion dump, written by the first shell that ran a full `compinit` on it; see [Completion dump](#completion-dump). |
+| `<dump>.fpath` | Stamp beside a completion dump, written by each shell that ran a full `compinit` on it; see [Completion dump](#completion-dump). |
+| `<dump>.fpath.<id>`, `<dump>.fpath.<id>.zwc` | A second name for the dump's file and the wordcode compiled from it, for a dump with no `.zwc` beside it; see [Wordcode of the dump](#wordcode-of-the-dump). |
 | Target `profile` | `~/.zprofile` (macOS); the target's `profile` file is linked there. |
 
 ### Wordcode
@@ -230,27 +232,33 @@ What a build command read is not in the record; the [build cache](#build-cache) 
 
 ### Completion dump
 
-A `compinit` call whose options are only `-i`, `-u` and `-d FILE` is guarded: the bundle asks whether the dump is still the one a full `compinit` would accept, runs `compinit -C` with the same options when it is, and runs the call as written when it is not. `FILE` is plain, or holds only `$`, `{`, `}` expansions, quoted or not. The call is a statement of its own or the second of two commands joined by `&&` or `||`, as in `autoload -Uz compinit && compinit`. A call with `-C`, `-D`, `-w`, a redirection or an assignment, one that shares its line with another statement, and one in a function body stay as written.
+A `compinit` call whose options are only `-i`, `-u` and `-d FILE` is guarded: the bundle asks whether the dump is still the one a full `compinit` would accept, runs `compinit -C` with the same options when it is, and runs the call as written when it is not. `FILE` is plain, or holds only `$`, `{`, `}` expansions, quoted or not. The call is a statement of its own, one of several on a line, as in `autoload -Uz compinit; compinit`, or the second of two commands joined by `&&` or `||`, as in `autoload -Uz compinit && compinit`. A call with `-C`, `-D`, `-w`, a redirection or an assignment, one behind `noglob` or another word, one in a longer chain or in a chain that shares its line, and one in a function body stay as written.
 
 `<dump>.fpath` is the stamp the full path writes after `compinit` returns. `compinit -C` runs only while all of this holds:
 
 | Checked at each start | Why |
 | --- | --- |
 | The dump is a file and is not newer than its stamp. | Another shell rewrote the dump. |
-| zsh's version, `UID`, `EUID`, `EGID`, `LOGNAME`, the audit the call asks for (`-i`, `-u`, or neither), and `fpath` are the ones recorded. | The dump and the audit were for another shell, user or search path. |
-| Every `fpath` directory was last changed, by mtime and ctime, in a second before the full `compinit` began; no entry that was not a directory is one now. | A completion file was added, removed or renamed, or a directory replaced, or its owner or mode changed. |
+| The dump's first line names this zsh's version and as many completion files as the stamp counted. | This is the test a full `compinit` makes of a dump; a dump put in place for another search path fails it. |
+| zsh's version, `UID`, `EUID`, `EGID`, `LOGNAME`, the audit the call asks for (`-i`, `-u`, or neither), what the build told the guard about `getent`, and `fpath` are the ones recorded. | The dump and the audit were for another shell, user, search path or build. |
+| Every `fpath` directory was last changed, by mtime and ctime, in a second before the full `compinit` began, or holds as many completion files as the stamp counted in it; no entry that was not a directory is one now. | A completion file was added or removed. A file written again under its name, as a plugin's job or a shell that reads the sources does at each start, changes the directory and not the count, and a full `compinit` accepts the dump then too. |
+| With `-i` or neither: a directory that changed holds no completion file owned by someone other than root and the user. | `compaudit` would name the file. |
 | Every `fpath` directory reached through a symlink still resolves to the same directory. | A link moved to a directory that is itself old. |
-| With `-i` or neither: no parent of an `fpath` entry became writable by group or others, or owned by someone other than root and the user; one that already was is unchanged, and `/etc/group` is not newer than the stamp. | `compaudit` would answer differently. |
+| With `-i` or neither: no `fpath` entry or parent of one became writable by group or others, or owned by someone other than root and the user; one that already was is unchanged, and `/etc/group` is not newer than the stamp. | `compaudit` would answer differently. |
 | The clock is not before the recorded time and did not tick during the check. | The time comparison would not mean what it says. |
 | `compinit` and `compaudit` are autoload stubs. | The config defines its own. |
 
-The stamp is written only after a `compinit` that returned 0 and left `_comp_secure` unset, used the dump path the guard read, and found every `fpath` entry absolute; when `compinit` and `compaudit` come from one directory; and when `compaudit` left `getent` and `zstat` as the bundle will: after `compinit -C` the bundle defines the `getent` function `compaudit` defines where `getent` is not a command, and with `-i` or neither loads `zstat` where `compaudit` does. Where `compdump` is defined once `compinit` returns, so the dump may not have been read and checked by `compinit` itself, the dump is stamped only when its `#files` count and version are what a full `compinit` accepts.
+A completion file is one `compinit` counts: a name that starts with `_` and does not end in `~` or `.zwc`.
 
-What the guard does not see: an `fpath` entry that names another directory because a directory above it was renamed or a filesystem was mounted there, when the new directory was itself last changed before the full `compinit`; a completion file whose owner root changed without touching its directory; a group whose members changed outside `/etc/group`; and a file edited in place, which a full `compinit` does not see either. Each lasts until the next change the guard does see. After a change, the next start runs the full `compinit` once; a directory changed in the same second as that start costs one more.
+The stamp is written only after a `compinit` that returned 0 and left `_comp_secure` unset, used the dump path the guard read, and found every `fpath` entry absolute and free of pattern characters; when `compinit` and `compaudit` come from one directory; when the dump's first line names this zsh's version and the number of completion files the stamp counts; and when `compaudit` left `getent` and `zstat` as the bundle will.
+
+`compaudit` asks zsh's command table for `getent` and defines a `getent` function where that is no command; with `-i` or neither it loads `zstat` where `/proc` names the shell's program. After `compinit -C` the bundle does the same. Whether `getent` is a command is answered by the build where it answers `$commands[name]` (see [What a build fixes](#what-a-build-fixes)), so a start that takes `compinit -C` does not make zsh read every directory of `path`; where the build leaves the lookup to zsh, the bundle reads the table as `compaudit` does. A stamp is written only when the audit that just ran left `getent` as the build's answer says, so an answer that no longer holds keeps the full `compinit` until the next build.
+
+What the guard does not see: an `fpath` entry that names another directory because a directory above it was renamed or a filesystem was mounted there, when the new directory was itself last changed before the full `compinit`; a completion file whose owner root changed without touching its directory; a group whose members changed outside `/etc/group`; `getent` installed or removed since the build; and a file edited in place or written again under its name, which a full `compinit` does not see either. Each lasts until the next change the guard does see. After a change in the number of completion files, the next start runs the full `compinit` once.
 
 In oh-my-zsh's section the same guard also stands for `_omz_compdump_has_metadata`: the stamp records `$zcompdump_revision` and `$zcompdump_fpath` and is written only when the dump carries them, so a start that takes `compinit -C` does not read the dump twice more. This needs the section as oh-my-zsh has it now or had it before ohmyzsh/ohmyzsh#14328. For any other text the build prints `<file>: oh-my-zsh completion section: unrecognized definition <hash>; the dump is read for its metadata at every start`, and only the `compinit` calls in it are guarded; after a dump is rebuilt, that costs one more full `compinit`, because oh-my-zsh appends to the dump after the stamp is written.
 
-A build removes a dump whose completion functions changed, and removes `compdump` staging files (`<dump>.$HOST.<pid>`) older than a minute. A dump is one only with its stamp beside it. The build looks for it where each `compinit` call it compiles keeps it:
+A build removes a dump whose completion functions changed, with its stamp and wordcode, and removes `compdump` staging files (`<dump>.$HOST.<pid>`) older than a minute. A dump is one only with its stamp beside it. The build looks for it where each `compinit` call it compiles keeps it:
 
 | The call's dump | Where the build looks |
 | --- | --- |
@@ -260,6 +268,23 @@ A build removes a dump whose completion functions changed, and removes `compdump
 | `-d FILE`, the build does not know the directory, or knows none of the name | Every name that starts with `.zcompdump` in `${ZDOTDIR:-$HOME}`. |
 
 The build knows a variable the config sets to a value it can read. It does not know one the environment may set first, as `ZSH_COMPDUMP` and `ZSH_CACHE_DIR` are in oh-my-zsh, unless the variable is in `ambient`.
+
+### Wordcode of the dump
+
+`compinit` reads the dump as text unless a `.zwc` stands beside it. oh-my-zsh compiles one; a plain `compinit` call has none, and reading the text is most of what `compinit -C` then costs. The bundle does not write `<dump>.zwc`: zsh loads a `.zwc` from the same second as its source, the dump is rewritten by `compdump` in any shell, and a build cannot remove the old `.zwc` first as it does for the bundle, so a shell that reads the sources could run wordcode of a dump that is gone.
+
+Instead, the shell that writes a stamp gives the dump's file a second name, `<dump>.fpath.<id>` (a hard link), and compiles `<dump>.fpath.<id>.zwc` from it in the background: staged, synced, then renamed, like the bundle's own. zsh never looks for these names by itself. A later start that takes `compinit -C` passes `-d <dump>.fpath.<id>` after the call's own options and sets `_comp_dumpfile` back to the call's dump, while all of this holds:
+
+| Checked at each start | Why |
+| --- | --- |
+| No `<dump>.zwc` exists. | zsh's own rule decides then, as it does for the sources. |
+| `<dump>` and `<dump>.fpath.<id>` are one file. | `compdump` and anything else that moves a new dump into place leave the second name on the old file. |
+| That file is older than the wordcode. | Something wrote to the dump in place. |
+| No global alias is named like a word of the dump (`_name`, an option, a widget name), and none of `zle`, `bindkey`, `autoload`, `typeset`, `zmodload` is an alias. | The wordcode is compiled without aliases; the text would expand them. |
+
+The wordcode is compiled only from a dump that holds what `compdump` writes: array assignments of quoted words, and `zle`, `bindkey`, `autoload`, `typeset` and `zmodload` commands whose words are names, options and widget names. It is published only when the file was not written to between the moment before it was read and the moment after it was compiled. Not compiled: a dump with a `.zwc` beside it when the stamp is written, a dump in oh-my-zsh's section, and a dump on a file system without hard links or with timestamps too coarse to place the dump before the compile.
+
+What this does not see: a clock set back between two writes to the dump in place. The shell that writes the next stamp removes the names of an earlier one, and a build that removes a stale dump removes them with it.
 
 ## Compilation model
 
@@ -341,7 +366,7 @@ The bundle is the startup code for the machine as the build saw it. What the bui
 
 | Read at build time | By |
 | --- | --- |
-| Whether a name is a command on the search path, and where | `has_cmd`, `$+commands[name]`, `$commands[name]`, `add_plugins`, `cached_eval`. |
+| Whether a name is a command on the search path, and where | `has_cmd`, `$+commands[name]`, `$commands[name]`, `add_plugins`, `cached_eval`; for `getent`, the guard of a `compinit` call (see [Completion dump](#completion-dump)). |
 | Whether a file or directory is there | `add_path`, `add_fpath`, `add_plugin_path`, `add_plugins`, and file tests on absolute paths. |
 | The files a glob names | Words the build expands, for an absolute pattern. `for bin in "$dir"/*(N); do cached_eval "${bin:t}-completion" "$bin" --completions zsh; done` compiles the output of the files that were in `$dir` when the build ran. |
 | The text of a file | Inlined files. |
