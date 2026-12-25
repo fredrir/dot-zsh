@@ -2,11 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use glob::Pattern;
+
 use super::expand::{Env, Var};
 use super::options::{Opt, Options, Snapshot};
+use super::shared::Shared;
+use crate::exec::observe;
 use crate::syntax::List;
 
 const SPECIAL: &[&str] = &[
@@ -94,7 +99,7 @@ pub(crate) struct Function {
 
 impl PartialEq for Function {
     fn eq(&self, other: &Self) -> bool {
-        self.file == other.file && self.fingerprint == other.fingerprint
+        self.fingerprint == other.fingerprint && self.file == other.file
     }
 }
 
@@ -109,17 +114,17 @@ pub(crate) enum Attribute {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Names {
-    names: BTreeSet<String>,
+    names: Shared<BTreeSet<String>>,
     any: bool,
 }
 
 impl Names {
     fn insert(&mut self, name: String) -> bool {
-        self.names.insert(name)
+        !self.names.contains(&name) && self.names.insert(name)
     }
 
     fn remove(&mut self, name: &str) -> bool {
-        self.names.remove(name)
+        self.names.contains(name) && self.names.remove(name)
     }
 
     fn contains(&self, name: &str) -> bool {
@@ -135,16 +140,45 @@ impl Names {
     }
 
     fn clear(&mut self) {
-        self.names.clear();
+        empty(&mut self.names);
     }
 
     fn extend(&mut self, names: impl IntoIterator<Item = String>) {
-        self.names.extend(names);
+        for name in names {
+            self.insert(name);
+        }
     }
 
     fn merge(&mut self, other: &Names) {
-        self.extend(other.iter().cloned());
+        if !self.names.same(&other.names) {
+            let missing: Vec<&String> = other.iter().filter(|name| !self.contains(name)).collect();
+            self.extend(missing.into_iter().cloned());
+        }
         self.any |= other.any;
+    }
+}
+
+fn empty<T: Default + PartialEq>(shared: &mut Shared<T>) {
+    if **shared != T::default() {
+        *shared = Shared::default();
+    }
+}
+
+fn forget_key<V: Clone>(map: &mut Shared<BTreeMap<String, V>>, name: &str) {
+    if map.contains_key(name) {
+        map.remove(name);
+    }
+}
+
+fn put<V: Clone + PartialEq>(map: &mut Shared<BTreeMap<String, V>>, name: &str, value: V) {
+    if map.get(name) != Some(&value) {
+        map.insert(name.to_string(), value);
+    }
+}
+
+fn keep_where<V: Clone>(map: &mut Shared<BTreeMap<String, V>>, keep: impl Fn(&String, &V) -> bool) {
+    if map.iter().any(|(name, value)| !keep(name, value)) {
+        map.retain(|name, value| keep(name, value));
     }
 }
 
@@ -173,20 +207,22 @@ struct Frame {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct State {
-    vars: BTreeMap<String, Var>,
-    shapes: BTreeMap<String, String>,
-    snapshots: BTreeMap<String, Snapshot>,
-    causes: BTreeMap<String, BTreeSet<String>>,
-    ambient: BTreeMap<String, Option<String>>,
+    vars: Shared<BTreeMap<String, Var>>,
+    shapes: Shared<BTreeMap<String, String>>,
+    snapshots: Shared<BTreeMap<String, Snapshot>>,
+    causes: Shared<BTreeMap<String, BTreeSet<String>>>,
+    ambient: Shared<BTreeMap<String, Option<String>>>,
     forgotten: bool,
     exported: Names,
-    attributes: BTreeMap<String, Attribute>,
+    attributes: Shared<BTreeMap<String, Attribute>>,
     pub options: Options,
-    host: String,
-    path: Option<Vec<PathBuf>>,
-    pub functions: BTreeMap<String, Function>,
+    host: Shared<String>,
+    path: Option<Shared<Vec<PathBuf>>>,
+    pub functions: Shared<BTreeMap<String, Function>>,
     opaque: Names,
-    pub aliases: BTreeSet<String>,
+    // the statement after which any name may be a function
+    any_function_since: Option<String>,
+    pub aliases: Shared<BTreeSet<String>>,
     pub alias_table: super::alias::Table,
     pub omz_alias_styles: bool,
     styles: Names,
@@ -201,24 +237,25 @@ impl State {
         path: Vec<PathBuf>,
     ) -> Self {
         Self {
-            vars: BTreeMap::new(),
-            shapes: BTreeMap::new(),
-            snapshots: BTreeMap::new(),
-            causes: BTreeMap::new(),
+            vars: Shared::default(),
+            shapes: Shared::default(),
+            snapshots: Shared::default(),
+            causes: Shared::default(),
             forgotten: false,
             exported: ambient
                 .iter()
                 .filter(|(_, value)| value.is_some())
                 .map(|(name, _)| name.clone())
                 .collect(),
-            attributes: BTreeMap::new(),
+            attributes: Shared::default(),
             options: Options::default(),
-            ambient,
-            host,
-            path: Some(path),
-            functions: BTreeMap::new(),
+            ambient: ambient.into(),
+            host: host.into(),
+            path: Some(path.into()),
+            functions: Shared::default(),
             opaque: Names::default(),
-            aliases: BTreeSet::new(),
+            any_function_since: None,
+            aliases: Shared::default(),
             alias_table: super::alias::Table::default(),
             omz_alias_styles: false,
             styles: Names::default(),
@@ -228,9 +265,9 @@ impl State {
     }
 
     pub(crate) fn set(&mut self, name: &str, value: Var) {
-        self.shapes.remove(name);
-        self.snapshots.remove(name);
-        self.causes.remove(name);
+        forget_key(&mut self.shapes, name);
+        forget_key(&mut self.snapshots, name);
+        forget_key(&mut self.causes, name);
         if name == "argv" {
             self.set_positional(None);
         }
@@ -238,7 +275,7 @@ impl State {
         match self.options.get(Opt::AllExport) {
             _ if value == Var::Unset => {
                 self.exported.remove(name);
-                self.attributes.remove(name);
+                forget_key(&mut self.attributes, name);
             }
             Some(true) => {
                 self.exported.insert(name.to_string());
@@ -247,17 +284,13 @@ impl State {
             None => self.exported.any = true,
         }
         if name == "PATH" || name == "path" {
-            self.path = match &value {
-                Var::Scalar(value) => Some(search_path(OsStr::new(value))),
-                Var::Array(values) => Some(values.iter().map(PathBuf::from).collect()),
-                _ => None,
-            };
+            self.path = searched(&value);
             return;
         }
         if let Some(partner) = partner(name) {
-            self.vars.insert(partner.to_string(), Var::Unknown);
+            put(&mut self.vars, partner, Var::Unknown);
         }
-        self.vars.insert(name.to_string(), value);
+        put(&mut self.vars, name, value);
     }
 
     fn stored(&self, name: &str, value: Var) -> Var {
@@ -291,7 +324,7 @@ impl State {
         let names = [Some(name), partner(name)];
         for name in names.into_iter().flatten() {
             let strongest = strongest(self.attributes.get(name).copied(), attribute);
-            self.attributes.insert(name.to_string(), strongest);
+            put(&mut self.attributes, name, strongest);
             if attribute != Attribute::Readonly {
                 let current = self.var(name);
                 let value = self.stored(name, current);
@@ -301,19 +334,11 @@ impl State {
     }
 
     fn restore(&mut self, name: &str, value: Var) {
-        self.snapshots.remove(name);
-        self.causes.remove(name);
+        forget_key(&mut self.snapshots, name);
+        forget_key(&mut self.causes, name);
         match name {
-            "PATH" | "path" => {
-                self.path = match &value {
-                    Var::Array(values) => Some(values.iter().map(PathBuf::from).collect()),
-                    Var::Scalar(value) => Some(search_path(OsStr::new(value))),
-                    _ => None,
-                };
-            }
-            _ => {
-                self.vars.insert(name.to_string(), value);
-            }
+            "PATH" | "path" => self.path = searched(&value),
+            _ => put(&mut self.vars, name, value),
         }
     }
 
@@ -334,13 +359,9 @@ impl State {
 
     pub(crate) fn forget(&mut self, name: &str) {
         self.set(name, Var::Unknown);
-    }
-
-    // zsh gives these a value as it starts, whatever the environment held
-    pub(crate) fn set_by_shell(&self, name: &str) -> bool {
-        matches!(name, "ZSH_VERSION" | "ZSH_NAME" | "ZSH_PATCHLEVEL")
-            && !self.forgotten
-            && !self.vars.contains_key(name)
+        if name.split('[').next() == Some("commands") {
+            self.path = None;
+        }
     }
 
     pub(crate) fn shape(&self, name: &str) -> Option<&str> {
@@ -349,7 +370,7 @@ impl State {
 
     pub(crate) fn set_shape(&mut self, name: &str, shape: String) {
         if self.vars.get(name) == Some(&Var::Unknown) {
-            self.shapes.insert(name.to_string(), shape);
+            put(&mut self.shapes, name, shape);
         }
     }
 
@@ -366,7 +387,7 @@ impl State {
                 .iter()
                 .flat_map(|cause| self.root_causes(cause))
                 .collect();
-            self.causes.insert(name.to_string(), roots);
+            put(&mut self.causes, name, roots);
         }
     }
 
@@ -376,7 +397,7 @@ impl State {
 
     pub(crate) fn set_snapshot(&mut self, name: &str, snapshot: Snapshot) {
         if self.vars.get(name) == Some(&Var::Unknown) {
-            self.snapshots.insert(name.to_string(), snapshot);
+            put(&mut self.snapshots, name, snapshot);
         }
     }
 
@@ -411,11 +432,16 @@ impl State {
         !self.forgotten
     }
 
+    /// Whether nothing the build followed has assigned or unset the parameter since zsh started.
+    pub(crate) fn untouched(&self, name: &str) -> bool {
+        !self.forgotten && !self.vars.contains_key(name)
+    }
+
     pub(crate) fn forget_vars(&mut self) {
-        self.vars.clear();
-        self.shapes.clear();
-        self.snapshots.clear();
-        self.causes.clear();
+        empty(&mut self.vars);
+        empty(&mut self.shapes);
+        empty(&mut self.snapshots);
+        empty(&mut self.causes);
         self.forgotten = true;
         self.path = None;
         self.exported.any = true;
@@ -428,17 +454,19 @@ impl State {
     }
 
     pub(crate) fn define_opaque(&mut self, name: &str) {
-        self.functions.remove(name);
+        forget_key(&mut self.functions, name);
         self.opaque.insert(name.to_string());
     }
 
     pub(crate) fn remove_function(&mut self, name: &str) {
-        self.functions.remove(name);
+        forget_key(&mut self.functions, name);
         self.opaque.remove(name);
     }
 
     pub(crate) fn forget_functions(&mut self) {
-        self.functions.clear();
+        if !self.functions.is_empty() {
+            self.functions = Shared::default();
+        }
         self.opaque.clear();
         self.opaque.any = true;
     }
@@ -447,13 +475,28 @@ impl State {
         self.opaque.contains(name) || (!read && self.opaque.any)
     }
 
+    pub(crate) fn any_function(&self) -> bool {
+        self.opaque.any
+    }
+
+    /// The statement after which any name may be a function, where one is known.
+    pub(crate) fn any_function_since(&self) -> Option<&str> {
+        self.any_function_since.as_deref()
+    }
+
+    pub(crate) fn any_function_from(&mut self, statement: String) {
+        self.any_function_since.get_or_insert(statement);
+    }
+
     pub(crate) fn prepend_path(&mut self, dirs: &[PathBuf]) {
         if let Some(path) = &mut self.path {
             let mut next: Vec<PathBuf> = dirs.to_vec();
-            next.append(path);
+            next.extend(path.iter().cloned());
             let mut seen = BTreeSet::new();
             next.retain(|dir| seen.insert(dir.clone()));
-            *path = next;
+            if **path != next {
+                *path = next.into();
+            }
         }
     }
 
@@ -472,6 +515,33 @@ impl State {
                 .map(|dir| dir.join(name))
                 .find(|candidate| is_executable(candidate)),
         )
+    }
+
+    /// What zsh's command table holds for `name` once it has scanned the search
+    /// path: the first directory that lists the name, given only when that entry
+    /// is also the file zsh would run, so the answer is the same however the
+    /// table came to hold it. `None` when the two differ, or when the build does
+    /// not know the search path or that zsh scans all of it.
+    #[allow(clippy::option_option)]
+    pub(crate) fn listed(&self, name: &str) -> Option<Option<String>> {
+        let scans = self.options.get(Opt::HashListAll) == Some(true);
+        if name.is_empty() || name.contains('/') || !scans {
+            return None;
+        }
+        for dir in self.path.as_ref()? {
+            let dir = dir.to_str()?;
+            if !dir.starts_with('/') {
+                continue;
+            }
+            let file = format!("{dir}/{name}");
+            if absent(Path::new(&file))? {
+                continue;
+            }
+            let runs =
+                scanned(dir) && names(Path::new(dir), name) && is_executable(Path::new(&file));
+            return runs.then_some(Some(file));
+        }
+        Some(None)
     }
 
     pub(crate) fn push_frame(&mut self) {
@@ -518,7 +588,7 @@ impl State {
         if let Some(frame) = self.frames.last_mut() {
             frame.locals.entry(name.to_string()).or_insert(saved);
             self.exported.remove(name);
-            self.attributes.remove(name);
+            forget_key(&mut self.attributes, name);
         }
     }
 
@@ -539,9 +609,9 @@ impl State {
         self.zero = frame.zero;
         for (name, saved) in frame.locals {
             match saved.attribute {
-                Some(attribute) => self.attributes.insert(name.clone(), attribute),
-                None => self.attributes.remove(&name),
-            };
+                Some(attribute) => put(&mut self.attributes, &name, attribute),
+                None => forget_key(&mut self.attributes, &name),
+            }
             self.restore(&name, saved.var);
             self.export(&name, saved.exported);
         }
@@ -560,22 +630,8 @@ impl State {
         if self.zero != other.zero {
             self.zero = None;
         }
-        let names: BTreeSet<String> = self.vars.keys().chain(other.vars.keys()).cloned().collect();
-        for name in names {
-            let (mine, theirs) = (self.var(&name), other.var(&name));
-            if mine == theirs && mine != Var::Unknown {
-                continue;
-            }
-            let roots = |state: &State| match state.var(&name) {
-                Var::Unknown => state.root_causes(&name),
-                _ => BTreeSet::new(),
-            };
-            let mut joined = roots(self);
-            joined.extend(roots(other));
-            if joined != BTreeSet::from([name.clone()]) {
-                self.causes.insert(name.clone(), joined);
-            }
-            self.vars.insert(name, Var::Unknown);
+        for name in self.unsettled(other) {
+            self.merge_var(&name, other);
         }
         if self.path != other.path {
             self.path = None;
@@ -583,36 +639,98 @@ impl State {
         self.exported.merge(&other.exported);
         self.merge_attributes(other);
         self.options.merge(&other.options);
-        let redefined: Vec<String> = self
-            .functions
-            .iter()
-            .filter(|(name, function)| {
-                other
-                    .functions
-                    .get(*name)
-                    .is_some_and(|other| other != *function)
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        self.functions
-            .retain(|name, function| other.functions.get(name) == Some(function));
-        self.opaque.extend(redefined);
+        self.merge_functions(other);
         self.opaque.merge(&other.opaque);
-        self.aliases.retain(|name| other.aliases.contains(name));
+        if self.any_function_since.is_none() {
+            self.any_function_since
+                .clone_from(&other.any_function_since);
+        }
+        if !self.aliases.same(&other.aliases)
+            && self
+                .aliases
+                .iter()
+                .any(|name| !other.aliases.contains(name))
+        {
+            self.aliases.retain(|name| other.aliases.contains(name));
+        }
         self.alias_table.merge(&other.alias_table);
         self.omz_alias_styles |= other.omz_alias_styles;
         self.styles.merge(&other.styles);
-        self.shapes
-            .retain(|name, shape| other.shape(name) == Some(shape.as_str()));
-        self.snapshots
-            .retain(|name, snapshot| other.snapshots.get(name) == Some(snapshot));
+        if !self.shapes.same(&other.shapes) {
+            keep_where(&mut self.shapes, |name, shape| {
+                other.shape(name) == Some(shape.as_str())
+            });
+        }
+        if !self.snapshots.same(&other.snapshots) {
+            keep_where(&mut self.snapshots, |name, snapshot| {
+                other.snapshots.get(name) == Some(snapshot)
+            });
+        }
+    }
+
+    /// The parameters either side holds that merging may change: all but
+    /// those both hold with one known value, or as unknown for one reason.
+    /// A name `var` does not look up in `vars` is never left out.
+    fn unsettled(&self, other: &State) -> Vec<String> {
+        let read_elsewhere = |name: &str| {
+            name == "PATH" || name == "path" || name.bytes().all(|byte| byte.is_ascii_digit())
+        };
+        if self.vars.same(&other.vars) && self.causes.same(&other.causes) {
+            let elsewhere = self.vars.keys().filter(|name| read_elsewhere(name));
+            return elsewhere.cloned().collect();
+        }
+        let settled = |name: &String, mine: &Var| {
+            !read_elsewhere(name)
+                && other.vars.get(name) == Some(mine)
+                && (*mine != Var::Unknown || self.causes.get(name) == other.causes.get(name))
+        };
+        let mine = self.vars.iter().filter(|(name, var)| !settled(name, var));
+        let theirs = other.vars.keys();
+        mine.map(|(name, _)| name)
+            .chain(theirs.filter(|name| !self.vars.contains_key(*name)))
+            .cloned()
+            .collect()
+    }
+
+    fn merge_var(&mut self, name: &str, other: &State) {
+        let (mine, theirs) = (self.var(name), other.var(name));
+        if mine == theirs && mine != Var::Unknown {
+            return;
+        }
+        let roots = |state: &State| match state.var(name) {
+            Var::Unknown => state.root_causes(name),
+            _ => BTreeSet::new(),
+        };
+        let mut joined = roots(self);
+        joined.extend(roots(other));
+        if joined != BTreeSet::from([name.to_string()]) {
+            put(&mut self.causes, name, joined);
+        }
+        put(&mut self.vars, name, Var::Unknown);
     }
 
     fn merge_attributes(&mut self, other: &State) {
         for (name, attribute) in &other.attributes {
             let strongest = strongest(self.attributes.get(name).copied(), *attribute);
-            self.attributes.insert(name.clone(), strongest);
+            put(&mut self.attributes, name, strongest);
         }
+    }
+
+    fn merge_functions(&mut self, other: &State) {
+        if self.functions.same(&other.functions) {
+            return;
+        }
+        let theirs = |name: &String| other.functions.get(name);
+        let redefined: Vec<String> = self
+            .functions
+            .iter()
+            .filter(|(name, function)| theirs(name).is_some_and(|other| other != *function))
+            .map(|(name, _)| name.clone())
+            .collect();
+        keep_where(&mut self.functions, |name, function| {
+            theirs(name) == Some(function)
+        });
+        self.opaque.extend(redefined);
     }
 }
 
@@ -641,7 +759,7 @@ impl Env for State {
             return Var::Unknown;
         }
         match name {
-            "HOST" => return Var::Scalar(self.host.clone()),
+            "HOST" => return Var::Scalar(self.host.to_string()),
             "IFS" => return Var::Scalar(" \t\n\0".to_string()),
             _ => {}
         }
@@ -683,6 +801,14 @@ fn partner(name: &str) -> Option<&'static str> {
     }
 }
 
+fn searched(value: &Var) -> Option<Shared<Vec<PathBuf>>> {
+    match value {
+        Var::Scalar(value) => Some(search_path(OsStr::new(value)).into()),
+        Var::Array(values) => Some(values.iter().map(PathBuf::from).collect()),
+        _ => None,
+    }
+}
+
 pub(crate) fn search_path(value: &OsStr) -> Vec<PathBuf> {
     match value.is_empty() {
         true => Vec::new(),
@@ -691,7 +817,27 @@ pub(crate) fn search_path(value: &OsStr) -> Vec<PathBuf> {
 }
 
 fn is_executable(path: &Path) -> bool {
-    crate::exec::observe::is_executable(path)
+    observe::is_executable(path)
+}
+
+fn absent(path: &Path) -> Option<bool> {
+    match observe::symlink_metadata(path) {
+        Ok(_) => Some(false),
+        Err(error) => {
+            matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory).then_some(true)
+        }
+    }
+}
+
+// zsh scans a directory for its table when the name is absolute with no `.` or `..` part
+fn scanned(dir: &str) -> bool {
+    dir.starts_with('/') && !dir.split('/').any(|part| matches!(part, "." | ".."))
+}
+
+// a directory listing gives the name as it is spelled, and never `.` or `..`
+fn names(dir: &Path, name: &str) -> bool {
+    observe::read_dir_matching(dir, &Pattern::escape(name))
+        .is_ok_and(|entries| entries.flatten().any(|entry| entry.file_name() == name))
 }
 
 #[cfg(test)]

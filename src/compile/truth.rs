@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::syntax::{Command, Cond, List, Logic, Part, Program, Simple, Sublist, Word};
+use crate::syntax::{Command, Cond, List, Logic, Operation, Part, Program, Simple, Sublist, Word};
 
 use super::Compiler;
 use super::rules::{self, Helper};
@@ -62,19 +62,14 @@ impl Compiler {
                             && self.helper_matches(Helper::HasCmd) =>
                     {
                         let name = expand::arg(name, self.env(decide))?;
-                        Some(self.progress.state.command(&name)?.is_some())
+                        Some(self.progress.state.listed(&name)?.is_some())
                     }
                     [test, operator, operand, close]
                         if test.text() == "["
                             && close.text() == "]"
                             && matches!(operator.text(), "-n" | "-z") =>
                     {
-                        let words = expand::words(operand, self.env(decide));
-                        let value = words.and_then(|words| match words.as_slice() {
-                            [value] => Some(value.clone()),
-                            _ => None,
-                        });
-                        self.filled(value, quoted(operand.text()), decide)
+                        self.one_word_filled(operand, decide)
                             .map(|filled| filled == (operator.text() == "-n"))
                     }
                     [test, left, operator, right, close]
@@ -111,14 +106,16 @@ impl Compiler {
                 {
                     return Some(truth);
                 }
-                let value = expand::scalar(operand, env);
-                if let "-n" | "-z" = operator.text() {
-                    let read = operand.text();
-                    let filled = self.filled(value, quoted(read).or(Some(read)), decide)?;
-                    return Some(filled == (operator.text() == "-n"));
+                if decide == Decide::State
+                    && matches!(operator.text(), "-n" | "-z")
+                    && self.set_by_zsh(operand)
+                {
+                    return Some(operator.text() == "-n");
                 }
-                let value = value?;
+                let value = expand::scalar(operand, env)?;
                 match operator.text() {
+                    "-n" => Some(!value.is_empty()),
+                    "-z" => Some(value.is_empty()),
                     _ if decide == Decide::Commands || !value.starts_with('/') => None,
                     "-e" | "-a" => Some(observe::exists(Path::new(&value))),
                     "-f" => Some(observe::is_file(Path::new(&value))),
@@ -138,7 +135,11 @@ impl Compiler {
                 if let Some(truth) = self.caller_is(left.text(), name, decide) {
                     return Some(truth == (operator != "!="));
                 }
-                let left = expand::scalar(left, env).or_else(|| self.emulation(left, decide))?;
+                let left = match expand::scalar(left, env) {
+                    Some(left) => left,
+                    None if decide == Decide::State => self.mode_printed(left)?.to_string(),
+                    None => return None,
+                };
                 let pattern = expand::pattern(right, env)?;
                 let options = glob::MatchOptions {
                     case_sensitive: true,
@@ -151,27 +152,51 @@ impl Compiler {
         }
     }
 
-    // whether one word is a string with something in it: a value the build knows, or a parameter zsh itself sets when it starts
-    fn filled(&self, value: Option<String>, read: Option<&str>, decide: Decide) -> Option<bool> {
-        if let Some(value) = value {
-            return Some(!value.is_empty());
-        }
-        let read = read?;
-        let name = read
-            .strip_prefix("${")
-            .and_then(|rest| rest.strip_suffix('}'))
-            .or_else(|| read.strip_prefix('$'))?;
-        (decide == Decide::State && self.progress.state.set_by_shell(name)).then_some(true)
-    }
-
-    // `$(emulate)` names the emulation, which is zsh's own until startup code changes it
-    fn emulation(&self, word: &Word, decide: Decide) -> Option<String> {
-        let top = decide == Decide::State && !self.progress.state.in_function();
-        let asked = matches!(word.text(), "$(emulate)" | "\"$(emulate)\"");
-        (top && asked && self.emulation_is_zsh()).then(|| "zsh".to_string())
-    }
-
     // at startup `$funcstack[1]` is a path, `(anon)`, `(eval)`, a bundle wrapper or a function a call runs
+    // `[` drops a word that expands to nothing, and then tests its operator instead
+    fn one_word_filled(&self, operand: &Word, decide: Decide) -> Option<bool> {
+        let state = &self.progress.state;
+        if decide == Decide::Commands
+            || state.functions.contains_key("[")
+            || state.opaque("[", false)
+        {
+            return None;
+        }
+        if self.set_by_zsh(operand) {
+            return Some(true);
+        }
+        match expand::words(operand, state)?.as_slice() {
+            [value] => Some(!value.is_empty()),
+            _ => None,
+        }
+    }
+
+    // zsh starts with its version in `ZSH_VERSION`, and only an assignment empties it
+    fn set_by_zsh(&self, operand: &Word) -> bool {
+        let Some(parts) = operand.parts() else {
+            return false;
+        };
+        let param = match parts.list.as_slice() {
+            [Part::Param(param)] => param,
+            [Part::Double(inner)] => match inner.as_slice() {
+                [Part::Param(param)] => param,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let plain = match &param.operation {
+            Operation::None => true,
+            Operation::Default { word, .. } => word
+                .iter()
+                .all(|part| matches!(part, Part::Text { text, .. } if text.is_empty())),
+            _ => false,
+        };
+        plain
+            && param.subscript.is_none()
+            && NEVER_EMPTY.contains(&param.name.as_str())
+            && self.progress.state.untouched(&param.name)
+    }
+
     fn caller_is(&self, left: &str, name: Option<String>, decide: Decide) -> Option<bool> {
         let unquoted = left.trim_matches('"');
         if decide == Decide::Commands || !matches!(unquoted, "$funcstack[1]" | "${funcstack[1]}") {
@@ -232,13 +257,13 @@ impl Compiler {
         }
         if let Some(name) = command_test_expansion(expr) {
             let name = expand::scalar(&script::word(name), self.env(decide))?;
-            return Some(self.progress.state.command(&name)?.is_some());
+            return Some(self.progress.state.listed(&name)?.is_some());
         }
         if let Some(number) = self.number(expr, decide) {
             return Some(number);
         }
         let (name, negated) = walk::command_test(expr)?;
-        Some(self.progress.state.command(name)?.is_some() != negated)
+        Some(self.progress.state.listed(name)?.is_some() != negated)
     }
 
     // one `${...}` expansion whose value is a decimal number: no name to assign, no operator to apply
@@ -295,6 +320,8 @@ impl Compiler {
 
 const PARAMETER: &str = "zsh/parameter";
 
+const NEVER_EMPTY: [&str; 1] = ["ZSH_VERSION"];
+
 // digits zsh reads as one integer, whatever its integer width
 const MAX_DIGITS: usize = 18;
 
@@ -333,11 +360,6 @@ const PARAMETER_MODULE: &[&str] = &[
     "userdirs",
     "usergroups",
 ];
-
-fn quoted(text: &str) -> Option<&str> {
-    text.strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-}
 
 fn split_at_last_top_level<'a>(expr: &'a str, operator: &str) -> Option<(&'a str, &'a str)> {
     let mut depth = 0usize;

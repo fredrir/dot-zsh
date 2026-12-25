@@ -11,11 +11,15 @@ pub(crate) mod completions;
 pub(crate) mod constants;
 pub(crate) mod defer;
 mod effects;
+mod exits;
 mod functions;
 mod inputs;
 mod ledger;
+mod lookups;
 mod loops;
+mod refusals;
 pub(crate) mod regenerate;
+mod returns;
 mod rollback;
 mod rules;
 mod scope;
@@ -27,6 +31,7 @@ mod text;
 mod truth;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::diag::{Declined, Diagnostic, Diagnostics, Error, Result};
@@ -118,6 +123,9 @@ pub(crate) struct Compiler {
     drains: Vec<Option<usize>>,
     scopes: Vec<barrier::Scoped>,
     parts: Option<defer::Parts>,
+    lookups: Vec<(Range<usize>, String)>,
+    returns: returns::Hidden,
+    stops: bool,
 }
 
 impl Compiler {
@@ -142,6 +150,9 @@ impl Compiler {
             drains: Vec::new(),
             scopes: Vec::new(),
             parts: None,
+            lookups: Vec::new(),
+            returns: returns::Hidden::default(),
+            stops: false,
         }
     }
 
@@ -270,28 +281,23 @@ impl Compiler {
                 .set_zero(Some(path.display().to_string()))
         });
         let barriers = self.progress.ledger.barriers.len();
-        let (ended, exits) = self.without_loop_control(|this| {
-            this.exit_frame(|this| this.compile_lists(script, &mut edits, cx, !whole))
+        let outer = self.returns.enter();
+        let (ended, left) = self.sourcing(whole, |this| {
+            this.without_loop_control(|this| match whole {
+                true => (this.compile_lists(script, &mut edits, cx, false), true),
+                false => this.body(|this| this.compile_lists(script, &mut edits, cx, true)),
+            })
         });
         self.place_barriers(script, barriers, &mut edits);
-        self.ended_shell = ended && exits.is_empty();
-        self.join_exits(exits);
+        let hidden = self.returns.leave(outer);
+        self.ended_shell = ended && !left;
         if let Some(zero) = zero {
             self.progress.state.set_zero(zero);
         }
         if cx.analysis {
             return Ok(String::new());
         }
-        let returns = match cx.mode {
-            Mode::Plain | Mode::Startup => {
-                walk::file_returns(&script.program.lists).ok_or(Declined::SubshellReturn)?
-                    - edits.returns_omitted
-            }
-            _ => 0,
-        };
-        if edits.returns_rewritten != returns {
-            return Err(Declined::TopLevelReturn);
-        }
+        let returns = returns_rewritten(script, &edits, hidden, cx.mode)?;
         let scan = scan::within(&script.program.lists, 0);
         let stray_prompt = scan.zero_refs.iter().any(|zero| match zero.form {
             ZeroForm::Prompt { file } => {
@@ -366,6 +372,24 @@ impl Compiler {
         if !self.progress.helpers.contains(&helper) {
             self.progress.helpers.push(helper);
         }
+    }
+}
+
+// How many returns of a file the text layer rewrote; a file compiled into the bundle may hold no other.
+fn returns_rewritten(
+    script: &Script,
+    edits: &Edits,
+    hidden: Option<Declined>,
+    mode: Mode,
+) -> Result<usize, Declined> {
+    if !mode.file_scoped() {
+        return Ok(0);
+    }
+    hidden.map_or(Ok(()), Err)?;
+    let stated = walk::file_returns(&script.program.lists).ok_or(Declined::SubshellReturn)?;
+    match edits.returns_rewritten == stated - edits.returns_omitted {
+        true => Ok(edits.returns_rewritten),
+        false => Err(Declined::TopLevelReturn),
     }
 }
 

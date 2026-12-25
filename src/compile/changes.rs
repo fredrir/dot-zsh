@@ -106,6 +106,7 @@ pub(super) fn builtin_touches(
         "hash" if operands.iter().any(|operand| operand.contains('=')) => named(&["path"]),
         "unhash" if flags.contains('f') => defines(Namespace::Function, &operands),
         "unhash" if flags.contains(['a', 's']) => defines(Namespace::Alias, &operands),
+        "unhash" => named(&["path"]),
         "functions" if flags.contains('c') => {
             defines(Namespace::Function, operands.get(1..).unwrap_or_default())
         }

@@ -23,6 +23,7 @@ impl Compiler {
         if self.aliased(simple, cx) {
             return (None, false);
         }
+        self.command_may_stop(simple);
         let expansions = self.record_expansions(simple);
         self.apply(&expansions);
         if simple.words.is_empty() {
@@ -51,6 +52,7 @@ impl Compiler {
     }
 
     fn run(&mut self, simple: &Simple, rewrite: bool, cx: &Cx) -> (Option<String>, bool) {
+        self.command_may_return(simple, cx);
         let Some(invoked) = self.invoked(simple) else {
             return (None, false);
         };
@@ -89,10 +91,7 @@ impl Compiler {
         }
         match command {
             Some(Known::Return) => {
-                let state = self.progress.state.clone();
-                if let Some(exits) = self.progress.exits.last_mut() {
-                    exits.push(state);
-                }
+                self.leaves();
                 (None, true)
             }
             Some(Known::Exit) => (None, true),

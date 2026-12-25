@@ -193,7 +193,7 @@ fn else_body(text: &str) -> Vec<List> {
     let Command::If(node) = &program.lists[0].sublist.pipe.command else {
         panic!("if expected");
     };
-    node.else_.as_ref().unwrap().lists.clone()
+    node.else_.as_ref().unwrap().lists.to_vec()
 }
 
 #[test]

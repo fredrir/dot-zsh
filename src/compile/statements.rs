@@ -88,7 +88,8 @@ impl Compiler {
         }
     }
 
-    // one barrier may stand in a list, and what it runs ahead of ends where the list does
+    // one barrier may stand in a list, and what it runs ahead of ends where the list does;
+    // the lookups answered for a statement hold for its own text only
     fn walk_lists(
         &mut self,
         script: &Script,
@@ -100,7 +101,9 @@ impl Compiler {
     ) -> bool {
         self.drains.push(None);
         self.nest_parts(true);
+        let outer = std::mem::take(&mut self.lookups);
         let ended = self.walk_segments(script, lists, segments, events, edits, cx);
+        self.lookups = outer;
         self.nest_parts(false);
         let drain = self.drains.pop().flatten();
         self.rejoin(drain);
@@ -227,6 +230,7 @@ impl Compiler {
         cx: &Cx,
     ) -> (Option<String>, bool) {
         let cx = &cx.at_line(list.line);
+        self.lookups = self.lookups(script, lines.map(|_| list), cx);
         let place = std::mem::replace(&mut self.place, cx.location());
         let dead = self.dead;
         self.dead |= cx.scope.dead;
@@ -339,13 +343,14 @@ impl Compiler {
                 (None, false)
             }
             Command::Try(node) => {
-                let ends = self.without_loop_control(|this| {
-                    this.lists(script, &node.body.lists, false, edits, cx)
+                let (ends, left) = self.without_loop_control(|this| {
+                    this.tried(|this| this.lists(script, &node.body.lists, false, edits, cx))
                 });
-                (
-                    None,
-                    self.lists(script, &node.always.lists, false, edits, cx) || ends,
-                )
+                let ends = self.lists(script, &node.always.lists, false, edits, cx) || ends;
+                if left {
+                    self.leaves();
+                }
+                (None, ends)
             }
             Command::Redirected(inner, _) => {
                 self.forget_node(cmd);

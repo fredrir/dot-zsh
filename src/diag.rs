@@ -285,6 +285,8 @@ pub enum Unknowable {
     Parameter(String),
     #[error("function not read")]
     FunctionNotRead,
+    #[error("may be a function since {0}")]
+    MayBeFunction(String),
     #[error("text does not parse")]
     Unparsed,
     #[error("file unreadable")]
@@ -323,6 +325,8 @@ pub enum Declined {
     SubshellReturn,
     #[error("top-level return not rewritable")]
     TopLevelReturn,
+    #[error("a command or eval the build cannot read may return")]
+    MayReturn,
     #[error("prompt file reference not rewritable")]
     PromptReference,
     #[error("$0 reference with no source file")]

@@ -1,12 +1,12 @@
 use std::ops::{Range, RangeInclusive};
 
-use crate::syntax::{ArmEnd, Case, If, List, Logic, Program, Sublist};
+use crate::syntax::{ArmEnd, Case, Command, If, List, Logic, Program, Sublist};
 
 use super::truth::Decide;
 use super::{Compiler, Cx};
 use crate::eval::state::State;
 use crate::syntax::edits::Edits;
-use crate::syntax::scan;
+use crate::syntax::scan::{self, ZeroForm};
 use crate::syntax::script::{self, Script, Segment};
 use crate::syntax::walk;
 
@@ -19,6 +19,20 @@ impl Compiler {
         edits: &mut Edits,
         cx: &Cx,
     ) -> (Option<String>, bool) {
+        let from = lines.map_or(list.span.start, |lines| script.byte_range(lines).start);
+        self.chain_from(script, list, lines, from, edits, cx)
+    }
+
+    // `from` is where the text of this chain starts once the tests before it are cut
+    fn chain_from(
+        &mut self,
+        script: &Script,
+        list: &List,
+        lines: Option<&RangeInclusive<usize>>,
+        from: usize,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) -> (Option<String>, bool) {
         let sublist = &list.sublist;
         let simple_chain = sublist.pipe.next.is_none()
             && sublist.next.as_ref().is_some_and(|(_, rest)| {
@@ -26,7 +40,9 @@ impl Compiler {
             });
         let Some((operator, rest)) = sublist.next.as_ref().filter(|_| simple_chain) else {
             self.probe_modules(std::slice::from_ref(list));
-            return (None, self.follow_chain(script, list, edits, cx));
+            let led = lines.and_then(|lines| self.led_chain(script, list, lines, from, edits, cx));
+            return led
+                .unwrap_or_else(|| (None, self.follow_chain(script, list, lines, edits, cx)));
         };
         self.probe_modules(std::slice::from_ref(list));
         let truth = self
@@ -45,18 +61,23 @@ impl Compiler {
         };
         let gone = fixed
             .is_some_and(|lines| runs == Some(false) || chained(script, list, lines).is_some());
+        let before = edits.len();
         match truth {
             Some(_) if gone => {}
             Some(_) => self.record_test(&sublist.pipe.command),
-            None => drop(self.command(script, &sublist.pipe.command, None, edits, cx)),
+            None => {
+                let owned = leads(list, lines);
+                self.lead(script, &sublist.pipe.command, owned, edits, cx);
+            }
         }
+        let led = lines.filter(|_| edits.len() != before);
         match runs {
             Some(true) => {
                 let before = edits.len();
                 let (replacement, ends) =
                     self.command(script, &rest.pipe.command, lines, edits, cx);
                 if let (None, Some(lines)) = (&replacement, fixed) {
-                    self.strip_test(script, list, lines, before, edits, cx);
+                    self.strip_test(script, list, lines, from..before, edits, cx);
                 }
                 (replacement, ends)
             }
@@ -83,18 +104,103 @@ impl Compiler {
                 } else {
                     self.progress.state.merge(&saved);
                 }
+                if let Some(lines) = led {
+                    self.rest_layer(script, list, lines, edits, cx);
+                }
                 (None, false)
             }
         }
     }
 
-    fn follow_chain(&mut self, script: &Script, list: &List, edits: &mut Edits, cx: &Cx) -> bool {
+    // The command in front of a chain runs once, where the chain stands: the
+    // lines of an anonymous function there are compiled like those of one that
+    // stands alone.
+    fn lead(
+        &mut self,
+        script: &Script,
+        command: &Command,
+        owned: bool,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) -> bool {
+        match command {
+            Command::Function(node) if owned && node.is_anonymous() => {
+                self.anonymous(script, node, true, edits, cx);
+                false
+            }
+            _ => self.command(script, command, None, edits, cx).1,
+        }
+    }
+
+    // what follows a command whose own lines were rewritten has no other text layer
+    fn rest_layer(
+        &mut self,
+        script: &Script,
+        list: &List,
+        lines: &RangeInclusive<usize>,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) {
+        let Some(command) = following(script, list, lines) else {
+            return;
+        };
+        let range = command.span.start..script.byte_range(lines).end;
+        let commands = std::slice::from_ref(&command);
+        self.text_layer(script, range, command.line, commands, edits, cx);
+    }
+
+    // Three or more commands behind a first test the build fixes. When the test
+    // lets the next command run, the chain is what follows the test. When it
+    // does not and every later command hangs on the same answer, none of it runs.
+    fn led_chain(
+        &mut self,
+        script: &Script,
+        list: &List,
+        lines: &RangeInclusive<usize>,
+        from: usize,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) -> Option<(Option<String>, bool)> {
+        let sublist = &list.sublist;
+        let (operator, rest) = sublist.next.as_ref().filter(|_| cx.eliminates())?;
+        let truth = self.pipe_truth(sublist, Decide::Commands)?;
+        if truth != (*operator == Logic::And) {
+            let hangs = std::iter::successors(rest.next.as_ref(), |(_, next)| next.next.as_ref())
+                .all(|(later, _)| later == operator);
+            let dropped = tail(list, rest, list.line);
+            let returns = dropped_returns(std::slice::from_ref(&dropped), cx);
+            return hangs.then(|| {
+                drop_code(script, script.byte_range(lines), None, returns, edits);
+                let status = if truth { ":\n" } else { "! :\n" };
+                (Some(status.to_string()), false)
+            });
+        }
+        let command = chained(script, list, lines)?;
+        let before = edits.len();
+        let start = command.span.start;
+        let (replacement, ends) = self.chain_from(script, &command, Some(lines), start, edits, cx);
+        if replacement.is_none() {
+            self.strip_test(script, list, lines, from..before, edits, cx);
+        }
+        Some((replacement, ends))
+    }
+
+    fn follow_chain(
+        &mut self,
+        script: &Script,
+        list: &List,
+        lines: Option<&RangeInclusive<usize>>,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) -> bool {
         let first = &list.sublist;
         let saved = self.progress.state.clone();
         let mut paths: Vec<(State, Option<bool>)> = Vec::new();
-        if let Step::Exits(status) = self.chain_step(script, first, edits, cx) {
+        let before = edits.len();
+        if let Step::Exits(status) = self.chain_step(script, first, leads(list, lines), edits, cx) {
             paths.push((self.progress.state.clone(), status));
         }
+        let led = lines.filter(|_| edits.len() != before);
         let mut node = first;
         let unsure = cx.on_some_paths();
         while let Some((operator, next)) = &node.next {
@@ -114,7 +220,7 @@ impl Compiler {
                     self.progress.state = state;
                     let link = Some((*operator, next.start));
                     let opened = self.open_barrier(script, list, link, cx);
-                    let step = self.chain_step(script, next, edits, cx);
+                    let step = self.chain_step(script, next, false, edits, cx);
                     let drain = self.close_barrier(opened);
                     self.rejoin(drain);
                     if let Step::Exits(status) = step {
@@ -133,10 +239,20 @@ impl Compiler {
             state.merge(other);
         }
         self.progress.state = state;
+        if let Some(lines) = led {
+            self.rest_layer(script, list, lines, edits, cx);
+        }
         false
     }
 
-    fn chain_step(&mut self, script: &Script, node: &Sublist, edits: &mut Edits, cx: &Cx) -> Step {
+    fn chain_step(
+        &mut self,
+        script: &Script,
+        node: &Sublist,
+        owned: bool,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) -> Step {
         if let Some(truth) = self.pipe_truth(node, Decide::State) {
             self.record_test(&node.pipe.command);
             return Step::Exits(Some(truth));
@@ -148,9 +264,9 @@ impl Compiler {
         }
         let piped = cx.redirected();
         let cx = if node.pipe.next.is_some() { &piped } else { cx };
-        match self.command(script, &stage.command, None, edits, cx) {
-            (_, true) => Step::EndsShell,
-            (_, false) => Step::Exits(None),
+        match self.lead(script, &stage.command, owned, edits, cx) {
+            true => Step::EndsShell,
+            false => Step::Exits(None),
         }
     }
 
@@ -339,12 +455,13 @@ impl Compiler {
         })
     }
 
+    // `cut` is where the test's text starts and how many edits there were before its command
     fn strip_test(
         &mut self,
         script: &Script,
         list: &List,
         lines: &RangeInclusive<usize>,
-        before: usize,
+        cut: Range<usize>,
         edits: &mut Edits,
         cx: &Cx,
     ) {
@@ -353,16 +470,32 @@ impl Compiler {
         };
         let range = script.byte_range(lines);
         let start = command.span.start;
-        if edits.len() == before {
+        if edits.len() == cut.end {
             let commands = std::slice::from_ref(&command);
             self.text_layer(script, start..range.end, command.line, commands, edits, cx);
         }
-        edits.replace_bytes(range.start..start, String::new());
+        edits.replace_bytes(cut.start..start, String::new());
     }
 }
 
-// the command a test guards, when the test can be cut from in front of it
+// the commands a test guards, when the test can be cut from in front of them
+// Whether the command in front of this chain may have its lines rewritten. A
+// name asked of the prompt is rewritten for the statement as a whole.
+fn leads(list: &List, lines: Option<&RangeInclusive<usize>>) -> bool {
+    let sublist = &list.sublist;
+    let alone = sublist.next.is_some() && !sublist.coproc && sublist.pipe.next.is_none();
+    let asks_prompt = || {
+        let refs = scan::within(std::slice::from_ref(list), 0).zero_refs;
+        refs.iter().any(|zero| zero.form != ZeroForm::Name)
+    };
+    lines.is_some() && alone && !asks_prompt()
+}
+
 fn chained(script: &Script, list: &List, lines: &RangeInclusive<usize>) -> Option<List> {
+    following(script, list, lines).filter(|command| !walk::reads_status(command))
+}
+
+fn following(script: &Script, list: &List, lines: &RangeInclusive<usize>) -> Option<List> {
     let (_, rest) = list.sublist.next.as_ref()?;
     let range = script.byte_range(lines);
     let text = &script.text[range.clone()];
@@ -370,14 +503,18 @@ fn chained(script: &Script, list: &List, lines: &RangeInclusive<usize>) -> Optio
         .start
         .checked_sub(range.start)
         .filter(|split| *split <= text.len())?;
-    let command = List {
-        sublist: (**rest).clone(),
+    let line = *lines.start() + text[..split].matches('\n').count();
+    Some(tail(list, rest, line))
+}
+
+fn tail(list: &List, rest: &Sublist, line: usize) -> List {
+    List {
+        sublist: rest.clone(),
         background: list.background,
         disown: list.disown,
         span: rest.start..list.span.end,
-        line: *lines.start() + text[..split].matches('\n').count(),
-    };
-    (!walk::reads_status(&command)).then_some(command)
+        line,
+    }
 }
 
 struct Kept {

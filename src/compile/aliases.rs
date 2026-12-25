@@ -14,7 +14,6 @@ use super::{Compiler, Cx, Origin, RAISE, STOPPED};
 use crate::diag::{Diagnostic, Undeferred, Unexpanded, Unknowable};
 use crate::eval::alias::{self, Kind, Left};
 use crate::eval::expand::{self, Env, Var};
-use crate::eval::state::State;
 use crate::exec::probe::{self, Expansion};
 use crate::syntax::edits::{Edit, Edits};
 use crate::syntax::known::Known;
@@ -157,6 +156,7 @@ impl Compiler {
                     Unknowable::Alias(left.reason),
                 );
                 self.unknown_code();
+                self.aliases_may_return(&text, cx);
                 return true;
             }
         };
@@ -169,8 +169,12 @@ impl Compiler {
                 };
                 let lists = &script.program.lists;
                 self.lists(&script, lists, false, &mut Edits::default(), &inner);
+                self.alias_may_return(Some(&script), cx);
             }
-            Err(_) => self.unknown_code(),
+            Err(_) => {
+                self.unknown_code();
+                self.alias_may_return(None, cx);
+            }
         }
         true
     }
@@ -322,20 +326,6 @@ impl Compiler {
         }
     }
 
-    // what a function or file leaves behind is what any `return` in it left, or its end
-    pub(super) fn exit_frame<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> (R, Vec<State>) {
-        self.progress.exits.push(Vec::new());
-        let result = run(self);
-        let exits = self.progress.exits.pop().unwrap_or_default();
-        (result, exits)
-    }
-
-    pub(super) fn join_exits(&mut self, exits: Vec<State>) {
-        for state in exits {
-            self.progress.state.merge(&state);
-        }
-    }
-
     pub(super) fn alias_segment(
         &mut self,
         script: &Script,
@@ -380,6 +370,9 @@ impl Compiler {
                     && !cx.scope.deferral_suspended
                     && runtime_parse_fits(text, &left, cx) =>
             {
+                if !defines_function(text) {
+                    self.aliases_may_return(text, cx);
+                }
                 self.runtime_parse(text, range, edits);
             }
             Err(left) => {
@@ -562,9 +555,14 @@ fn runtime_parse_fits(text: &str, left: &Left, cx: &Cx) -> bool {
     if walk::file_returns(&program.lists) != Some(0) {
         return false;
     }
-    let definition = matches!(program.lists.as_slice(), [list]
-        if matches!(walk::sole(list), Some(Command::Function(node)) if !node.is_anonymous()));
-    definition || !EVAL_FRAMES.iter().any(|name| text.contains(name))
+    defines_function(text) || !EVAL_FRAMES.iter().any(|name| text.contains(name))
+}
+
+fn defines_function(text: &str) -> bool {
+    script::parse(text).is_ok_and(|program| {
+        matches!(program.lists.as_slice(), [list]
+            if matches!(walk::sole(list), Some(Command::Function(node)) if !node.is_anonymous()))
+    })
 }
 
 fn literal_name(operand: &str) -> Option<&str> {

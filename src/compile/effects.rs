@@ -19,6 +19,7 @@ pub(super) struct BeforeStatement {
     reported: usize,
     command: String,
     reason: Unknowable,
+    any_function: bool,
 }
 
 impl Compiler {
@@ -33,6 +34,7 @@ impl Compiler {
                 reported: self.progress.diagnostics.unknown_after(),
                 command: kind(command).to_string(),
                 reason: Unknowable::AnyName,
+                any_function: state.any_function(),
             });
         };
         let invoked = walk::invoked(&simple.words);
@@ -47,7 +49,13 @@ impl Compiler {
             .collect();
         let reason = match () {
             () if !state.functions.contains_key(name) && state.opaque(name, false) => {
-                Unknowable::FunctionNotRead
+                match state
+                    .any_function_since()
+                    .filter(|_| !state.opaque(name, true))
+                {
+                    Some(statement) => Unknowable::MayBeFunction(statement.to_string()),
+                    None => Unknowable::FunctionNotRead,
+                }
             }
             () if walk::named(name) == Some(Known::Trap) => Unknowable::Fires,
             () if words.clone().any(|word| runs_code(word.text())) => Unknowable::RunsCode,
@@ -72,6 +80,7 @@ impl Compiler {
             reported: self.progress.diagnostics.unknown_after(),
             command: name.to_string(),
             reason,
+            any_function: state.any_function(),
         })
     }
 
@@ -79,6 +88,11 @@ impl Compiler {
         let Some(watch) = watch else {
             return;
         };
+        if !watch.any_function && self.progress.state.any_function() {
+            let place = self.place.as_deref().unwrap_or("generated code");
+            let statement = format!("{} at {place}", watch.command);
+            self.progress.state.any_function_from(statement);
+        }
         if !self.progress.state.knows()
             && self.progress.diagnostics.unknown_after() == watch.reported
         {

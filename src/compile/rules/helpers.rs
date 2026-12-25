@@ -182,7 +182,10 @@ pub(in crate::compile) fn cached_eval(
         return unfollowed(compiler);
     };
     let (name, command) = (&argv[0], &argv[1..]);
+    let state = &compiler.progress.state;
+    let shadowed = !command[0].contains('/') && state.listed(&command[0]).flatten().is_none();
     match compiler.progress.state.command(&command[0]) {
+        Some(Some(_)) if shadowed => return unfollowed(compiler),
         Some(Some(_)) if compiler.progress.state.exports_known() => {}
         Some(None) => return (rewrite.then(|| ":\n".to_string()), false),
         None if !command[0].contains('/') => return unsearched(compiler),
@@ -333,7 +336,7 @@ fn plugins(compiler: &Compiler, specs: &[String]) -> Option<(Vec<String>, Vec<St
     'specs: for spec in specs {
         let name = spec.rsplit(':').next().unwrap_or(spec);
         let command = spec.split(':').next().unwrap_or(spec);
-        if compiler.progress.state.command(command)?.is_none() {
+        if compiler.progress.state.listed(command)?.is_none() {
             continue;
         }
         for dir in &search {

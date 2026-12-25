@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use super::cache::{self, Cache, Key, Outcome};
+use super::cache::{self, Cache, Key, Outcome, Unkept};
 use super::env::{Inherited, Vars};
 use super::observe;
 use crate::diag::Result;
@@ -113,10 +113,15 @@ impl Folder {
             Some(None) => return Ok(Err(format!("{}: not found", argv[0]))),
             None => return Ok(Err(format!("{}: search path unknown", argv[0]))),
         };
-        let key = keep.then(|| Key::new(argv, &program, env)).flatten();
         let timeout = self.timeout;
-        self.cache
-            .get_or_run(key, || cache::run(argv, &program, env, timeout))
+        let run = || cache::run(argv, &program, env, timeout);
+        match keep.then(|| Key::new(argv, &program, env)).flatten() {
+            Some(key) => self.cache.get_or_run(Some(key), run),
+            None => {
+                let command = Unkept::new(argv, &program, env, keep);
+                self.cache.run_unkept(command, run)
+            }
+        }
     }
 }
 

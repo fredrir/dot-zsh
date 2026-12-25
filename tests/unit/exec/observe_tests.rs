@@ -362,3 +362,37 @@ fn times_before_1970_are_told_apart() {
     aged(10);
     assert_eq!(first_changed(&seen), None);
 }
+
+#[test]
+fn an_attempt_that_comes_back_with_nothing_asked_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let (kept, dropped) = (root.path().join("kept"), root.path().join("dropped"));
+    let ((), trace) = record(|| {
+        assert!(!exists(&kept));
+        assert_eq!(attempt(|| exists(&dropped).then_some(())), None);
+        assert_eq!(attempt(|| Some(is_file(&kept))), Some(false));
+    });
+    assert!(!trace.volatile);
+    let asked: Vec<Question> = trace.seen.into_keys().collect();
+    assert_eq!(
+        asked,
+        [Question::Exists(kept.clone()), Question::File(kept)]
+    );
+
+    let ((), trace) = record(|| {
+        let nothing = attempt(|| {
+            volatile();
+            None::<()>
+        });
+        assert_eq!(nothing, None);
+    });
+    assert!(!trace.volatile && trace.seen.is_empty());
+    let (kept, trace) = record(|| {
+        attempt(|| {
+            volatile();
+            Some(2)
+        })
+    });
+    assert!(trace.volatile && kept == Some(2));
+    assert_eq!(attempt(|| Some(1)), Some(1));
+}

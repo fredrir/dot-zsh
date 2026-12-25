@@ -33,9 +33,15 @@ impl Compiler {
         if cx.analysis {
             return;
         }
-        let definition =
-            lists.len() == 1 && matches!(walk::sole(&lists[0]), Some(Command::Function(_)));
-        if definition {
+        let function = match lists {
+            [list] => walk::sole(list).and_then(|command| match command {
+                Command::Function(node) => Some(node),
+                _ => None,
+            }),
+            _ => None,
+        };
+        let definition = function.is_some();
+        if function.is_some_and(|node| !node.prompted_from_outside()) {
             edits.functions.push(range.clone());
         }
         let layer = Layer {
@@ -122,6 +128,15 @@ impl Compiler {
                 candidates
                     .edits
                     .push((range, replacement, Kind::Native(helper)));
+            }
+        }
+        for (range, answer) in self.lookups.iter().filter(|_| place.current) {
+            let within = layer.range.start <= range.start && range.end <= layer.range.end;
+            if within {
+                let range = range.start - layer.range.start..range.end - layer.range.start;
+                candidates
+                    .edits
+                    .push((range, answer.clone(), Kind::Native(None)));
             }
         }
         if let Some(origin) = cx.origin {
