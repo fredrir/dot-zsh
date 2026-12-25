@@ -33,7 +33,7 @@ pub struct Verified {
 
 pub fn verify(config: Option<&Path>, direct: bool) -> Result<Verified> {
     let environment = Environment::capture();
-    let layout = Layout::load(config, &environment)?;
+    let mut layout = Layout::load(config, &environment)?;
     let bundles: Vec<PathBuf> = layout
         .targets
         .iter()
@@ -51,8 +51,10 @@ pub fn verify(config: Option<&Path>, direct: bool) -> Result<Verified> {
     let zdotdir = layout.zdotdir.clone().ok_or(Error::NoHome)?;
     let system_dir = layout.system_dir.clone();
     let zsh = shell_path(&environment)?;
-    let mut kept = Cache::load(layout.output.join(cache::FILE));
+    let kept = layout.cache.take();
+    let mut kept = kept.unwrap_or_else(|| Cache::load(layout.output.join(cache::FILE)));
     let version = probe::shell_version(&zsh, &mut kept, &environment.inherited())?;
+    layout.cache = Some(kept);
     for bundle in &bundles {
         let wordcode = wordcode::path(bundle);
         if !observe::is_file(bundle) {

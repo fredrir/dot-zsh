@@ -74,7 +74,6 @@ pub(crate) struct Cache {
     path: Option<PathBuf>,
     stored: BTreeMap<Key, Outcome>,
     used: BTreeMap<Key, Outcome>,
-    ran: bool,
 }
 
 impl Cache {
@@ -93,13 +92,7 @@ impl Cache {
             path: Some(path),
             stored,
             used: BTreeMap::new(),
-            ran: false,
         }
-    }
-
-    /// Whether a command ran whose output only `save` hands to the next build.
-    pub(crate) fn ran(&self) -> bool {
-        self.ran
     }
 
     pub(crate) fn get_or_run<E>(
@@ -117,7 +110,6 @@ impl Cache {
             return Ok(outcome);
         }
         let outcome = observe::aside(run).inspect_err(|_| observe::volatile())?;
-        self.ran = true;
         self.used.insert(key, outcome.clone());
         Ok(outcome)
     }
@@ -135,7 +127,6 @@ impl Cache {
     }
 
     pub(crate) fn confirm(&mut self, key: Key) {
-        self.ran = true;
         self.used.insert(key, Ok(String::new()));
     }
 

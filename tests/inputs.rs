@@ -420,6 +420,50 @@ fn a_build_that_ran_a_command_its_cache_does_not_keep_leaves_no_record() {
 }
 
 #[test]
+fn a_command_only_the_startup_directory_is_read_through_is_kept_like_any_other() {
+    let home = home();
+    let said = home.path().join("said");
+    std::os::unix::fs::symlink("/bin/cat", home.path().join("bin/tool")).unwrap();
+    let names = |dir: &str| format!("export ZDOTDIR={}\n", home.path().join(dir).display());
+    fs::write(&said, names("zdot")).unwrap();
+    let zshenv = format!("eval \"$(tool {})\"\n", said.display());
+    fs::write(home.path().join(".zshenv"), zshenv).unwrap();
+    let config = format!(
+        "[fold]\ncommands = [\"tool {}\"]\n\n[[target]]\nname = \"zshrc\"\nenv = []\n",
+        said.display()
+    );
+    fs::create_dir_all(home.path().join(".config/dot-zsh")).unwrap();
+    fs::write(home.path().join(".config/dot-zsh/config.toml"), config).unwrap();
+    let build = || {
+        let ran = dot_zsh(home.path()).env_remove("ZDOTDIR").run();
+        assert!(ran.success(), "{ran:?}");
+        ran
+    };
+    build();
+    build();
+    let kept = fs::read_to_string(output(home.path()).join("commands.json")).unwrap();
+    assert!(kept.contains(said.to_str().unwrap()), "{kept}");
+    mark(home.path());
+    assert!(from_record(&build()));
+
+    fs::create_dir(home.path().join("other")).unwrap();
+    fs::write(home.path().join("other/.zshrc"), "other=1\n").unwrap();
+    fs::write(&said, names("other")).unwrap();
+    let recorded = build();
+    fs::remove_file(record(home.path())).unwrap();
+    let read = build();
+    assert!(
+        from_record(&recorded) && read.stdout.contains("  current  "),
+        "{read:?}"
+    );
+    let bundle = bundle(home.path());
+    assert!(
+        bundle.contains("greet()") && !bundle.contains("other=1"),
+        "{bundle}"
+    );
+}
+
+#[test]
 fn a_config_named_from_another_directory_is_not_the_one_recorded() {
     let home = home();
     let config = "output = \"~/out\"\n[[target]]\nsource = \"~/zdot/.zshrc\"\n";

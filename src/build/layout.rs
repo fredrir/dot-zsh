@@ -30,6 +30,9 @@ pub(crate) struct Layout {
     pub helpers: Option<PathBuf>,
     pub fallback: BTreeMap<String, Option<String>>,
     pub zdotdir: Option<PathBuf>,
+    /// The build cache as reading `~/.zshenv` left it, so that the build
+    /// keeps what that used.
+    pub cache: Option<Cache>,
 }
 
 pub(crate) struct Target {
@@ -56,6 +59,7 @@ impl Layout {
             system_dir: paths.path(&config.system.dir)?,
             targets: Vec::new(),
             zdotdir: None,
+            cache: None,
             config,
             paths,
             output,
@@ -70,7 +74,7 @@ impl Layout {
         Ok(layout)
     }
 
-    fn read_zdotdir(&self, environment: &Environment) -> Result<Option<PathBuf>> {
+    fn read_zdotdir(&mut self, environment: &Environment) -> Result<Option<PathBuf>> {
         if let Some(dir) = environment.var_os("ZDOTDIR").filter(|dir| !dir.is_empty()) {
             return Ok(Some(PathBuf::from(dir)));
         }
@@ -89,7 +93,7 @@ impl Layout {
         }))
     }
 
-    fn assigned(&self, zshenv: &Path, environment: &Environment) -> Result<Var> {
+    fn assigned(&mut self, zshenv: &Path, environment: &Environment) -> Result<Var> {
         let config = &self.config;
         let mut ambient = environment.ambient(&config.ambient);
         ambient.insert("ZDOTDIR".to_string(), None);
@@ -118,9 +122,7 @@ impl Layout {
         Ok(compiler
             .finish(String::new())
             .map_or(Var::Unknown, |output| {
-                if output.cache.ran() {
-                    observe::volatile();
-                }
+                self.cache = Some(output.cache);
                 output.state.var("ZDOTDIR")
             }))
     }
