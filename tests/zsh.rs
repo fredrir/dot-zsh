@@ -2392,6 +2392,48 @@ fn the_arguments_of_an_anonymous_function_are_its_positional_parameters() {
 }
 
 #[test]
+fn a_loop_the_build_counts_through_reports_no_knowledge_lost_in_its_text() {
+    let root = fixture();
+    for (name, next) in [("one", "two"), ("two", "one")] {
+        let dir = root.path().join("plug").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("load.zsh"),
+            format!("{name}=loaded\nnext={next}\n"),
+        )
+        .unwrap();
+    }
+    let part = root.path().join("zsh/parts/50-plug.zsh");
+    let counted = "for file in $HOME/plug/*/load.zsh; do\n  [[ -r $file ]] && source $file\ndone\nsource $HOME/plug/$next/load.zsh\n";
+    fs::write(&part, counted).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(
+        bundle.contains("  [[ -r $file ]] && source $file\n") && !bundle.contains("plug/$next"),
+        "{bundle}"
+    );
+    assert_eq!(
+        same(root.path(), "print -r -- $one $two $next"),
+        "loaded loaded two\n"
+    );
+
+    fs::write(
+        &part,
+        counted.replace("done\n", "  source $ELSEWHERE/load.zsh\ndone\n"),
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert_eq!(
+        built.stderr,
+        format!(
+            "dot-zsh: {}:3: source: ELSEWHERE unknown; nothing known after it\n",
+            part.display()
+        )
+    );
+}
+
+#[test]
 fn a_loop_over_directories_keeps_the_slash_zsh_ends_each_with() {
     let root = fixture();
     for name in ["one", "two"] {

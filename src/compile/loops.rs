@@ -70,13 +70,17 @@ impl Compiler {
         let effects = self.progress.effects();
         let began = self.progress.ledger.begin();
         let body = if never { body.in_dead_code() } else { body };
+        let reported = self.progress.diagnostics.unknown_after();
         let exits = self
             .written(|this| this.lists(script, &node.body.lists, lines.is_some(), edits, &body));
         if never {
             self.progress.undo_effects(effects);
         }
         match counted {
-            true => self.progress.state = end,
+            true => {
+                self.progress.diagnostics.forget_unknown_after(reported);
+                self.progress.state = end;
+            }
             false => {
                 self.join(&exits);
                 self.progress.state.merge(&end);

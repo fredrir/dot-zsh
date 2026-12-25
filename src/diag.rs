@@ -567,6 +567,17 @@ impl Diagnostics {
         unknown.skip(from).collect()
     }
 
+    /// Drops the notes of lost knowledge after the first `kept`: those of a
+    /// walk whose end state the build then replaced with one it knows.
+    pub(crate) fn forget_unknown_after(&mut self, kept: usize) {
+        let mut seen = 0;
+        self.warnings.retain(|warning| {
+            let unknown = matches!(warning, Diagnostic::UnknownAfter { .. });
+            seen += usize::from(unknown);
+            !unknown || seen <= kept
+        });
+    }
+
     pub(crate) fn unknown_after(&self) -> usize {
         self.warnings
             .iter()
