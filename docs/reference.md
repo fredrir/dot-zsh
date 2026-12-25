@@ -31,6 +31,7 @@ Install with `cargo install --locked --git https://github.com/fredrir/dot-zsh`.
   - [Deferred code](#deferred-code)
   - [Native rewrites](#native-rewrites)
   - [Build-time decisions](#build-time-decisions)
+  - [What a build fixes](#what-a-build-fixes)
   - [Build state](#build-state)
   - [Code the build cannot read](#code-the-build-cannot-read)
 - [Runtime semantics](#runtime-semantics)
@@ -230,6 +231,17 @@ Files sourced by absolute path, `cached_eval` output, and `_omz_source` files ar
 
 `[fold].commands` lists the commands whose output is run once at build time. A command substitution of a listed command is folded to a `${__dzN}` constant when the build can evaluate it; `eval "$(cmd)"` output is inlined as code. `cached_eval` output is also run at build time: it is inlined, written to `zshrc.completions/` when it is an autoloadable `#compdef` script and `compinit` is deferred, or deferred when `[defer].evals` matches. See [Build cache](#build-cache) for reuse rules and [Fold](#fold) for the configuration.
 
+A `cached_eval` call is compiled when the build knows its words, the search path, and every exported parameter name:
+
+| `CMD` | In the bundle |
+| --- | --- |
+| Prints code zsh parses | The code, or `:` when it went to `zshrc.completions/`. |
+| Not a command on the search path, or not an executable file | `:` |
+| Fails | `:` |
+| Could not start or finish, or prints what does not parse | The call, with a warning. |
+
+A call the build cannot compile stays as written and is [code the build cannot read](#code-the-build-cannot-read): its output can set anything.
+
 ### Deferred code
 
 `[defer]` selects oh-my-zsh plugin files, `cached_eval` names, sourced files, and oh-my-zsh's compinit section. Selected code is wrapped in a function and queued through `defer`, one of the [helpers](#helpers), at its original place; when the compiled code does not define `defer`, the bundle carries the same queue as `_dot_zsh_defer`. See [Defer](#defer) for configuration and [Deferred code at runtime](#deferred-code-at-runtime) for when the queue runs.
@@ -257,8 +269,23 @@ Files sourced by absolute path, `cached_eval` output, and `_omz_source` files ar
 | `test && cmd`, `test \|\| cmd` | `cmd`; `:` or `! :` (same status) when it never runs. |
 | Tests | `has_cmd name`, `(( $+commands[name] ))`, `true`, `false`, `[[ ]]` on constants; with `!`, `&&`, `\|\|`. |
 | Words | Expanded with the options set before them; kept when an option, value, or file name order they depend on is not known. |
+| `for name in words` | One `name=value` and the body for each word, `:` for no words. Only for a loop on lines of its own with one name, when the build expands the words and the body is simple commands without `break` or `continue`, one of them a `source` or a helper the build evaluates. A glob among the words is the files it names at build time; see [What a build fixes](#what-a-build-fixes). |
 | Function run once | Tests in its body are decided when only definitions lie between its definition, the statement that starts with its call, and its `unset -f` or `unfunction`, and its file names it nowhere else. |
 | Kept | Variable and file tests, loop bodies, and arms that share lines or read `$?` first. |
+
+### What a build fixes
+
+The bundle is the startup code for the machine as the build saw it. What the build reads stays as it was until the next build:
+
+| Read at build time | By |
+| --- | --- |
+| Whether a name is a command on the search path | `has_cmd`, `$+commands[name]`, `add_plugins`, `cached_eval`. |
+| Whether a file or directory is there | `add_path`, `add_fpath`, `add_plugin_path`, `add_plugins`, and file tests on absolute paths. |
+| The files a glob names | Words the build expands, for an absolute pattern. `for bin in "$dir"/*(N); do cached_eval "${bin:t}-completion" "$bin" --completions zsh; done` compiles the output of the files that were in `$dir` when the build ran. |
+| The text of a file | Inlined files. |
+| What a command prints | `[fold].commands` and `cached_eval`; see [Build cache](#build-cache). |
+
+A command installed, a directory made, or a file added to a globbed directory after the build is not in the bundle. Run `dot-zsh` again; `dot-zsh verify` warns `<bundle>: stale` for a bundle a build would rewrite.
 
 ### Build state
 

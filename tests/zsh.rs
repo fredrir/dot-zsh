@@ -1718,6 +1718,43 @@ fn code_after_which_the_build_knows_nothing_is_named_with_its_reason() {
     );
 }
 
+fn completer(root: &Path, name: &str) {
+    let body = format!("#!/bin/sh\nprintf '{name}_completion() {{ print -r -- {name} }}\\n'\n");
+    executable(&root.join("tools").join(name), &body);
+}
+
+#[test]
+fn a_loop_over_a_glob_of_commands_compiles_the_commands_there_at_build_time() {
+    let root = fixture();
+    fs::create_dir_all(root.path().join("tools/dir")).unwrap();
+    completer(root.path(), "alpha");
+    executable(&root.path().join("tools/broken"), "#!/bin/sh\nexit 3\n");
+    fs::write(
+        root.path().join("zsh/parts/50-loop.zsh"),
+        "for tool in $HOME/tools/*(N); do\n  cached_eval \"${tool:t}-completion\" \"$tool\" --completions zsh\ndone\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    let tools = root.path().join("tools");
+    assert!(!bundle.contains("for tool in"), "{bundle}");
+    assert!(bundle.contains("alpha_completion() {"), "{bundle}");
+    for left in ["broken", "dir"] {
+        let pass = format!("\ntool={}/{left}\n:\n", tools.display());
+        assert!(bundle.contains(&pass), "{pass}: {bundle}");
+    }
+    let report = r#"print -r -- "$(alpha_completion) ${tool:t} ${+functions[beta_completion]}""#;
+    assert_eq!(same(root.path(), report), "alpha dir 0\n");
+
+    completer(root.path(), "beta");
+    let stale = shell(root.path(), true, report, &[]);
+    assert_eq!(stale.stdout, "alpha dir 0\n", "{stale:?}");
+    let rebuilt = build(root.path(), &[]);
+    assert!(rebuilt.stdout.contains("updated"), "{rebuilt:?}");
+    assert_eq!(same(root.path(), report), "alpha dir 1\n");
+}
+
 #[test]
 fn a_cached_command_looked_up_on_an_unknown_path_is_named_with_its_reason() {
     let root = fixture();
