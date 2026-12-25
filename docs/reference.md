@@ -517,7 +517,7 @@ Aliases set by the global files:
 | `compdef` before a deferred `compinit` | Queued at the end, behind the `compinit`, in order with the deferred code. The `compdef` that queues is gone once the `compinit` unit has run, however it ended. |
 | An entry of the queue that fails or returns | Leaves the queue like any other: each step takes one entry off. |
 | A statement some paths reach, that deferred code has to run before | That deferred code runs first, in the order it was queued, where the statement is reached. |
-| `defer source FILE` | `FILE` is compiled with the state startup leaves, as a function `defer` queues in its place; left as written when it does not compile. Top level only. |
+| `defer source FILE` | `FILE` is compiled with the state startup leaves, as a function `defer` queues in its place. Left as written, for the queue to source, when it does not compile, or when a statement in it uses an alias whose value the build does not know on every path, as every statement does after code the build cannot read: zsh reads a sourced file with the aliases there are then, and a function with those there were when it was defined. Top level only. |
 | Deferred `compinit` | Sees `fpath` as of its original place, `zshrc.completions/` first. |
 | `cached_eval` of a `#compdef` script | File in `zshrc.completions/`, bound and autoloaded where the deferred `compinit` runs. Inlined without a deferred `compinit`, and when code between the `compinit` section and the `cached_eval` sets, calls, or reads a function the script defines or the completion of a command it names. |
 
