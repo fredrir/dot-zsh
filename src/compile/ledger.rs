@@ -129,21 +129,31 @@ pub(super) struct Names {
 }
 
 impl Names {
-    pub(super) fn conflict(&self, touch: Touch, (kind, name): &Key) -> Option<Undeferred> {
+    // A plain name meets its own key or one that stands for many, and those sort first: the
+    // rest of a unit's names, thousands for a completion section, are not walked for it.
+    pub(super) fn conflict(&self, touch: Touch, key: &Key) -> Option<Undeferred> {
         if touch == Touch::Ends {
             return Some(Undeferred::EndsLater);
         }
+        let (kind, name) = key;
+        let plain = !wild(name) && !matches!(kind, Namespace::Zstyle | Namespace::Bindkey);
         let found = |set: &BTreeSet<Key>, covers: &dyn Fn(&str) -> bool| {
-            set.iter()
-                .find(|own| own.0 == *kind && covers(&own.1))
-                .map(|own| {
-                    let ambient = own.0 == Namespace::Setting;
-                    let (kind, name) = (kind.name(), shown(name));
-                    match own.1 == ANY && !ambient {
-                        true => Undeferred::SetAtRuntime { kind, name },
-                        false => Undeferred::ChangedLater { kind, name },
-                    }
-                })
+            let of_kind = set
+                .range((*kind, String::new())..)
+                .take_while(|own| own.0 == *kind);
+            let mut early = of_kind.clone().take_while(|own| own.1.as_str() <= ANY);
+            let own = match plain {
+                true => early.find(|own| covers(&own.1)).or_else(|| set.get(key)),
+                false => of_kind.clone().find(|own| covers(&own.1)),
+            };
+            own.map(|own| {
+                let ambient = own.0 == Namespace::Setting;
+                let (kind, name) = (kind.name(), shown(name));
+                match own.1 == ANY && !ambient {
+                    true => Undeferred::SetAtRuntime { kind, name },
+                    false => Undeferred::ChangedLater { kind, name },
+                }
+            })
         };
         let styles = *kind == Namespace::Zstyle;
         let defined = |own: &str| match styles && touch == Touch::Call {
