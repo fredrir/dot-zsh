@@ -7,17 +7,19 @@
 //! leaves options as they are when it returns. Never the body of a named
 //! function, a loop or a redirection.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use super::ledger::{ANY, Key, Namespace, Touch};
 use super::scope::Reach;
 use super::{Compiler, Cx};
-use crate::eval::expand::Env;
+use crate::eval::expand::{self, Env};
 use crate::eval::options::Opt;
 use crate::syntax::edits::Edits;
+use crate::syntax::known::Known;
 use crate::syntax::script::Script;
-use crate::syntax::{List, Logic};
+use crate::syntax::walk::option_sense;
+use crate::syntax::{List, Logic, Word};
 
 pub(super) const DRAIN: &str = include_str!("../../assets/drain.zsh");
 
@@ -59,8 +61,19 @@ pub(super) struct Opened {
 // the stretches of events that follow a barrier the bundle keeps
 #[derive(Debug, Default)]
 pub(super) struct Cover {
-    spans: Vec<(usize, Range<usize>)>,
+    spans: Vec<Span>,
 }
+
+// the events a barrier comes before, and where a unit has to be queued from to run at it
+#[derive(Debug)]
+struct Span {
+    drain: usize,
+    events: Range<usize>,
+    floor: usize,
+}
+
+// where each option is set, in order, with what a plain `setopt` or `unsetopt` set it to
+type Settings<'a> = BTreeMap<&'a str, Vec<(usize, Option<bool>)>>;
 
 impl Cover {
     // the innermost barrier that runs a unit queued at `queued` ahead of the event at `at`
@@ -74,18 +87,27 @@ impl Cover {
     }
 
     fn innermost(&self, queued: usize, holds: impl Fn(&Range<usize>) -> bool) -> Option<usize> {
-        self.spans
-            .iter()
-            .filter(|(_, span)| queued <= span.start && holds(span))
-            .max_by_key(|(_, span)| span.start)
-            .map(|(drain, _)| *drain)
+        let runs = |span: &&Span| span.floor <= queued && queued <= span.events.start;
+        let spans = self.spans.iter().filter(runs);
+        let holding = spans.filter(|span| holds(&span.events));
+        let innermost = holding.max_by_key(|span| span.events.start);
+        innermost.map(|span| span.drain)
+    }
+
+    // where the barrier stands, and where a unit has to be queued from to run at it
+    pub(super) fn reach(&self, drain: usize) -> Option<(usize, usize)> {
+        let span = self.spans.iter().find(|span| span.drain == drain)?;
+        Some((span.floor, span.events.start))
+    }
+
+    pub(super) fn without(&mut self, drains: &BTreeSet<usize>) {
+        self.spans.retain(|span| !drains.contains(&span.drain));
     }
 
     // whether a barrier may have run what was queued at `from` before the place `to`
     pub(super) fn between(&self, from: usize, to: usize) -> bool {
-        self.spans
-            .iter()
-            .any(|(_, span)| from <= span.start && span.start < to)
+        let starts = self.spans.iter().map(|span| span.events.start);
+        starts.into_iter().any(|start| from <= start && start < to)
     }
 }
 
@@ -102,10 +124,7 @@ impl Compiler {
             return None;
         }
         let text = script.text.get(list.span.clone())?;
-        if ["pipestatus", "$_", "${_"]
-            .iter()
-            .any(|read| text.contains(read))
-        {
+        if text.contains("pipestatus") || reads_last_word(text) {
             return None;
         }
         let ledger = &mut self.progress.ledger;
@@ -273,63 +292,111 @@ impl Compiler {
     // the barriers whose text reached the bundle, each with the events that follow it
     pub(super) fn cover(&self, text: &str) -> Cover {
         let ledger = &self.progress.ledger;
-        let written: BTreeSet<usize> = ledger
+        let written =
+            |barrier: &&Barrier| !barrier.undone && text.matches(&barrier.token).count() == 1;
+        let written: BTreeMap<usize, &Barrier> = ledger
             .barriers
             .iter()
-            .filter(|barrier| !barrier.undone && text.matches(&barrier.token).count() == 1)
-            .filter(|barrier| self.options_stand(barrier))
-            .map(|barrier| barrier.drain)
+            .filter(written)
+            .map(|barrier| (barrier.drain, barrier))
             .collect();
+        let settings = self.settings();
         let mut spans = Vec::new();
         for (start, (touch, _)) in ledger.events.iter().enumerate() {
             let Touch::Drain(drain) = touch else {
                 continue;
             };
-            if !written.contains(drain) {
+            let Some(barrier) = written.get(drain) else {
                 continue;
-            }
+            };
             let rest = &ledger.events[start..];
             let end = rest
                 .iter()
                 .position(|(touch, _)| *touch == Touch::Rejoin(*drain));
             if let Some(end) = end {
-                spans.push((*drain, start..start + end));
+                spans.push(Span {
+                    drain: *drain,
+                    events: start..start + end,
+                    floor: self.floor(barrier, start, &settings),
+                });
             }
         }
         Cover { spans }
     }
 
-    // a unit run here meets the options set since it was queued: each has to be one startup leaves set
-    fn options_stand(&self, barrier: &Barrier) -> bool {
-        let events = &self.progress.ledger.events;
-        let drain = Touch::Drain(barrier.drain);
-        let Some(start) = events.iter().position(|(touch, _)| *touch == drain) else {
-            return false;
-        };
-        barrier.options.iter().all(|at| {
-            let Some((Touch::Define, (Namespace::Option, name))) = events.get(*at) else {
-                return false;
-            };
-            let again = |(touch, key): &(Touch, Key)| {
-                *touch == Touch::Define
-                    && key.0 == Namespace::Option
-                    && (key.1 == *name || key.1 == ANY)
-            };
-            name != ANY && !events[start..].iter().any(again)
-        })
+    fn settings(&self) -> Settings<'_> {
+        let ledger = &self.progress.ledger;
+        let mut settings = Settings::new();
+        for (at, (touch, (kind, name))) in ledger.events.iter().enumerate() {
+            if *touch == Touch::Define && *kind == Namespace::Option {
+                let sense = ledger.senses.get(&at).copied();
+                settings.entry(name.as_str()).or_default().push((at, sense));
+            }
+        }
+        settings
     }
 
-    // barriers a queued unit relies on run the queue; the rest leave no trace
-    pub(super) fn settle_barriers(&mut self, mut text: String, relied: &BTreeSet<usize>) -> String {
+    // a unit run at a barrier meets the options set since it was queued, where the sources run
+    // it with the options at its place and the queue with those startup leaves: an option set
+    // between has to be left as it was set, so units queued before one that is not cannot run here
+    fn floor(&self, barrier: &Barrier, start: usize, settings: &Settings) -> usize {
+        let ledger = &self.progress.ledger;
+        let later = |name: &str| {
+            let set = settings.get(name).map_or(&[][..], Vec::as_slice);
+            &set[set.partition_point(|(at, _)| *at < start)..]
+        };
+        let stands = |at: &usize| match ledger.events.get(*at) {
+            Some((Touch::Define, (Namespace::Option, name))) if name != ANY => {
+                let here = ledger.senses.get(at).copied();
+                let same = |(_, sense): &(usize, Option<bool>)| here.is_some() && *sense == here;
+                later(ANY).is_empty() && later(name).iter().all(same)
+            }
+            _ => false,
+        };
+        let unmet = barrier.options.iter().rev().find(|at| !stands(at));
+        unmet.map_or(0, |at| at + 1)
+    }
+
+    // the events a `setopt` or `unsetopt` of plain names just recorded are told what they set
+    pub(super) fn options_sensed(&mut self, command: &str, args: &[Word], began: usize) {
+        let on = match Known::parse(command) {
+            Some(Known::Setopt) => true,
+            Some(Known::Unsetopt) => false,
+            _ => return,
+        };
+        let state = &self.progress.state;
+        let words: Option<Vec<Vec<String>>> =
+            args.iter().map(|arg| expand::words(arg, state)).collect();
+        let words: Vec<String> = words.into_iter().flatten().flatten().collect();
+        if words.is_empty() || words.iter().any(|word| word.starts_with(['-', '+'])) {
+            return;
+        }
+        let ledger = &mut self.progress.ledger;
+        for word in &words {
+            let (option, named) = option_sense(word);
+            let event = (Touch::Define, (Namespace::Option, option));
+            for at in began..ledger.events.len() {
+                if ledger.events[at] == event {
+                    ledger.senses.insert(at, on == named);
+                }
+            }
+        }
+    }
+
+    // a barrier a queued unit relies on runs the units named for it; the rest leave no trace
+    pub(super) fn settle_barriers(
+        &mut self,
+        mut text: String,
+        runs: &BTreeMap<usize, String>,
+    ) -> String {
         let barriers = std::mem::take(&mut self.progress.ledger.barriers);
         for barrier in &barriers {
-            let relied = relied.contains(&barrier.drain);
-            let call = match (relied, barrier.link) {
-                (false, _) => String::new(),
-                (true, None) => format!("{CALL} && :\n"),
-                (true, link) => format!("{CALL}{}", joint(link)),
+            let call = match (runs.get(&barrier.drain), barrier.link) {
+                (None, _) => String::new(),
+                (Some(units), None) => format!("{CALL} {units} && :\n"),
+                (Some(units), link) => format!("{CALL} {units}{}", joint(link)),
             };
-            if relied {
+            if !call.is_empty() {
                 self.use_helper(DRAIN);
                 self.drains(barrier);
             }
@@ -345,6 +412,16 @@ impl Compiler {
             self.progress.diagnostics.warn(diagnostic);
         }
     }
+}
+
+// `$_` in some spelling: the last word of the command before, which a call put in front changes
+fn reads_last_word(text: &str) -> bool {
+    let named = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices('_').any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + 1..].chars().next();
+        before.is_some_and(|c| "${)#+=^~".contains(c)) && !after.is_some_and(named)
+    })
 }
 
 fn joint(link: Option<Logic>) -> &'static str {

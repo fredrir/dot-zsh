@@ -117,6 +117,7 @@ pub(crate) struct Compiler {
     loops: Vec<loops::Frame>,
     drains: Vec<Option<usize>>,
     scopes: Vec<barrier::Scoped>,
+    parts: Option<defer::Parts>,
 }
 
 impl Compiler {
@@ -140,6 +141,7 @@ impl Compiler {
             loops: Vec::new(),
             drains: Vec::new(),
             scopes: Vec::new(),
+            parts: None,
         }
     }
 

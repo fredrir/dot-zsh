@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::syntax::{Command, List, Pipe};
 
 use super::branches::dropped_returns;
+use super::defer::Parts;
 use super::{Compiler, Cx};
 use crate::diag::Diagnostic;
 use crate::eval::alias;
@@ -28,10 +29,12 @@ impl Compiler {
                 let before = &lists[..window.lists.start];
                 let ended = self.file_lists(script, before, events, edits, cx);
                 let inside = &lists[window.lists.clone()];
+                self.parts = Some(Parts::default());
                 let (_, names) = self.collect_unit(cx, |this, cx| {
                     this.file_lists(script, inside, events, edits, cx)
                 });
-                self.wrap_window(script, &window, edits, origin, names);
+                let parts = self.parts.take().unwrap_or_default().upto_compinit(inside);
+                self.wrap_window(script, &window, edits, origin, names, parts);
                 let rest = &lists[window.lists.end..];
                 self.file_lists(script, rest, events, edits, cx) || ended
             }
@@ -96,7 +99,9 @@ impl Compiler {
         cx: &Cx,
     ) -> bool {
         self.drains.push(None);
+        self.nest_parts(true);
         let ended = self.walk_segments(script, lists, segments, events, edits, cx);
+        self.nest_parts(false);
         let drain = self.drains.pop().flatten();
         self.rejoin(drain);
         ended
@@ -126,7 +131,7 @@ impl Compiler {
             let start = segment
                 .as_ref()
                 .map_or(index, |segment| segment.lists.start);
-            units = self.status_read(units, lists.get(start));
+            units = self.segment_begins(units, lists, start);
             let in_section = section
                 .as_ref()
                 .filter(|section| section.segments.contains(&position));

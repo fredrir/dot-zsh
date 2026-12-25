@@ -593,7 +593,7 @@ fn what_is_queued_runs_before_a_statement_some_paths_reach_that_has_to_follow_it
     );
     assert_eq!(
         order(&[("AFTER_CD", "1")], &["-di"]).replace('\n', " "),
-        "beta main locals after compinit alpha tool late changed prompt queued typed "
+        "beta main locals after late changed prompt compinit alpha tool queued typed "
     );
     let late = fs::read_to_string(root.path().join("late")).unwrap();
     assert_eq!(late.trim(), "print replaced");
@@ -619,6 +619,9 @@ fn the_queue_runs_before_a_statement_in_text_the_bundle_runs_once_as_written() {
         "() { local other=1; [[ -n $GO ]] && late_fn() { : } }",
         "() { [[ -n $GO ]] && late_fn() { : }; local late_var=2 }",
         "setopt ksh_arrays\n[[ -n $GO ]] && late_fn() { : }",
+        "setopt auto_cd\n[[ -n $GO ]] && late_fn() { : }\nsetopt AUTOCD",
+        "unsetopt auto_cd\n[[ -n $GO ]] && late_fn() { : }\nsetopt no_auto_cd",
+        "setopt prompt_subst\n[[ -n $GO ]] && late_fn() { : }\nsetopt promptvars",
         "[[ -n $STOP ]] && return\nlate_fn() { : }",
     ] {
         let root = fixture();
@@ -643,6 +646,11 @@ fn a_unit_stays_in_place_where_running_the_queue_early_would_not_be_what_the_sou
         "() { setopt local_options; [[ -n $GO ]] && late_fn() { : } }",
         "() { emulate -L zsh; [[ -n $GO ]] && late_fn() { : } }",
         "setopt ksh_arrays\n[[ -n $GO ]] && late_fn() { : }\nunsetopt ksh_arrays",
+        "setopt auto_cd\n[[ -n $GO ]] && late_fn() { : }\nsetopt no_auto_cd",
+        "setopt auto_cd\n[[ -n $GO ]] && late_fn() { : }\nsetopt $MORE",
+        "setopt prompt_subst\n[[ -n $GO ]] && late_fn() { : }\nunsetopt promptvars",
+        "setopt nomatch\n[[ -n $GO ]] && late_fn() { : }\nsetopt nonomatch",
+        "set -o auto_cd\n[[ -n $GO ]] && late_fn() { : }\nsetopt auto_cd",
         "[[ -n $GO ]] && : $_ && late_fn() { : }",
         "[[ -n $GO ]] || true && late_fn() { : }",
     ] {
@@ -658,11 +666,145 @@ fn a_unit_stays_in_place_where_running_the_queue_early_would_not_be_what_the_sou
 }
 
 #[test]
+fn only_the_units_a_statement_has_to_follow_run_before_it() {
+    let root = fixture();
+    let rc = RC.replace(
+        "source \"$CONF/late.zsh\"\n",
+        "setopt auto_cd\nsource \"$CONF/late.zsh\"\n",
+    );
+    fs::write(root.path().join("zsh/rc.zsh"), rc).unwrap();
+    append(
+        &root.path().join("zsh/after.zsh"),
+        "if [[ -n $GO ]]; then\n  late_fn() { print replaced }\n  tool_fn() { print replaced }\nfi\nunsetopt auto_cd\n",
+    );
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(built.stdout.contains("3 deferred"), "{built:?}");
+    assert!(built.stderr.contains(RUNS_FIRST), "{built:?}");
+    assert!(
+        built
+            .stderr
+            .contains("tool-completion.zsh: function tool_fn changed later; not deferred"),
+        "{built:?}"
+    );
+    let order = |extra: &[(&str, &str)]| {
+        let file = report(root.path());
+        let _ = fs::remove_file(&file);
+        let _ = fs::remove_file(root.path().join("order.log"));
+        let mut shell = Shell::spawn(root.path(), &["-di"], extra);
+        shell.wait_until(prompt);
+        shell.type_keys(&format!("{REPORT}\r"));
+        let report = shell.wait_for_file(&file);
+        report.split(" alias=").next().unwrap().to_string()
+    };
+    assert_eq!(
+        order(&[("GO", "1")]),
+        "order=beta main tool locals after late prompt compinit alpha queued"
+    );
+    assert_eq!(
+        order(&[]),
+        "order=beta main tool locals after prompt compinit alpha late queued"
+    );
+}
+
+#[test]
+fn a_unit_runs_with_the_compinit_before_it_when_a_later_compdef_replaces_what_it_binds() {
+    let root = fixture();
+    let omz = OMZ.replace("_omz_source() {\n", "omz_done=1\n_omz_source() {\n");
+    fs::write(root.path().join("omz/oh-my-zsh.sh"), omz).unwrap();
+    fs::write(
+        root.path().join("zsh/after.zsh"),
+        "mark after\nif [[ -n $GO ]]; then\n  omz_done=2\nfi\n_after() { : }\ncompdef _after shared-cmd\ndefer 'mark queued'\n",
+    )
+    .unwrap();
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(built.stdout.contains("4 deferred"), "{built:?}");
+    assert!(built.stderr.contains(RUNS_FIRST), "{built:?}");
+    let typed = |extra: &[(&str, &str)]| {
+        let file = report(root.path());
+        let _ = fs::remove_file(&file);
+        let _ = fs::remove_file(root.path().join("order.log"));
+        let mut shell = Shell::spawn(root.path(), &["-di"], extra);
+        shell.wait_until(prompt);
+        shell.type_keys(&format!("{REPORT}\r"));
+        shell.wait_for_file(&file)
+    };
+    assert_eq!(
+        typed(&[("GO", "1")]).trim(),
+        "order=beta main locals after compinit alpha prompt tool late queued alias=1 fns=111 hidden=unset locals=kept comp=_after left=0"
+    );
+    assert_eq!(
+        typed(&[]).trim(),
+        "order=beta main locals after prompt compinit alpha tool late queued alias=1 fns=111 hidden=unset locals=kept comp=_after left=0"
+    );
+}
+
+const REVISION: &str = "omz_rev() { print rev }\nomz_stamp=$(omz_rev)\nmark compinit\n";
+
+#[test]
+fn the_compinit_section_is_deferred_from_the_statement_after_those_later_code_keeps_in_place() {
+    let root = fixture();
+    let omz = OMZ.replace("mark compinit\n", REVISION);
+    fs::write(root.path().join("omz/oh-my-zsh.sh"), omz).unwrap();
+    append(
+        &root.path().join("zsh/after.zsh"),
+        "omz_rev() { print other }\n",
+    );
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(built.stdout.contains("4 deferred"), "{built:?}");
+    let note = "omz/oh-my-zsh.sh: function omz_rev changed later; deferred from line 7\n";
+    assert!(built.stderr.contains(note), "{built:?}");
+    assert!(!built.stderr.contains("plugin.zsh: "), "{built:?}");
+    let state = "print -r -- $omz_stamp $functions[omz_rev] $_comps[shared-cmd] >| $HOME/late";
+    let file = root.path().join("late");
+    let _ = fs::remove_file(root.path().join("order.log"));
+    let mut shell = Shell::spawn(root.path(), &["-di"], &[]);
+    shell.wait_until(prompt);
+    shell.type_keys(&format!("{state}\r"));
+    assert_eq!(
+        shell.wait_for_file(&file).trim(),
+        "rev \tprint other _after"
+    );
+    let order = fs::read_to_string(root.path().join("order.log")).unwrap();
+    assert_eq!(
+        order.replace('\n', " "),
+        "beta main locals after prompt compinit alpha tool late queued "
+    );
+    let run = |extra: &[(&str, &str)]| {
+        let _ = fs::remove_file(&file);
+        Shell::spawn(root.path(), &["-di", "-c", state], extra).finish();
+        fs::read_to_string(&file).unwrap()
+    };
+    assert_eq!(run(&[]).trim(), "rev \tprint other _after");
+    assert_eq!(run(&[]), run(&[("NO_BUNDLE", "1")]));
+}
+
+#[test]
+fn a_compinit_section_that_later_code_keeps_in_place_past_its_compinit_is_not_deferred() {
+    let root = fixture();
+    let omz = OMZ.replace("mark compinit\n", REVISION).replace(
+        "compinit -u -d \"$ZSH_COMPDUMP\"\n",
+        "compinit -u -d \"$ZSH_COMPDUMP\"\nomz_again=$(omz_rev)\n",
+    );
+    fs::write(root.path().join("omz/oh-my-zsh.sh"), omz).unwrap();
+    append(
+        &root.path().join("zsh/after.zsh"),
+        "omz_rev() { print other }\n",
+    );
+    let notes = notes(root.path());
+    let note = "omz/oh-my-zsh.sh: function omz_rev changed later; not deferred\n";
+    assert!(notes.contains(note), "{notes}");
+    assert!(!notes.contains("deferred from"), "{notes}");
+}
+
+#[test]
 fn the_queue_run_early_keeps_the_status_and_what_defer_queued() {
     let root = fixture();
     append(
         &root.path().join("zsh/after.zsh"),
-        "defer 'mark user'\n() {\n  local scratch=1\n  false\n  case $AFTER in\n    1) st=$?; late_fn() { print replaced } ;;\n  esac\n  mark \"status=$st\"\n}\n",
+        "defer 'mark user'\n() {\n  local scratch=1\n  false\n  case $AFTER in\n    1) st=$?; seen=$_comps[shared-cmd]; late_fn() { print replaced } ;;\n  esac\n  mark \"status=$st seen=$seen\"\n}\n",
     );
     let built = build(root.path());
     assert!(built.success(), "{built:?}");
@@ -679,11 +821,11 @@ fn the_queue_run_early_keeps_the_status_and_what_defer_queued() {
     };
     assert_eq!(
         typed(&[("AFTER", "1")]).trim(),
-        "order=beta main locals after compinit alpha tool late status=1 prompt queued user alias=1 fns=111 hidden=unset locals=kept comp=_after left=0"
+        "order=beta main locals after compinit alpha late status=1 seen=_after prompt tool queued user alias=1 fns=111 hidden=unset locals=kept comp=_after left=0"
     );
     assert_eq!(
         typed(&[]).trim(),
-        "order=beta main locals after status= prompt compinit alpha tool late queued user alias=1 fns=111 hidden=unset locals=kept comp=_after left=0"
+        "order=beta main locals after status= seen= prompt compinit alpha tool late queued user alias=1 fns=111 hidden=unset locals=kept comp=_after left=0"
     );
     let run = |extra: &[(&str, &str)]| {
         let file = report(root.path());
@@ -697,7 +839,7 @@ fn the_queue_run_early_keeps_the_status_and_what_defer_queued() {
     assert_eq!(bundle, run(&[("AFTER", "1"), ("NO_BUNDLE", "1")]));
     assert_eq!(
         bundle.trim(),
-        "order=compinit alpha beta main tool late locals after status=1 alias=1 fns=111 hidden=unset locals=kept comp=_after left=0"
+        "order=compinit alpha beta main tool late locals after status=1 seen=_after alias=1 fns=111 hidden=unset locals=kept comp=_after left=0"
     );
 }
 

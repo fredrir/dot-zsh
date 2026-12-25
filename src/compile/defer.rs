@@ -2,7 +2,7 @@
 //! plugins, `cached_eval` output, sourced files and oh-my-zsh's compinit
 //! section, each wrapped in a function and queued at its original place.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 
@@ -11,7 +11,7 @@ use glob::Pattern;
 
 use super::barrier::Cover;
 use super::ledger::{self, ANY, COMPS, Names, Namespace, Touch, Unit};
-use super::rollback::Kept;
+use super::rollback::{Kept, Trim};
 use super::rules::{BUNDLED_DEFER, Helper, bundled_queue};
 use super::{Compiler, Cx, Mode};
 use crate::config;
@@ -90,10 +90,30 @@ pub(super) struct Queued {
     original: String,
 }
 
+// for each barrier a queued unit relies on, the units it runs
+type Drained = BTreeMap<usize, BTreeSet<usize>>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Window {
     pub lists: Range<usize>,
     pub lines: RangeInclusive<usize>,
+}
+
+// the names a compinit section had touched before each of its statements
+#[derive(Debug, Default)]
+pub(super) struct Parts {
+    depth: usize,
+    before: Vec<(usize, Names)>,
+}
+
+impl Parts {
+    // the statements a shorter section could begin at: it still has to call compinit
+    pub(super) fn upto_compinit(self, lists: &[List]) -> Vec<(usize, Names)> {
+        let calls = |list: &List| calls_compinit(std::slice::from_ref(list));
+        let last = lists.iter().position(calls).unwrap_or(0);
+        let begins = |(list, _): &(usize, Names)| (1..=last).contains(list);
+        self.before.into_iter().filter(begins).collect()
+    }
 }
 
 impl Compiler {
@@ -149,8 +169,26 @@ impl Compiler {
         self.sticky.recompile = true;
     }
 
+    pub(super) fn nest_parts(&mut self, deeper: bool) {
+        if let Some(parts) = &mut self.parts {
+            parts.depth = match deeper {
+                true => parts.depth + 1,
+                false => parts.depth.saturating_sub(1),
+            };
+        }
+    }
+
+    // a statement of a list begins: a compinit section notes what it has touched so far
+    pub(super) fn segment_begins(&mut self, before: usize, lists: &[List], start: usize) -> usize {
+        if let Some(parts) = self.parts.as_mut().filter(|parts| parts.depth == 1) {
+            let names = self.progress.ledger.collecting().cloned();
+            parts.before.push((start, names.unwrap_or_default()));
+        }
+        self.status_read(before, lists.get(start))
+    }
+
     // a queued unit leaves the status of queueing it, not of its last command
-    pub(super) fn status_read(&mut self, before: usize, next: Option<&List>) -> usize {
+    fn status_read(&mut self, before: usize, next: Option<&List>) -> usize {
         let units = self.progress.ledger.units.len();
         if units == before || !next.is_some_and(walk::reads_status) {
             return units;
@@ -167,19 +205,73 @@ impl Compiler {
 
     pub(super) fn units_refused(&mut self, text: &str) -> bool {
         let units = std::mem::take(&mut self.progress.ledger.units);
-        let cover = self.cover(text);
-        let kept = self.kept(&units, &cover);
+        let (kept, _, cover) = self.settled(&units, text);
+        let shortened = self.shortened(&units, &kept, &cover);
+        let kept = match shortened.is_empty() {
+            true => kept,
+            false => self.kept(&units, &cover, &shortened),
+        };
         for (index, unit) in units.iter().enumerate().filter(|(index, _)| kept[*index]) {
-            let mut others = kept.clone();
-            others[index] = false;
-            let conflicts = self.conflicts(&units, &others, unit, &cover);
-            let named = conflicts.iter().position(|reason| !unknown_names(reason));
-            if let Some(reason) = conflicts.get(named.unwrap_or(0)) {
-                self.refuse(&unit.place, unit.window, reason.clone(), true);
+            if let Some(reason) = self.reason(&units, &kept, index, &cover) {
+                self.refuse(&unit.place, unit.window, reason, true);
             }
         }
         self.progress.ledger.units = units;
         std::mem::take(&mut self.sticky.recompile)
+    }
+
+    // why the unit stays in place when the others are settled, by the first reason with a name
+    fn reason(
+        &self,
+        units: &[Unit],
+        kept: &[bool],
+        index: usize,
+        cover: &Cover,
+    ) -> Option<Undeferred> {
+        let mut others = kept.to_vec();
+        others[index] = false;
+        let conflicts = self.conflicts(units, &others, &units[index], cover);
+        let named = conflicts.iter().position(|reason| !unknown_names(reason));
+        conflicts.get(named.unwrap_or(0)).cloned()
+    }
+
+    // the compinit sections to queue from a later statement on the next pass, where they would
+    // stay in place whole: the units after them are then judged with the section queued
+    fn shortened(&mut self, units: &[Unit], kept: &[bool], cover: &Cover) -> Vec<usize> {
+        let mut shortened = Vec::new();
+        for (index, unit) in units.iter().enumerate().filter(|(index, _)| kept[*index]) {
+            let mut others = kept.to_vec();
+            others[index] = false;
+            let tried = self.sticky.trims.contains_key(&unit.place);
+            let lists = self.shorter(units, &others, unit, cover);
+            let reason = self.reason(units, kept, index, cover);
+            if let Some((lists, reason)) = lists.zip(reason).filter(|_| !tried) {
+                let trim = Trim { lists, reason };
+                self.sticky.trims.insert(unit.place.clone(), trim);
+                self.sticky.recompile = true;
+                shortened.push(index);
+            }
+        }
+        shortened
+    }
+
+    // the first statement a compinit section can be queued from, when what keeps it in place is
+    // in the statements before: a guess from where each name is first touched, which the pass
+    // that compiles the shorter section checks as it checks any unit
+    fn shorter(&self, units: &[Unit], kept: &[bool], unit: &Unit, cover: &Cover) -> Option<usize> {
+        unit.parts.iter().find_map(|(lists, before)| {
+            let rest = Unit {
+                head: String::new(),
+                tail: String::new(),
+                place: unit.place.clone(),
+                window: unit.window,
+                names: unit.names.since(before),
+                after: unit.after,
+                parts: Vec::new(),
+            };
+            let free = self.conflicts(units, kept, &rest, cover).is_empty();
+            free.then_some(*lists)
+        })
     }
 
     pub(super) fn note_refused(&mut self) {
@@ -195,13 +287,15 @@ impl Compiler {
         }
     }
 
-    fn kept(&self, units: &[Unit], cover: &Cover) -> Vec<bool> {
+    // the units that stay in place, `queued` taken as not among them
+    fn kept(&self, units: &[Unit], cover: &Cover, queued: &[usize]) -> Vec<bool> {
         let mut kept = vec![false; units.len()];
         let mut changed = true;
         while changed {
             changed = false;
             for (index, unit) in units.iter().enumerate() {
-                if !kept[index] && !self.conflicts(units, &kept, unit, cover).is_empty() {
+                let settled = kept[index] || queued.contains(&index);
+                if !settled && !self.conflicts(units, &kept, unit, cover).is_empty() {
                     kept[index] = true;
                     changed = true;
                 }
@@ -210,13 +304,100 @@ impl Compiler {
         kept
     }
 
-    // the barriers that run a queued unit ahead of something it has to come before
-    fn relied(&self, units: &[Unit], kept: &[bool], cover: &Cover) -> BTreeSet<usize> {
-        let deferred = units.iter().zip(kept).filter(|(_, kept)| !**kept);
-        deferred
-            .flat_map(|(unit, _)| self.clashes(units, kept, unit, cover))
-            .filter_map(|(_, drain)| drain)
-            .collect()
+    // the units that stay in place, and what each barrier a queued unit relies on has to run
+    fn settled(&self, units: &[Unit], text: &str) -> (Vec<bool>, Drained, Cover) {
+        let mut cover = self.cover(text);
+        loop {
+            let kept = self.kept(units, &cover, &[]);
+            let drained = self.drained(units, &kept, &cover);
+            let first = |set: &BTreeSet<usize>| set.iter().map(|unit| units[*unit].after).min();
+            let stands = |(drain, set): &(&usize, &BTreeSet<usize>)| {
+                let floor = cover.reach(**drain).map(|(floor, _)| floor);
+                first(set)
+                    .zip(floor)
+                    .is_some_and(|(queued, floor)| floor <= queued)
+            };
+            let broken: BTreeSet<usize> = drained
+                .iter()
+                .filter(|entry| !stands(entry))
+                .map(|(drain, _)| *drain)
+                .collect();
+            if broken.is_empty() {
+                return (kept, drained, cover);
+            }
+            cover.without(&broken);
+        }
+    }
+
+    // a barrier runs the units that rely on it, and each unit queued before one of them that
+    // would not come out the same run after it
+    fn drained(&self, units: &[Unit], kept: &[bool], cover: &Cover) -> Drained {
+        let mut drained = Drained::new();
+        for (index, unit) in units.iter().enumerate().filter(|(index, _)| !kept[*index]) {
+            let clashes = self.clashes(units, kept, unit, cover);
+            for drain in clashes.into_iter().filter_map(|(_, drain)| drain) {
+                drained.entry(drain).or_default().insert(index);
+            }
+        }
+        for (drain, set) in &mut drained {
+            let Some((_, start)) = cover.reach(*drain) else {
+                continue;
+            };
+            while let Some(index) = self.overtaken(units, kept, set, start) {
+                set.insert(index);
+            }
+        }
+        drained
+    }
+
+    // a queued unit a barrier would leave behind a unit it runs, or behind a `compdef` that
+    // follows the compinit unit it runs, where the sources run it first and the order shows:
+    // such a `compdef` runs with the barrier when it was queued and where it stands after it
+    fn overtaken(
+        &self,
+        units: &[Unit],
+        kept: &[bool],
+        set: &BTreeSet<usize>,
+        start: usize,
+    ) -> Option<usize> {
+        let ledger = &self.progress.ledger;
+        let collide = |unit: &Unit, other: &Unit| {
+            let mut touches = other.names.touches();
+            touches.any(|(touch, key)| unit.names.conflict(touch, key).is_some())
+        };
+        let compdefs = |compinit: usize, range: Range<usize>| {
+            let events = ledger.events.get(range).unwrap_or_default().iter();
+            events.filter_map(move |(touch, key)| match touch {
+                Touch::Queued(unit) if *unit == compinit => Some((Touch::Define, key)),
+                Touch::Asked(unit) if *unit == compinit => Some((Touch::Call, key)),
+                _ => None,
+            })
+        };
+        let left = |index: &usize| !kept[*index] && !set.contains(index);
+        (0..units.len()).filter(left).find(|index| {
+            let unit = &units[*index];
+            if unit.after > start {
+                return false;
+            }
+            let run = set.iter().map(|other| &units[*other]);
+            let mut later = run.clone().filter(|other| other.after > unit.after);
+            let runs_compinit = ledger
+                .compinit
+                .is_some_and(|compinit| set.contains(&compinit));
+            let queued = ledger
+                .compinit
+                .filter(|_| runs_compinit)
+                .is_some_and(|compinit| {
+                    compdefs(compinit, unit.after..ledger.events.len())
+                        .any(|(touch, key)| unit.names.conflict(touch, key).is_some())
+                });
+            let stays = ledger.compinit == Some(*index)
+                && run.clone().any(|other| {
+                    compdefs(*index, unit.after..other.after)
+                        .any(|(touch, key)| other.names.conflict(touch, key).is_some())
+                });
+            later.any(|other| collide(unit, other)) || queued || stays
+        })
     }
 
     pub(super) fn queue_source(
@@ -337,6 +518,7 @@ impl Compiler {
             window,
             names,
             after: self.progress.ledger.events.len(),
+            parts: Vec::new(),
         });
         (completions + &head, tail)
     }
@@ -433,10 +615,17 @@ impl Compiler {
 
     pub(super) fn settle_deferral(&mut self, mut text: String) -> (String, usize) {
         let units = std::mem::take(&mut self.progress.ledger.units);
-        let cover = self.cover(&text);
-        let kept = self.kept(&units, &cover);
-        let relied = self.relied(&units, &kept, &cover);
-        text = self.settle_barriers(text, &relied);
+        let (kept, drained, cover) = self.settled(&units, &text);
+        let compinit = self.progress.ledger.compinit;
+        let named = |set: &BTreeSet<usize>| {
+            let units = set.iter().map(|unit| (unit + 1).to_string());
+            let compdefs = compinit
+                .filter(|unit| set.contains(unit))
+                .map(|_| "+".to_string());
+            units.chain(compdefs).collect::<Vec<_>>().join(" ")
+        };
+        let runs = drained.iter().map(|(drain, set)| (*drain, named(set)));
+        text = self.settle_barriers(text, &runs.collect());
         for (unit, _) in units.iter().zip(&kept).filter(|(_, kept)| **kept) {
             let conflicts = self.conflicts(&units, &kept, unit, &cover);
             let named = conflicts.iter().position(|reason| !unknown_names(reason));
@@ -470,20 +659,27 @@ impl Compiler {
         {
             return None;
         }
-        let lists = &script.program.lists;
-        let Some(range) = window_lists(lists).filter(|range| calls_compinit(&lists[range.clone()]))
-        else {
-            self.kept_in_place(origin, Undeferred::NoCompinitSection);
-            return None;
+        let trim = self.sticky.trims.get(origin);
+        let trimmed = trim.and_then(|trim| section(script, trim.lists).ok().zip(Some(trim)));
+        let ((range, lines), trim) = match trimmed {
+            Some((section, trim)) => (section, Some(trim.reason.clone())),
+            None => match section(script, 0) {
+                Ok(section) => (section, None),
+                Err(reason) => {
+                    self.kept_in_place(origin, reason);
+                    return None;
+                }
+            },
         };
-        if walk::file_returns(&lists[range.clone()]) != Some(0) {
-            self.kept_in_place(origin, Undeferred::CompinitReturn);
-            return None;
+        if let Some(reason) = trim {
+            let diagnostic = Diagnostic::DeferredFrom {
+                place: origin.to_path_buf(),
+                reason,
+                line: *lines.start(),
+            };
+            let own = self.inputs.owns(origin);
+            self.report(diagnostic, own);
         }
-        let Some(lines) = owned_lines(script, &range) else {
-            self.kept_in_place(origin, Undeferred::CompinitSharesLines);
-            return None;
-        };
         Some(Window {
             lists: range,
             lines,
@@ -497,6 +693,7 @@ impl Compiler {
         edits: &mut Edits,
         origin: &Path,
         names: Names,
+        parts: Vec<(usize, Names)>,
     ) {
         let bytes = script.byte_range(&window.lines);
         let text = edits.render_within(script, bytes.clone());
@@ -512,6 +709,9 @@ impl Compiler {
             return;
         }
         let (head, tail) = self.wrapper(&text, true, true, origin, names);
+        if let Some(unit) = self.progress.ledger.units.last_mut() {
+            unit.parts = parts;
+        }
         edits.replace_bytes(bytes.start..bytes.start, head);
         edits.replace_bytes(bytes.end..bytes.end, tail);
     }
@@ -522,6 +722,24 @@ fn scope_hazard(names: &Names, lists: &[List]) -> Option<Undeferred> {
         return Some(Undeferred::PrecmdHook);
     }
     (names.defines_var("fpath") && calls_compinit(lists)).then_some(Undeferred::FpathWithCompinit)
+}
+
+// the compinit section without its first `skipped` statements, and the lines it owns
+fn section(
+    script: &Script,
+    skipped: usize,
+) -> std::result::Result<(Range<usize>, RangeInclusive<usize>), Undeferred> {
+    let lists = &script.program.lists;
+    let shorter = |range: Range<usize>| range.start + skipped..range.end;
+    let range = window_lists(lists)
+        .map(shorter)
+        .filter(|range| range.start < range.end && calls_compinit(&lists[range.clone()]))
+        .ok_or(Undeferred::NoCompinitSection)?;
+    if walk::file_returns(&lists[range.clone()]) != Some(0) {
+        return Err(Undeferred::CompinitReturn);
+    }
+    let lines = owned_lines(script, &range).ok_or(Undeferred::CompinitSharesLines)?;
+    Ok((range, lines))
 }
 
 fn window_lists(lists: &[List]) -> Option<Range<usize>> {

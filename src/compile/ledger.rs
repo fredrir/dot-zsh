@@ -159,6 +159,14 @@ impl Names {
         self.defined.iter().chain(&self.called).any(named)
     }
 
+    // the names that are not among those the code had touched earlier
+    pub(super) fn since(&self, before: &Names) -> Names {
+        Names {
+            defined: self.defined.difference(&before.defined).cloned().collect(),
+            called: self.called.difference(&before.called).cloned().collect(),
+        }
+    }
+
     pub(super) fn defines_var(&self, name: &str) -> bool {
         self.defined.contains(&(Namespace::Var, name.to_string()))
     }
@@ -194,6 +202,7 @@ pub(super) struct Unit {
     pub window: bool,
     pub names: Names,
     pub after: usize,
+    pub parts: Vec<(usize, Names)>,
 }
 
 #[derive(Debug, Default)]
@@ -210,6 +219,7 @@ pub(super) struct Ledger {
     code: Vec<Code>,
     pub barriers: Vec<Barrier>,
     pub drains: usize,
+    pub senses: BTreeMap<usize, bool>,
 }
 
 // code the startup files queue with `defer`, which runs once startup is over
@@ -298,6 +308,7 @@ impl Ledger {
     // what ran since `began` is known more closely than it was recorded
     pub(super) fn record_instead(&mut self, began: Began, recorded: Recorded) {
         self.events.truncate(began.events);
+        self.senses.split_off(&began.events);
         self.events.extend(recorded.events);
         self.snapshots.retain(|_, mark| mark.events <= began.events);
         if let (Some(names), Some(before)) = (&mut self.collecting, began.names) {
@@ -351,6 +362,7 @@ impl Ledger {
 
     pub(super) fn truncate(&mut self, (events, units, replaced): (usize, usize, usize)) {
         self.events.truncate(events);
+        self.senses.split_off(&events);
         self.units.truncate(units);
         self.snapshots.retain(|_, mark| mark.events <= events);
         self.compinit = self.compinit.filter(|unit| *unit < units);
@@ -926,10 +938,12 @@ impl Compiler {
             Some(ShellCode::Read(body)) => self.record_body(&body, Scope::Called),
             Some(ShellCode::Unknown) => self.record_unknown(),
             None => {
+                let began = self.progress.ledger.events.len();
                 let mut out = Vec::new();
                 for (touch, key) in command_touches(name, &values) {
                     out.extend(self.touch_with(touch, key, aliases_applied));
                 }
+                self.options_sensed(name, args, began);
                 out
             }
         }

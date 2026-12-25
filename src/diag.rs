@@ -420,6 +420,11 @@ pub enum Diagnostic {
     RunsDeferred {
         place: String,
     },
+    DeferredFrom {
+        place: PathBuf,
+        reason: Undeferred,
+        line: usize,
+    },
     AliasNotExpanded {
         place: String,
         alias: Option<String>,
@@ -482,6 +487,14 @@ impl fmt::Display for Diagnostic {
                     formatter,
                     "{place}: runs what is deferred before it when reached"
                 )
+            }
+            Self::DeferredFrom {
+                place,
+                reason,
+                line,
+            } => {
+                let place = place.display();
+                write!(formatter, "{place}: {reason}; deferred from line {line}")
             }
             Self::AliasNotExpanded {
                 place,

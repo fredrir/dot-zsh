@@ -198,8 +198,15 @@ pub(super) struct Sticky {
     pub alias_seen: alias::Seen,
     pub regenerated: BTreeMap<PathBuf, String>,
     pub in_place: BTreeMap<(PathBuf, bool), Kept>,
+    pub trims: BTreeMap<PathBuf, Trim>,
     pub recompile: bool,
     pub dumps: BTreeSet<crate::emit::compdump::Place>,
+}
+
+// the statements at the head of a compinit section an earlier pass found it had to leave in place
+pub(super) struct Trim {
+    pub lists: usize,
+    pub reason: Undeferred,
 }
 
 // a unit an earlier pass over the target found it could not defer
