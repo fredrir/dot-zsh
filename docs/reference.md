@@ -531,7 +531,7 @@ What counts as later code reading a name:
 | `whence`, `type`, `which`, `where`, `command -v`, `functions`, `alias`, `typeset -p`, `typeset -f` with names | What they name; without names, everything of that kind. `set`, `setopt` and `unsetopt` without arguments read every variable or option. |
 | `$commands[NAME]`, a command zsh has to start | `path`, and for a started command every exported variable. `cat`, `chmod`, `cp`, `ln`, `mkdir`, `mv`, `rm`, `rmdir`, `tee` and `touch` are taken to do the same wherever they are found and whatever is exported. |
 | A subshell, a pipeline stage, a background list, a command or process substitution | What its code reads; what it sets stays in it. A substitution also reads the aliases its plain words may name, and those their texts name in turn: zsh reads its text when it runs it. `=(LIST)` is such a substitution. |
-| A global alias where the build does not expand it: an element of an array, the word a redirection names | The alias. Its name standing anywhere in the statement counts. |
+| A global alias where the build does not expand it: an element of an array, the word a redirection names | The alias. |
 | An array subscript, an offset or length in `${NAME:OFFSET:LENGTH}`, the words of `let` and of `printf` after the format, a bare name assigned to a parameter | The parameters the names in it may be: zsh reads them as arithmetic. `${NAME:\|OTHER}`, `${NAME:*OTHER}` and `${NAME:^OTHER}` read `OTHER`. |
 | `~NAME`, `${(D)...}`, `${(%)...}` | The named directories, and the parameter `NAME`. `=NAME` reads `path`. |
 | A call of a function zsh ships, `functions -c OLD NEW`, `zle -A OLD NEW`, `autoload +X NAME` | The function, the function or widget copied, and `fpath`. |

@@ -548,6 +548,13 @@ pub(crate) fn forking(lists: &[List]) -> Vec<&Word> {
     out
 }
 
+/// How many words, those of function bodies among them, are written as `text`.
+pub(crate) fn written(lists: &[List], text: &str) -> usize {
+    let mut count = 0;
+    super::tree::all_words(lists, &mut |word| count += usize::from(word.text() == text));
+    count
+}
+
 pub(crate) fn any_word(lists: &[List], test: &dyn Fn(&str) -> bool) -> bool {
     let mut found = false;
     super::tree::all_words(lists, &mut |word| found |= test(word.text()));

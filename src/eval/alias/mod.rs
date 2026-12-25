@@ -72,14 +72,10 @@ impl Default for Table {
 
 const COMMAND_ENDS: [char; 7] = [';', '&', '|', '(', ')', '{', '\n'];
 
-/// Whether the character may stand in the name of an alias as the build reads one out of text.
-pub(crate) fn in_name(c: char) -> bool {
-    c.is_alphanumeric() || "_-.+:@%,".contains(c)
-}
-
 /// The words of a text that may each name an alias.
 pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !in_name(c))
+    let in_name = |c: char| c.is_alphanumeric() || "_-.+:@%,".contains(c);
+    text.split(move |c: char| !in_name(c))
         .filter(|word| !word.is_empty())
 }
 
