@@ -202,13 +202,13 @@ The build compiles the wordcode file (`.zwc`) with `$SHELL` if that is zsh, else
 - completion files plugin jobs write: until the command changes;
 - zsh-autosuggestions' recorded binding: until the bundle or the environment of the shell that records it changes.
 
-A command that exits with an error is kept as a failure, like output. A command that could not start or finish is not kept; `cached_eval` of it is left to run.
+A command that exits with an error is kept as a failure, like output. A command that could not start or finish is not kept; `cached_eval` of it is left to run. A command run only to read `ZDOTDIR` from `~/.zshenv` is kept like the rest.
 
 ### Unchanged inputs
 
 `inputs.json` holds every question the last build asked outside itself, each with a 64-bit digest of the answer, and the line and notes that build printed for each target. The questions are:
 
-- the content of each file read: the config, the startup files, each inlined or analyzed file, the build cache, and each output as the build left it;
+- the content of each file read: the config, the startup files, each inlined or analyzed file, the build cache, a completion dump and its stamp, and each output as the build left it;
 - each test of a path: whether it exists, what it is, whether it can be read, written or run, its size and timestamp where the build reads them, and what a link resolves to;
 - each directory listing, as the names that match what the build looked for, and each glob;
 - each environment variable read, the variables build commands are run with, and the hostname;
@@ -223,7 +223,8 @@ A build writes the record after its last write, from a check that reads every ou
 - a dry run;
 - a build that ran a command the build cache does not keep, such as a `#!` script outside a git checkout or a command that failed;
 - a build that read the clock, as for a `compdump` staging file;
-- a build that got two answers to one question, as when a file changed while it ran.
+- a build that got two answers to one question, as when a file changed while it ran;
+- a build whose check noted something other than its writes did, as when a shell compiled the `.zwc` the build had just failed to.
 
 What a build command read is not in the record; the [build cache](#build-cache) decides when it runs again, as before. Removing `inputs.json` makes the next build read everything. A record that cannot be written or removed is not an error.
 
@@ -249,7 +250,16 @@ What the guard does not see: an `fpath` entry that names another directory becau
 
 In oh-my-zsh's section the same guard also stands for `_omz_compdump_has_metadata`: the stamp records `$zcompdump_revision` and `$zcompdump_fpath` and is written only when the dump carries them, so a start that takes `compinit -C` does not read the dump twice more. This needs the section as oh-my-zsh has it now or had it before ohmyzsh/ohmyzsh#14328. For any other text the build prints `<file>: oh-my-zsh completion section: unrecognized definition <hash>; the dump is read for its metadata at every start`, and only the `compinit` calls in it are guarded; after a dump is rebuilt, that costs one more full `compinit`, because oh-my-zsh appends to the dump after the stamp is written.
 
-A build removes a dump in `$ZDOTDIR` whose completion functions changed, and removes `compdump` staging files (`<dump>.$HOST.<pid>`) older than a minute.
+A build removes a dump whose completion functions changed, and removes `compdump` staging files (`<dump>.$HOST.<pid>`) older than a minute. A dump is one only with its stamp beside it. The build looks for it where each `compinit` call it compiles keeps it:
+
+| The call's dump | Where the build looks |
+| --- | --- |
+| No `-d FILE` | `${ZDOTDIR:-$HOME}/.zcompdump`. |
+| `-d FILE`, the build knows the path | That file. |
+| `-d FILE`, the build knows the directory and some of the name | Every name in that directory that fits, as `.zcompdump-*-*` in `$ZSH_CACHE_DIR` for oh-my-zsh's `$ZSH_CACHE_DIR/.zcompdump-$SHORT_HOST-$ZSH_VERSION`. |
+| `-d FILE`, the build does not know the directory, or knows none of the name | Every name that starts with `.zcompdump` in `${ZDOTDIR:-$HOME}`. |
+
+The build knows a variable the config sets to a value it can read. It does not know one the environment may set first, as `ZSH_COMPDUMP` and `ZSH_CACHE_DIR` are in oh-my-zsh, unless the variable is in `ambient`.
 
 ## Compilation model
 
@@ -536,14 +546,14 @@ Left to the plugin when:
 
 | Run | Behavior |
 | --- | --- |
-| Shells | `-zsh` on a pty, bundle then sources (`DOT_ZSH_SKIP=1`); when they differ, sources then bundle again, and a difference is reported only when both runs show it. Each side keeps the files its shells write to the scratch `ZDOTDIR`, such as completion dumps, for the whole `verify`; a side whose shell changed them starts once more, so each side is compared as a second start of that side finds them. While the bundle's first shell runs, a sources shell that has nothing kept yet starts beside it from a scratch dir of its own, to write those files; it is not compared. |
+| Shells | `-zsh` on a pty, bundle then sources (`DOT_ZSH_SKIP=1`); when they differ, sources then bundle again, and a difference is reported only when both runs show it. Each side keeps the files its shells write to the scratch `ZDOTDIR`, such as completion dumps, for the whole `verify`; a side whose shell changed them starts once more, so each side is compared as a second start of that side finds them. While the bundle's first shell runs, a sources shell whose first start will write those files starts beside it from a scratch dir of its own; it is not compared. That is a sources side with nothing kept yet, and one that starts from a copy of a dump written with a `<target>.completions` directory in its search path. |
 | `--direct` | The bundle shell sources the first target's bundle in place of `.zshrc`. |
 | `ZDOTDIR`, cwd | Scratch dir whose startup files source `~/.zshenv` if it exists, else `${ZDOTDIR:-$HOME}/.zshenv`, then the global `zprofile`, `zshrc`, `zlogin` from `[system].dir` and `.zprofile`, `.zshrc`, `.zlogin` from `${ZDOTDIR:-$HOME}`, as zsh reads them; the dump hook after `.zshrc`. |
 | `$ZDOTDIR` | What a login shell has while each of those files runs and after: unset at first, unless `ZDOTDIR` names a directory other than `$HOME` and `~/.zshenv` does not exist; then what the files set. The scratch dir only while `/etc/zshenv` runs. |
 | Environment | What build commands see of the caller (see `ambient`), its `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `LC_TERMINAL`, `LC_TERMINAL_VERSION`, session variables (`DISPLAY`, `SSH_*`, ...), and `[verify].env`; `PATH=/usr/bin:/bin:/usr/sbin:/sbin`; `ZSH_COMPDUMP` in the scratch dir. |
 | Dump | At the first prompt once `_defer_queue` and `_dot_zsh_defer_queue` are empty; then `kill -KILL` for the shell, every process left in its session, and every process that carries its `__dzv_session` variable. A process that leaves the session without that variable in an environment dot-zsh can read, as for Apple's own programs on macOS, outlives the shell. |
 | Compared | Options, aliases (all kinds), functions, widgets, key bindings per keymap, keymaps, zstyles, named dirs, modules, disabled names, math functions, traps, global parameters and their types. |
-| Not written | History (`HISTFILE` scratch after `.zshrc`), bundle, wordcode, the completion dump (`compinit` dumps to the scratch dir whatever `-d` names, `_comp_dumpfile` as given; `ZSH_COMPDUMP` is in the scratch dir, where each side starts from a copy of the dump the newest `.zcompdump*.fpath` stamp in `$ZDOTDIR` names, and is compared as that dump's path), zoxide data (`_ZO_DATA_DIR` scratch); startup's own cache refreshes still run, and code that writes a dump itself at a path other than `$ZSH_COMPDUMP` writes there. |
+| Not written | History (`HISTFILE` scratch after `.zshrc`), bundle, wordcode, the completion dump (`compinit` dumps to the scratch dir whatever `-d` names, `_comp_dumpfile` as given; `ZSH_COMPDUMP` is in the scratch dir, where each side starts from a copy of the user's dump, the one stamped last among those a build looks for (see [Completion dump](#completion-dump)), and is compared as that dump's path), zoxide data (`_ZO_DATA_DIR` scratch); startup's own cache refreshes still run, and code that writes a dump itself at a path other than `$ZSH_COMPDUMP` writes there. |
 
 Stops and warnings:
 
