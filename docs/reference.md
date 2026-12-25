@@ -318,7 +318,7 @@ Code the build cannot read: `eval` of text it cannot compute, a `source` of a pa
 | --- | --- |
 | Inlining | A `source` or `eval` whose path or text depends on what is unknown stays as written. |
 | Folding | Commands run only while every exported parameter name is known. |
-| `[defer]` | Units that run before it stay in place. |
+| `[defer]` | Units that run before it stay in place, and so does a unit that contains it: it may read or change anything they set, and later code may read anything it set. |
 
 The build warns once for each such statement: `<file>:<line>: <command>: <reason>; nothing known after it`. The reason names the parameters set outside the build that the unknown values come from, on every path that reaches the statement. `cached_eval: PATH unknown` is a `cached_eval` whose command the build cannot look up, because code before it left the search path unknown: a test of `PATH` the build cannot decide with an arm that changes it, for one. Notes that follow only from it are not printed: units it keeps in place, and words after it that are not aliases the build knows.
 
@@ -379,8 +379,30 @@ A unit selected for deferral stays in place when:
 | --- | --- |
 | Top level | Uses `typeset`, `local`, `trap`, `emulate -L`, local options, `return`, `exit`, `exec`, or loop control. |
 | compinit section | Uses `$0`, sets `fpath`, or shares lines. |
-| Later startup code | Changes, calls, or reads an alias, function, widget, zstyle, option, variable, completion, or key binding it sets, or code the build cannot read runs, or the shell may end; or changes a key binding or zstyle it reads. |
+| Later startup code | Changes, calls, or reads an alias, function, widget, zstyle, option, variable, completion, or key binding it sets, or code the build cannot read runs, or the shell may end; or changes a variable, function, alias, key binding or zstyle it reads. |
+| Commands | It starts a command and later code changes `path` or an exported variable; or it exports a variable and later code starts a command. |
+| Status | The next statement reads `$?`, `$status` or `$pipestatus`, or is a bare `return` or `exit`. |
+| Earlier `defer` | Code queued with `defer` before its place changes, calls, or reads what it sets, changes what it reads, or cannot be read by the build. |
+| Aliases | A statement in it uses an alias whose value the build does not know on every path. |
 | Any unit | Adds a precmd hook; or `defer` is unrecognized. If `defer` is unrecognized, no `[defer]` code is deferred. |
+
+A unit that stays in place is compiled as code `[defer]` never selected: the bundle is the one a config without that entry builds.
+
+What counts as later code reading a name:
+
+| Read | Counts as |
+| --- | --- |
+| An expansion, an arithmetic expression, `[[ -v NAME ]]`, `integer x=NAME` | The variable. `$0` inside a sourced file or a function is that file's own while `function_argzero` is on. |
+| `$functions[NAME]`, `$aliases[NAME]`, `$widgets[NAME]`, `$parameters[NAME]`, `$options[NAME]`, `[[ -o NAME ]]` | The function, alias, widget, variable or option; every one of them when the subscript is not known. |
+| `whence`, `type`, `which`, `where`, `command -v`, `functions`, `alias`, `typeset -p`, `typeset -f` with names | What they name; without names, everything of that kind. `set`, `setopt` and `unsetopt` without arguments read every variable or option. |
+| `$commands[NAME]`, a command zsh has to start | `path`, and for a started command every exported variable. `cat`, `chmod`, `cp`, `ln`, `mkdir`, `mv`, `rm`, `rmdir`, `tee` and `touch` are taken to do the same wherever they are found and whatever is exported. |
+| A subshell, a pipeline stage, a background list, a command or process substitution | What its code reads; what it sets stays in it. |
+| A test the build decides and removes from the bundle | Nothing: the bundle no longer runs it. A test it decides and leaves as written reads what it names. |
+| `(( $+functions[compdef] ))` after a deferred `compinit` | Nothing: a `compdef` that queues is defined in its place. |
+
+What does not count as later code changing a name: an option a function sets under `local_options`, or that a saved `$options` restores; `unset -m`, `unfunction -m` and `unalias -m` with a pattern that matches none of the unit's names.
+
+Code that runs for the first prompt is not startup code: precmd hooks, the substitutions in the prompt, and `zle-line-init` run before deferred code, and the build does not read them. Neither does it check a later startup file of the shell, such as `.zlogin`, against the units of this target. A unit whose names they use is yours to keep out of `[defer]`. Nor does the build know which statements an option changes the meaning of: a unit that sets `extended_glob` is kept in place by later code that tests or sets the option, not by later code that uses such a pattern; and later code that sets an option does not keep in place an earlier unit whose statements the option reads differently.
 
 ### Aliases
 
