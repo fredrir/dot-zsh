@@ -171,16 +171,26 @@ fn positional_parameters_and_zero_follow_the_frame() {
     assert_eq!(state.var("0"), Var::Scalar("/x.zsh".into()));
 }
 
-// `merge` as it was before states shared their maps: every name either side
-// holds, one at a time
+// `merge` name by name, with no map shared: what both states hold alike
+// stays, and what one of them holds otherwise or not at all is not known
 fn merged_one_by_one(mine: &State, other: &State) -> State {
     let mut state = mine.clone();
     if state.forgotten != other.forgotten {
         state.forget_vars();
     }
-    for (frame, other) in state.frames.iter_mut().zip(&other.frames) {
-        if frame.positional != other.positional {
+    for (frame, theirs) in state.frames.iter_mut().zip(&other.frames) {
+        if frame.positional != theirs.positional {
             frame.positional = None;
+        }
+        let locals = frame.locals.keys().chain(theirs.locals.keys());
+        for name in locals.cloned().collect::<BTreeSet<String>>() {
+            let (one, two) = (frame.locals.get(&name), theirs.locals.get(&name));
+            if one != two || theirs.partly.contains(&name) {
+                frame.partly.insert(name.clone());
+            }
+            if let (None, Some(saved)) = (one, two) {
+                frame.locals.insert(name, saved.clone());
+            }
         }
     }
     if state.zero != other.zero {
@@ -211,32 +221,32 @@ fn merged_one_by_one(mine: &State, other: &State) -> State {
     if state.path != other.path {
         state.path = None;
     }
-    let union = |names: &mut Names, other: &Names| {
-        names.names.extend(other.names.iter().cloned());
-        names.any |= other.any;
-    };
-    union(&mut state.exported, &other.exported);
-    for (name, attribute) in &other.attributes {
-        let strongest = strongest(state.attributes.get(name).copied(), *attribute);
-        state.attributes.insert(name.clone(), strongest);
+    for name in mine.exported.iter().chain(other.exported.iter()) {
+        let one_path = mine.exported.contains(name) != other.exported.contains(name);
+        if one_path || other.perhaps_exported.contains(name) {
+            state.perhaps_exported.insert(name.clone());
+        }
+        state.exported.names.insert(name.clone());
+    }
+    state.exported.any |= other.exported.any;
+    for name in mine.attributes.keys().chain(other.attributes.keys()) {
+        if mine.attributes.get(name) != other.attributes.get(name) {
+            state
+                .attributes
+                .insert(name.clone(), Attribute::Transformed);
+        }
     }
     state.options.merge(&other.options);
-    let theirs = |name: &String| other.functions.get(name);
-    let redefined: Vec<String> = state
-        .functions
-        .iter()
-        .filter(|(name, function)| theirs(name).is_some_and(|other| other != *function))
-        .map(|(name, _)| name.clone())
-        .collect();
-    state
-        .functions
-        .retain(|name, function| theirs(name) == Some(function));
-    state.opaque.names.extend(redefined);
-    union(&mut state.opaque, &other.opaque);
+    join_functions(&mut state, mine, other);
+    state.opaque.any |= other.opaque.any;
     state.aliases.retain(|name| other.aliases.contains(name));
     state.alias_table.merge(&other.alias_table);
     state.omz_alias_styles |= other.omz_alias_styles;
-    union(&mut state.styles, &other.styles);
+    state
+        .styles
+        .names
+        .extend(other.styles.names.iter().cloned());
+    state.styles.any |= other.styles.any;
     state
         .shapes
         .retain(|name, shape| other.shape(name) == Some(shape.as_str()));
@@ -244,6 +254,32 @@ fn merged_one_by_one(mine: &State, other: &State) -> State {
         .snapshots
         .retain(|name, snapshot| other.snapshots.get(name) == Some(snapshot));
     state
+}
+
+fn join_functions(state: &mut State, mine: &State, other: &State) {
+    let is_one = |state: &State, name: &String| {
+        state.functions.contains_key(name) || state.opaque.names.contains(name)
+    };
+    let named = |state: &State| -> Vec<String> {
+        let read = state.functions.keys().cloned();
+        let rest = state.opaque.names.iter().chain(state.perhaps.iter());
+        read.chain(rest.cloned()).collect()
+    };
+    for name in named(mine).into_iter().chain(named(other)) {
+        let read = mine.functions.get(&name);
+        match (is_one(mine, &name), is_one(other, &name)) {
+            (true, true) if read.is_some() && read == other.functions.get(&name) => {}
+            (true, true) => {
+                state.functions.remove(&name);
+                state.opaque.names.insert(name);
+            }
+            _ => {
+                state.functions.remove(&name);
+                state.opaque.names.remove(&name);
+                state.perhaps.insert(name);
+            }
+        }
+    }
 }
 
 struct Dice(u64);
@@ -293,7 +329,7 @@ fn change(state: &mut State, dice: &mut Dice) {
         Attribute::Transformed,
         Attribute::Readonly,
     ];
-    match dice.roll(24) {
+    match dice.roll(28) {
         0..=5 => state.set(name, value(dice)),
         6 => state.forget(name),
         7 => state.mark(name, attribute[dice.roll(3)]),
@@ -345,6 +381,8 @@ fn change(state: &mut State, dice: &mut Dice) {
         }
         22 if dice.roll(6) == 0 => state.forget_vars(),
         23 if dice.roll(6) == 0 => state.forget_functions(),
+        24 | 25 => state.declare_local(name),
+        26 => state.pop_frame(),
         _ => state.omz_alias_styles |= dice.roll(8) == 0,
     }
 }
@@ -371,7 +409,28 @@ fn merging_leaves_what_merging_name_by_name_left() {
         let mut again = merged.clone();
         again.merge(&merged);
         assert_eq!(again, merged_one_by_one(&merged, &merged), "seed {seed}");
+        assert_eq!(again, merged, "seed {seed}");
+        if left.frames.len() == right.frames.len() {
+            let mut other_way = right.clone();
+            other_way.merge(&left);
+            assert_eq!(known(&other_way), known(&merged), "seed {seed}");
+        }
     }
+}
+
+// what a state says of functions, locals and exports, whichever side it was merged from
+fn known(state: &State) -> impl PartialEq + std::fmt::Debug {
+    let functions: Vec<&String> = state.functions.keys().collect();
+    let partly: Vec<&BTreeSet<String>> = state.frames.iter().map(|frame| &frame.partly).collect();
+    (
+        functions,
+        state.opaque.clone(),
+        state.perhaps.clone(),
+        state.exported.clone(),
+        state.perhaps_exported.clone(),
+        state.attributes.clone(),
+        partly,
+    )
 }
 
 #[test]
@@ -412,4 +471,120 @@ fn a_name_local_on_one_path_only_is_unknown_once_the_frame_ends() {
     declared.merge(&assigned);
     declared.pop_frame();
     assert_eq!(declared.var("x"), Var::Unknown);
+}
+
+fn defined(file: &str) -> Function {
+    Function {
+        file: PathBuf::from(file),
+        fingerprint: 1,
+        body: Rc::default(),
+    }
+}
+
+#[test]
+fn a_function_one_path_defines_or_removes_may_be_one_where_the_paths_join() {
+    let mut base = state();
+    base.define_function("kept", defined("/one"));
+    base.define_function("removed", defined("/one"));
+    base.define_opaque("loaded");
+    let mut one = base.clone();
+    one.define_function("added", defined("/one"));
+    one.define_opaque("autoloaded");
+    one.remove_function("removed");
+    one.remove_function("loaded");
+    one.define_function("kept", defined("/two"));
+
+    for (mut joined, other) in [(one.clone(), base.clone()), (base.clone(), one.clone())] {
+        joined.merge(&other);
+        for name in ["added", "autoloaded", "removed", "loaded"] {
+            assert!(!joined.functions.contains_key(name), "{name}");
+            assert!(
+                joined.opaque(name, false) && !joined.opaque(name, true),
+                "{name}"
+            );
+        }
+        assert!(joined.opaque("kept", true) && !joined.functions.contains_key("kept"));
+        assert!(!joined.opaque("never", false) && !joined.any_function());
+
+        joined.define_function("added", defined("/one"));
+        joined.remove_function("removed");
+        joined.define_opaque("loaded");
+        assert!(joined.functions.contains_key("added") && !joined.opaque("added", false));
+        assert!(!joined.opaque("removed", false));
+        assert!(joined.opaque("loaded", true));
+    }
+}
+
+#[test]
+fn a_name_one_path_exports_leaves_commands_unknown_once_it_has_a_value() {
+    let mut one = state();
+    one.export("ONLY", true);
+    let mut joined = state();
+    joined.merge(&one);
+    assert!(joined.exports_known());
+    assert_eq!(
+        joined.exported().collect::<Vec<_>>(),
+        ["HOMEBREW_PREFIX", "ONLY"]
+    );
+    joined.set("ONLY", Var::Scalar("value".into()));
+    assert!(!joined.exports_known());
+    joined.set("ONLY", Var::Unknown);
+    assert!(joined.exports_known());
+    joined.set("ONLY", Var::Scalar("value".into()));
+    joined.export("ONLY", true);
+    assert!(joined.exports_known());
+
+    let mut both = one.clone();
+    both.set("ONLY", Var::Scalar("value".into()));
+    both.merge(&one.clone());
+    assert_eq!(both.var("ONLY"), Var::Unknown);
+    both.set("ONLY", Var::Scalar("value".into()));
+    assert!(both.exports_known());
+}
+
+#[test]
+fn an_attribute_one_path_gives_a_name_leaves_its_later_values_unknown() {
+    let mut one = state();
+    one.set("list", Var::Array(vec!["a".into()]));
+    let mut unique = one.clone();
+    unique.mark("list", Attribute::Unique);
+    for (mut joined, other) in [(one.clone(), unique.clone()), (unique, one)] {
+        joined.merge(&other);
+        assert_eq!(joined.var("list"), Var::Array(vec!["a".into()]));
+        joined.set("list", Var::Array(vec!["a".into(), "a".into()]));
+        assert_eq!(joined.var("list"), Var::Unknown);
+    }
+}
+
+#[test]
+fn a_name_both_paths_make_local_alike_is_the_callers_again_when_the_frame_ends() {
+    let mut base = state();
+    base.set("x", Var::Scalar("outer".into()));
+    base.export("x", true);
+    base.push_frame();
+    base.declare_local("x");
+    let mut one = base.clone();
+    one.set("x", Var::Scalar("one".into()));
+    let mut other = base.clone();
+    other.set("x", Var::Scalar("other".into()));
+    one.merge(&other);
+    assert!(one.is_local("x"));
+    assert_eq!(one.var("x"), Var::Unknown);
+    one.pop_frame();
+    assert_eq!(one.var("x"), Var::Scalar("outer".into()));
+    assert!(one.exports_known());
+
+    let mut late = state();
+    late.set("x", Var::Scalar("outer".into()));
+    late.export("x", true);
+    late.push_frame();
+    let plain = late.clone();
+    late.declare_local("x");
+    for (mut joined, other) in [(late.clone(), plain.clone()), (plain, late)] {
+        joined.merge(&other);
+        assert!(!joined.is_local("x"));
+        joined.set("x", Var::Scalar("set".into()));
+        joined.pop_frame();
+        assert_eq!(joined.var("x"), Var::Unknown);
+    }
 }
