@@ -975,6 +975,39 @@ fn a_compinit_call_that_ends_a_chain_is_guarded() {
 }
 
 #[test]
+fn a_compinit_call_that_shares_its_line_is_guarded_where_it_stands() {
+    for (line, args, after) in [
+        ("compinit; compinit", "", "fi\n"),
+        (
+            "compinit; compinit -u; shared=$?  # kept",
+            " -u",
+            "fi; shared=$?  # kept\n",
+        ),
+    ] {
+        let shared = plain(COMPLETIONS, "true").replace("compinit\ntrue", line);
+        let root = with_omz(&shared);
+        assert!(build(root.path()).success());
+        let text = bundle(root.path());
+        assert!(text.contains("autoload -Uz compinit; if "), "{text}");
+        let then = format!(
+            "compinit -C{args}\n_dot_zsh_audited\nelse\ncompinit{args}\n_dot_zsh_dump_stamp\n{after}"
+        );
+        assert!(guards(&text, args, &then), "{text}");
+        assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+        assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+        assert_same(
+            &state(root.path(), true, &[]),
+            &state(root.path(), false, &[]),
+        );
+        let status = "source zsh/rc.zsh; print -r -- ${shared-unset}";
+        assert_eq!(
+            shell(root.path(), true, &[], status).stdout,
+            shell(root.path(), false, &[], status).stdout
+        );
+    }
+}
+
+#[test]
 fn a_compinit_call_with_other_options_stays_as_written() {
     for call in [
         "compinit -D",

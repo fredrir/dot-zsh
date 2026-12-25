@@ -11,6 +11,7 @@ use crate::eval::alias;
 use crate::integrations::compinit;
 use crate::syntax::edits::Edits;
 use crate::syntax::script::{Script, Segment};
+use crate::syntax::walk;
 
 const OMIT: &str = "# dot-zsh: omit";
 
@@ -202,8 +203,9 @@ impl Compiler {
                             let skipped = ended.then(|| self.progress.effects());
                             let cx = if skipped.is_some() { &dead } else { cx };
                             ended |= self.statement(script, list, None, edits, cx).1;
-                            if let Some(effects) = skipped {
-                                self.progress.undo_effects(effects);
+                            match skipped {
+                                Some(effects) => self.progress.undo_effects(effects),
+                                None => self.guard_in_line(script, list, edits, cx),
                             }
                         }
                         self.text_layer(script, bytes, line, &lists[range.clone()], edits, cx);
@@ -289,6 +291,17 @@ impl Compiler {
             stage = next;
         }
         stage
+    }
+
+    // a `compinit` call that shares its lines with other statements is guarded where it stands
+    fn guard_in_line(&mut self, script: &Script, list: &List, edits: &mut Edits, cx: &Cx) {
+        let call =
+            walk::sole_simple(list).and_then(|simple| self.checked_compinit(simple, true, cx));
+        let (Some(call), Some(text)) = (call, script.text.get(list.span.clone())) else {
+            return;
+        };
+        let end = list.span.start + text.trim_end_matches([';', ' ', '\t', '\n']).len();
+        edits.replace_bytes(list.span.start..end, call.trim_end().to_string());
     }
 
     fn guarded_tail(&mut self, script: &Script, list: &List, cx: &Cx) -> Option<String> {
