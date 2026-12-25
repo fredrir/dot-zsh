@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
 mod support;
 
@@ -446,7 +446,7 @@ fn cached_eval_caches_only_complete_output_and_hides_its_locals() {
         touch -t 203001010000 ~/bin/tool; cached_eval ok tool ok; print -r -- again=$?\n\
         cached_eval bad tool fail; print -r -- bad=$? ${+functions[partial_fn]}\n\
         cached_eval gone absent-tool; print -r -- gone=$?\n\
-        print -rl -- ~/.cache/dot-zsh/eval/*(N:t)";
+        print -r -- ~/.cache/dot-zsh/eval/*(N:t) empty ~/.cache/dot-zsh/eval/*(NL0:t)";
     let bin = home.path().join("bin");
     let ran = Bin::new("zsh")
         .args(["-fc", script])
@@ -456,8 +456,126 @@ fn cached_eval_caches_only_complete_output_and_hides_its_locals() {
     assert!(ran.success() && ran.stderr.is_empty(), "{ran:?}");
     assert_eq!(
         ran.stdout,
-        "seen=unset,unset,2,tool\nok=0 ok\nseen=unset,unset,2,tool\nagain=0\nbad=0 0\ngone=0\nok.zsh\n"
+        "seen=unset,unset,2,tool\nok=0 ok\nseen=unset,unset,2,tool\nagain=0\nbad=0 0\ngone=0\nok.zsh empty\n"
     );
+}
+
+const SPY: &str =
+    "#!/bin/sh\necho \"${0##*/}\" >> \"$SPY_LOG\"\nPATH=/usr/bin:/bin exec \"${0##*/}\" \"$@\"\n";
+
+const RECORDED: &str = "#!/bin/sh\necho \"$1\" >> \"$SPY_LOG\"\ncase $1 in\n  ok) printf 'ok_fn() { print -r -- ok }\\n' ;;\n  fail) printf 'partial_fn() { :; }\\n'; exit 3 ;;\n  term) printf 'partial_fn() { :; }\\n'; kill -TERM $$ ;;\nesac\n";
+
+#[test]
+fn cached_eval_caches_no_failure_and_starts_no_process_it_can_do_without() {
+    let home = tree_pairs(&[("helpers.zsh", HELPERS), ("bin/", ""), ("spy/", "")]);
+    executable(&home.path().join("bin/tool"), RECORDED);
+    for name in ["mkdir", "mv", "rm"] {
+        executable(&home.path().join("spy").join(name), SPY);
+    }
+    let script = "source ~/helpers.zsh\n\
+        cached_eval dir ~/bin; print -r -- dir=$?\n\
+        cached_eval ok tool ok; cached_eval again tool ok\n\
+        cached_eval ok tool ok; print -r -- ok=$? $(ok_fn)\n\
+        cached_eval bad tool fail; cached_eval bad tool fail; print -r -- bad=$?\n\
+        cached_eval term tool term; cached_eval term tool term; print -r -- term=$?\n\
+        print -r -- partial=${+functions[partial_fn]}\n\
+        touch -t 203001010000 ~/bin/tool; cached_eval bad tool fail\n\
+        print -r -- ~/.cache/dot-zsh/eval/*(N:t) empty ~/.cache/dot-zsh/eval/*(NL0:t)";
+    let (bin, spy) = (home.path().join("bin"), home.path().join("spy"));
+    let log = home.path().join("spy.log");
+    let ran = Bin::new("zsh")
+        .args(["-fc", script])
+        .home(home.path())
+        .env(
+            "PATH",
+            format!("{}:{}:/usr/bin:/bin", spy.display(), bin.display()),
+        )
+        .env("SPY_LOG", &log)
+        .run();
+    assert!(ran.success() && ran.stderr.is_empty(), "{ran:?}");
+    assert_eq!(
+        ran.stdout,
+        "dir=0\nok=0 ok\nbad=0\nterm=0\npartial=0\nagain.zsh ok.zsh empty\n"
+    );
+    assert_eq!(
+        fs::read_to_string(log).unwrap(),
+        "ok\nmkdir\nmv\nok\nmv\nfail\nfail\nterm\nterm\nfail\n"
+    );
+}
+
+#[test]
+fn cached_eval_of_a_name_that_is_no_command_caches_nothing_where_a_file_has_that_name() {
+    let home = tree_pairs(&[("helpers.zsh", HELPERS), ("project/", "")]);
+    executable(&home.path().join("project/tool"), CACHED);
+    let script = "source ~/helpers.zsh\n\
+        cached_eval init tool ok; print -r -- init=$? cached ~/.cache/dot-zsh/eval/*(N:t)";
+    let ran = Bin::new("zsh")
+        .args(["-fc", script])
+        .current_dir(home.path().join("project"))
+        .home(home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .run();
+    assert!(ran.success() && ran.stderr.is_empty(), "{ran:?}");
+    assert_eq!(ran.stdout, "init=0 cached\n");
+}
+
+const LATIN1: &str = "#!/bin/sh\nprintf 'tool_fn() { print -r -- tool } # caf\\351\\n'\n";
+
+#[test]
+fn cached_eval_output_the_build_cannot_hold_runs_like_the_sources() {
+    let home = shipped_home();
+    executable(&home.path().join("bin/tool"), LATIN1);
+    assert!(dot_zsh(home.path()).run().success());
+    let report = "print -r -- $(tool_fn)";
+    let sources = startup(home.path(), report, true);
+    assert_eq!(sources.stdout, "tool\n", "{sources:?}");
+    let bundle = startup(home.path(), report, false);
+    assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+}
+
+#[test]
+fn cached_eval_output_the_build_cannot_hold_leaves_the_call_with_a_note() {
+    let home = shipped_home();
+    executable(&home.path().join("bin/tool"), LATIN1);
+    let built = dot_zsh(home.path()).run();
+    assert!(built.success(), "{built:?}");
+    let note = "cached_eval tool init: output not UTF-8; left to run";
+    assert!(built.stderr.contains(note), "{built:?}");
+    let bundle = fs::read_to_string(home.path().join(".cache/dot-zsh/zshrc.zsh")).unwrap();
+    assert!(
+        bundle.contains("cached_eval tool-init tool init"),
+        "{bundle}"
+    );
+
+    let large = "#!/bin/sh\nprintf 'big_fn() { : }\\n: '\nhead -c 1048576 /dev/zero | tr '\\0' x\n";
+    executable(&home.path().join("bin/tool"), large);
+    let built = dot_zsh(home.path()).run();
+    let note = "cached_eval tool init: output too large; left to run";
+    assert!(built.success() && built.stderr.contains(note), "{built:?}");
+    let report = "print -r -- $+functions[big_fn]";
+    let sources = startup(home.path(), report, true);
+    assert_eq!(sources.stdout, "1\n", "{sources:?}");
+    assert_eq!(startup(home.path(), report, false).stdout, sources.stdout);
+}
+
+#[test]
+fn cached_eval_of_a_command_a_function_shadows_runs_like_the_sources() {
+    let rc = SHIPPED_RC.replace(
+        "has_cmd tool &&",
+        "tool() { print -r -- 'tool_fn() { print -r -- wrapped }' }\nhas_cmd tool &&",
+    );
+    let home = tree_pairs(&[
+        (".zshrc", rc.as_str()),
+        (".zshenv", "export XDG_CACHE_HOME=$HOME/.cache\n"),
+        ("bin/", ""),
+    ]);
+    executable(&home.path().join("bin/tool"), TOOL);
+    assert!(dot_zsh(home.path()).run().success());
+    let report = "print -r -- $(tool_fn)";
+    let sources = startup(home.path(), report, true);
+    assert_eq!(sources.stdout, "wrapped\n", "{sources:?}");
+    let bundle = startup(home.path(), report, false);
+    assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
 }
 
 const PORTABLE_RC: &str = "# dot-zsh: omit

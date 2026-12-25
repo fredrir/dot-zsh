@@ -4,9 +4,10 @@ use std::path::PathBuf;
 use super::completions::Completions;
 use super::constants::Constants;
 use super::defer::Queued;
+use super::exits::Exit;
 use super::ledger::{self, Ledger};
 use super::regenerate::Generated;
-use crate::diag::{self, Declined, Diagnostics, Redefinition, Unexpanded};
+use crate::diag::{self, Declined, Diagnostics, Redefinition, Undeferred, Unexpanded};
 use crate::eval::alias;
 use crate::eval::state::State;
 use crate::syntax::Word;
@@ -14,7 +15,7 @@ use crate::syntax::Word;
 pub(super) struct Progress {
     pub state: State,
     pub ledger: Ledger,
-    pub alias_exits: Vec<Vec<alias::Table>>,
+    pub exits: Vec<Vec<Exit>>,
     pub alias_bodies: BTreeMap<String, Vec<Vec<Word>>>,
     pub origins: BTreeMap<String, String>,
     pub completions: Completions,
@@ -35,7 +36,7 @@ pub(super) struct Progress {
 pub(super) struct Effects {
     state: State,
     ledger: ledger::Mark,
-    alias_exits: usize,
+    exits: usize,
     alias_bodies: BTreeMap<String, Vec<Vec<Word>>>,
     origins: BTreeMap<String, String>,
     completions: Completions,
@@ -62,7 +63,7 @@ impl Progress {
         Self {
             state,
             ledger: Ledger::default(),
-            alias_exits: Vec::new(),
+            exits: Vec::new(),
             alias_bodies: BTreeMap::new(),
             origins: BTreeMap::new(),
             completions,
@@ -85,7 +86,7 @@ impl Progress {
         Effects {
             state: self.state.clone(),
             ledger: self.ledger.mark(),
-            alias_exits: self.exits(),
+            exits: self.exits(),
             alias_bodies: self.alias_bodies.clone(),
             origins: self.origins.clone(),
             completions: self.completions.clone(),
@@ -96,14 +97,14 @@ impl Progress {
         let Effects {
             state,
             ledger,
-            alias_exits,
+            exits,
             alias_bodies,
             origins,
             completions,
         } = effects;
         self.state = state;
         self.ledger.reset(ledger);
-        self.truncate_exits(alias_exits);
+        self.truncate_exits(exits);
         self.alias_bodies = alias_bodies;
         self.origins = origins;
         self.completions = completions;
@@ -113,7 +114,7 @@ impl Progress {
         let Self {
             state: _,
             ledger: _,
-            alias_exits: _,
+            exits: _,
             alias_bodies: _,
             origins: _,
             completions: _,
@@ -179,11 +180,11 @@ impl Progress {
     }
 
     fn exits(&self) -> usize {
-        self.alias_exits.last().map_or(0, Vec::len)
+        self.exits.last().map_or(0, Vec::len)
     }
 
     fn truncate_exits(&mut self, len: usize) {
-        if let Some(exits) = self.alias_exits.last_mut() {
+        if let Some(exits) = self.exits.last_mut() {
             exits.truncate(len);
         }
     }
@@ -197,4 +198,30 @@ pub(super) struct Sticky {
     pub exit_traps: Vec<Vec<String>>,
     pub alias_seen: alias::Seen,
     pub regenerated: BTreeMap<PathBuf, String>,
+    pub in_place: BTreeMap<(PathBuf, bool), Kept>,
+    pub trims: BTreeMap<PathBuf, Trim>,
+    pub recompile: bool,
+    pub table_shown: bool,
+    pub dumps: BTreeSet<crate::emit::compdump::Place>,
+}
+
+impl Sticky {
+    // how many reasons the passes so far gave to compile the target again: each is recorded
+    // once, a place by its name and the command table shown by its flag
+    pub(super) fn recorded(&self) -> usize {
+        let places = self.in_place.len() + self.trims.len() + self.regenerated.len();
+        places + usize::from(self.table_shown)
+    }
+}
+
+// the statements at the head of a compinit section an earlier pass found it had to leave in place
+pub(super) struct Trim {
+    pub lists: usize,
+    pub reason: Undeferred,
+}
+
+// a unit an earlier pass over the target found it could not defer
+pub(super) struct Kept {
+    pub reason: Undeferred,
+    pub settled: bool,
 }

@@ -1,6 +1,6 @@
 use crate::syntax::{Redirect, RedirectKind, Simple, Word};
 
-use crate::compile::ledger::{ANY, Namespace};
+use crate::compile::ledger::{Namespace, may_be};
 use crate::compile::{Compiler, Cx, Mode};
 use crate::diag::{Declined, Diagnostic, Unknowable};
 use crate::eval::expand::{self, Opaque};
@@ -76,6 +76,7 @@ pub(in crate::compile) fn eval(
     let Some(argv) = substituted(compiler, inner) else {
         compiler.lose("eval", Unknowable::Output);
         compiler.unknown_code();
+        compiler.eval_may_return(None, cx);
         return (None, false);
     };
     if path_helper::emulates(&argv) {
@@ -84,10 +85,13 @@ pub(in crate::compile) fn eval(
     let Some(script) = output(compiler, &argv).filter(|_| quoted) else {
         compiler.lose("eval", Unknowable::Output);
         compiler.unknown_code();
+        compiler.eval_may_return(None, cx);
         return (None, false);
     };
     let rewrite = rewrite && walk::file_returns(&script.program.lists) == Some(0);
+    compiler.eval_begins();
     let text = compiler.inline_generated(&script, Mode::Plain, rewrite, cx, true);
+    compiler.eval_may_return(Some(&script), cx);
     (text, false)
 }
 
@@ -97,15 +101,22 @@ fn read_eval(compiler: &mut Compiler, args: &[Word], cx: &Cx) -> Option<String> 
         .as_ref()
         .map(|values| Script::parse(values.join(" ")));
     match parsed {
-        Some(Ok(script)) => compiler.inline_generated(&script, Mode::Plain, false, cx, true),
+        Some(Ok(script)) => {
+            compiler.eval_begins();
+            let text = compiler.inline_generated(&script, Mode::Plain, false, cx, true);
+            compiler.eval_may_return(Some(&script), cx);
+            text
+        }
         Some(Err(_)) => {
             compiler.lose("eval", Unknowable::Unparsed);
             compiler.unknown_code();
+            compiler.eval_may_return(None, cx);
             None
         }
         None if compiler.restored(args, |held| matches!(held, Held::RestoringCode(_))) => None,
         None => {
             compiler.unknown_code();
+            compiler.eval_may_return(None, cx);
             None
         }
     }
@@ -124,8 +135,12 @@ fn substituted(compiler: &Compiler, inner: &str) -> Option<Vec<String>> {
 }
 
 fn output(compiler: &mut Compiler, argv: &[String]) -> Option<Script> {
+    let program = argv
+        .first()
+        .is_some_and(|name| !compiler.not_the_program(name));
     if !compiler.folder.applies(argv, &compiler.progress.state)
         || !compiler.progress.state.exports_known()
+        || !program
     {
         return None;
     }
@@ -214,7 +229,7 @@ fn native_substitute(
     original: &str,
 ) -> Option<(String, &'static str)> {
     let substitute = substitutes::substitute(argv)?;
-    if !compiler.progress.state.exports_known() {
+    if !compiler.progress.state.exports_known() || compiler.not_the_program(&argv[0]) {
         return None;
     }
     let build_path;
@@ -230,10 +245,8 @@ fn native_substitute(
             &build_path
         }
     };
-    let matches = matches!(
-        compiler.folder.run(argv, state),
-        Ok(Ok(output)) if (substitute.matches)(&output)
-    );
+    state.command(&argv[0]).flatten()?;
+    let matches = compiler.folder.prints(argv, state, substitute.matches);
     if !matches {
         compiler
             .progress
@@ -275,18 +288,41 @@ impl Compiler {
             .map(str::to_string)
     }
 
+    /// Whether zsh may run something other than the program on the search
+    /// path for a command of this name: a function, an alias, a builtin.
+    pub(in crate::compile) fn not_the_program(&self, name: &str) -> bool {
+        !name.contains('/')
+            && (SHELL_WORDS.split_whitespace().any(|word| word == name)
+                || self.shadowed(name)
+                || self.progress.state.opaque(name, false))
+    }
+
     fn shadowed(&self, name: &str) -> bool {
         let names = self.progress.ledger.units.iter().map(|unit| &unit.names);
         let defined = names
             .chain(self.progress.ledger.collecting())
             .flat_map(|names| names.defined.iter())
-            .chain(self.progress.ledger.events.iter().map(|(_, key)| key));
+            .chain(self.progress.ledger.defined());
         self.progress.state.functions.contains_key(name)
             || self.progress.state.aliases.contains(name)
             || defined.into_iter().any(|(kind, defined)| {
-                matches!(kind, Namespace::Function | Namespace::Alias)
-                    && (defined == name || defined == ANY)
+                matches!(kind, Namespace::Function | Namespace::Alias) && may_be(defined, name)
             })
+    }
+
+    /// What `$(emulate)` prints, where the build knows: outside every
+    /// function, in a shell no code has moved out of zsh's own mode.
+    pub(in crate::compile) fn mode_printed(&self, word: &Word) -> Option<&'static str> {
+        let text = word.text();
+        let unquoted = text
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .unwrap_or(text);
+        let inner = unquoted.strip_prefix("$(")?.strip_suffix(')')?;
+        let known = substituted(self, inner)? == ["emulate"]
+            && !self.progress.state.in_function()
+            && self.emulation_is_zsh();
+        known.then_some("zsh")
     }
 
     fn emulation_is_zsh(&self) -> bool {

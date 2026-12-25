@@ -1,7 +1,10 @@
+pub(crate) mod ahead;
 pub(crate) mod cache;
 pub(crate) mod env;
+pub(crate) mod filenames;
 pub(crate) mod fold;
 pub(crate) mod git;
+pub(crate) mod observe;
 pub(crate) mod probe;
 pub(crate) mod process;
 mod session;
@@ -30,6 +33,7 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+#[expect(clippy::disallowed_methods, reason = "opens a new file to write")]
 pub(crate) fn staging(path: &Path, suffix: &str) -> Result<NamedTempFile> {
     let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(Error::NoParent(path.to_path_buf()));

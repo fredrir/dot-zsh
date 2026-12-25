@@ -5,16 +5,19 @@ use std::rc::Rc;
 
 use crate::syntax::{Command, Function as Definition, List, Word};
 
+use super::ledger::OptionMark;
 use super::statements::omitted;
 use super::{Compiler, Cx, Mode};
 use crate::diag::{Redefinition, Unknowable};
 use crate::eval::alias;
-use crate::eval::expand::{self, Opaque};
-use crate::eval::state::Function;
+use crate::eval::expand::{self, Env, Opaque};
+use crate::eval::options::Opt;
+use crate::eval::state::{Function, State};
 use crate::integrations::compinit;
 use crate::syntax::edits::Edits;
 use crate::syntax::known::Known;
-use crate::syntax::script::{Script, Segment};
+use crate::syntax::scan::{self, ZeroForm};
+use crate::syntax::script::{self, Script, Segment};
 use crate::syntax::walk;
 
 const CALLS: usize = 8;
@@ -81,7 +84,7 @@ impl Compiler {
         };
         self.progress.state.push_frame();
         let dead = std::mem::replace(&mut self.dead, true);
-        self.alias_exit_frame(|this| this.lists(script, &node.body.lists, true, edits, &body));
+        self.body(|this| this.lists(script, &node.body.lists, true, edits, &body));
         self.dead = dead;
         self.progress.state = saved;
         if edits.len() == before {
@@ -109,49 +112,90 @@ impl Compiler {
                 fingerprint: node.fingerprint(),
                 body: node.body.lists.as_slice().into(),
             };
-            let names: Vec<String> = node
-                .names
-                .iter()
-                .map(|name| name.text().to_string())
-                .collect();
+            let Some(names) = self.defined_names(node) else {
+                self.progress.state.forget_functions();
+                return;
+            };
             self.record_alias_body(&names, &node.body.lists);
-            for name in names {
-                self.record_function(&name, &node.body.lists);
-                self.progress.state.define_function(&name, function.clone());
+            for name in &names {
+                self.record_function(name, &node.body.lists);
+                self.progress.state.define_function(name, function.clone());
+                if let Some(signal) = name.strip_prefix("TRAP") {
+                    self.trap_function(name, signal, &node.body.lists, cx);
+                }
             }
             if !cx.analysis
                 && let Some(location) = cx.location()
             {
-                self.define(
-                    node.names.iter().map(|name| name.text().to_string()),
-                    &location,
-                );
+                self.define(names, &location);
             }
             return;
         }
-        if let Some(lines) = lines {
+        if let Some(lines) = lines.filter(|_| !node.prompted_from_outside()) {
             edits.functions.push(script.byte_range(lines));
         }
+        let owned = lines.is_some() && !names_file(&node.body.lists);
+        self.anonymous(script, node, owned, edits, cx);
+    }
+
+    // The names a definition gives its function: each as zsh reads the word,
+    // without its quotes and with what it expands to. None when the build
+    // cannot read one, and then any name may be the function.
+    fn defined_names(&self, node: &Definition) -> Option<Vec<String>> {
+        let state = &self.progress.state;
+        let read = |name: &Word| {
+            let text = name.text();
+            match text.contains(['$', '`', '\'', '"', '\\']) {
+                true => expand::arg(&script::word(text), state),
+                false => Some(text.to_string()),
+            }
+        };
+        node.names.iter().map(read).collect()
+    }
+
+    /// Runs the body of an anonymous function where it stands; `owned` lets its lines be rewritten.
+    pub(super) fn anonymous(
+        &mut self,
+        script: &Script,
+        node: &Definition,
+        owned: bool,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) {
         let body = Cx {
             mode: Mode::Function,
             origin: None,
             ..*cx
         };
-        self.progress.state.push_frame();
+        let arguments = node.arguments.iter().flatten();
+        let values = arguments
+            .map(|argument| expand::words(argument, &self.progress.state))
+            .collect::<Option<Vec<_>>>()
+            .map(|values| values.concat());
+        let options = self.progress.ledger.option_mark();
+        let stops = self.calling();
+        self.enter_function();
+        self.progress.state.set_positional(values);
         self.progress.state.set_zero(Some("(anon)".to_string()));
         let option = self.progress.state.alias_table.option;
-        let owned = lines.is_some();
-        let (_, exits) = self.with_exit_traps(&body, |this| {
+        self.with_exit_traps(&body, |this| {
             this.without_loop_control(|this| {
-                this.alias_exit_frame(|this| {
-                    this.lists(script, &node.body.lists, owned, edits, &body)
-                })
+                this.body(|this| this.lists(script, &node.body.lists, owned, edits, &body))
             })
         });
-        self.join_alias_exits(exits);
         if walk::sets_local_options(&node.body.lists) {
             self.progress.state.alias_table.option = option;
         }
+        self.leave_function(&options);
+        self.called(stops);
+    }
+
+    // zsh puts every option back when a function returns with `local_options` set
+    fn leave_function(&mut self, options: &OptionMark) {
+        if self.progress.state.option(Opt::LocalOptions) == Some(true) {
+            self.progress.ledger.undo_options(options);
+        }
+        self.leave_scope();
         self.progress.state.pop_frame();
     }
 
@@ -166,6 +210,42 @@ impl Compiler {
             .get(name)
             .filter(|_| !state.opaque(name, true))?;
         Some(function.body.clone()).filter(|body| !body.is_empty())
+    }
+
+    /// Runs `run` for a name the paths that lead here do not agree on: once
+    /// for each body the function may have, with that function defined, and
+    /// once with no function where it may be none. The paths join behind
+    /// it. `run` tells whether it ended the code around it, and this tells
+    /// whether every case did. None for a name that is one thing on every
+    /// path, or that may be a function the build has not read.
+    pub(super) fn each_case(
+        &mut self,
+        name: &str,
+        mut run: impl FnMut(&mut Self) -> bool,
+    ) -> Option<bool> {
+        let perhaps = self.progress.state.perhaps(name)?.clone();
+        let before = self.progress.state.clone();
+        let absent = perhaps.absent.then_some(None);
+        let mut after: Option<State> = None;
+        let mut ends = true;
+        for case in perhaps.bodies.into_iter().map(Some).chain(absent) {
+            self.progress.state = before.clone();
+            match case {
+                Some(body) => self.progress.state.define_function(name, body),
+                None => self.progress.state.remove_function(name),
+            }
+            let ended = run(self);
+            ends &= ended;
+            match &mut after {
+                _ if ended => {}
+                Some(joined) => joined.merge(&self.progress.state),
+                None => after = Some(self.progress.state.clone()),
+            }
+        }
+        if let Some(after) = after {
+            self.progress.state = after;
+        }
+        Some(ends)
     }
 
     pub(super) fn call(&mut self, name: &str, lists: &[List], args: &[Word], cx: &Cx) {
@@ -184,22 +264,22 @@ impl Compiler {
             ..*cx
         };
         self.sticky.calls.push(name.to_string());
-        self.progress.state.push_frame();
+        let options = self.progress.ledger.option_mark();
+        let stops = self.calling();
+        self.enter_function();
         self.progress.state.set_positional(values);
         self.progress.state.set_zero(Some(name.to_string()));
         let option = self.progress.state.alias_table.option;
-        let (_, exits) = self.with_exit_traps(&body, |this| {
+        self.with_exit_traps(&body, |this| {
             this.without_loop_control(|this| {
-                this.alias_exit_frame(|this| {
-                    this.lists(&script, lists, false, &mut Edits::default(), &body)
-                })
+                this.body(|this| this.lists(&script, lists, false, &mut Edits::default(), &body))
             })
         });
-        self.join_alias_exits(exits);
         if walk::sets_local_options(lists) {
             self.progress.state.alias_table.option = option;
         }
-        self.progress.state.pop_frame();
+        self.leave_function(&options);
+        self.called(stops);
         self.sticky.calls.pop();
     }
 
@@ -218,9 +298,7 @@ impl Compiler {
                 continue;
             };
             let lists = &script.program.lists;
-            self.alias_exit_frame(|this| {
-                this.lists(&script, lists, false, &mut Edits::default(), &inner)
-            });
+            self.body(|this| this.lists(&script, lists, false, &mut Edits::default(), &inner));
         }
         result
     }
@@ -266,6 +344,14 @@ impl Compiler {
             }
         }
     }
+}
+
+// A file's name asked of the prompt is rewritten for the function as a whole,
+// which happens only while none of its lines was rewritten alone.
+fn names_file(body: &[List]) -> bool {
+    let refs = scan::within(body, 0).zero_refs;
+    refs.iter()
+        .any(|zero| zero.form == ZeroForm::Prompt { file: true })
 }
 
 fn single_calls(lists: &[List], source: &str) -> Vec<(usize, usize)> {

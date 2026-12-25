@@ -1,7 +1,7 @@
 //! dot-zsh's own syntax tree, built from the parser's tree by `shucked::parse`.
 
 use std::borrow::Cow;
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -55,6 +55,7 @@ impl Word {
             substitutions: Vec::new(),
             processes: Vec::new(),
             zero_refs: Vec::new(),
+            command_refs: Vec::new(),
             assigned: Vec::new(),
         };
         self.expansions.as_deref().unwrap_or(&NONE)
@@ -171,6 +172,8 @@ pub(crate) struct Expansions {
     pub substitutions: Vec<Substitution>,
     pub processes: Vec<Program>,
     pub zero_refs: Vec<ZeroRef>,
+    /// Each expansion of an element of `commands`, from its `$` to its end.
+    pub command_refs: Vec<Range<usize>>,
     pub assigned: Vec<Assigned>,
 }
 
@@ -179,6 +182,7 @@ impl Expansions {
         self.substitutions.is_empty()
             && self.processes.is_empty()
             && self.zero_refs.is_empty()
+            && self.command_refs.is_empty()
             && self.assigned.is_empty()
     }
 
@@ -186,6 +190,7 @@ impl Expansions {
         self.substitutions.extend(other.substitutions);
         self.processes.extend(other.processes);
         self.zero_refs.extend(other.zero_refs);
+        self.command_refs.extend(other.command_refs);
         self.assigned.extend(other.assigned);
     }
 }
@@ -254,6 +259,14 @@ pub(crate) enum Operation {
     Alternate { colon: bool, word: Vec<Part> },
     Modifiers(String),
     Filter(Vec<Part>),
+    Index(Index),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Index {
+    pub last: bool,
+    pub exact: bool,
+    pub word: Vec<Part>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,7 +285,55 @@ pub(crate) enum BraceKind {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Program {
-    pub lists: Vec<List>,
+    pub lists: Lists,
+}
+
+/// The lists of a program, which its clones share until one changes them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Lists(Arc<Vec<List>>);
+
+impl Deref for Lists {
+    type Target = Vec<List>;
+
+    fn deref(&self) -> &Vec<List> {
+        &self.0
+    }
+}
+
+impl DerefMut for Lists {
+    fn deref_mut(&mut self) -> &mut Vec<List> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<Vec<List>> for Lists {
+    fn from(lists: Vec<List>) -> Self {
+        Self(Arc::new(lists))
+    }
+}
+
+impl FromIterator<List> for Lists {
+    fn from_iter<I: IntoIterator<Item = List>>(lists: I) -> Self {
+        Self(Arc::new(lists.into_iter().collect()))
+    }
+}
+
+impl IntoIterator for Lists {
+    type Item = List;
+    type IntoIter = std::vec::IntoIter<List>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::unwrap_or_clone(self.0).into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Lists {
+    type Item = &'a List;
+    type IntoIter = std::slice::Iter<'a, List>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -461,6 +522,13 @@ pub(crate) struct Function {
 impl Function {
     pub(crate) fn is_anonymous(&self) -> bool {
         self.arguments.is_some()
+    }
+
+    /// Whether an argument of an anonymous function may ask the prompt for a name:
+    /// zsh expands it where the function stands, not inside it.
+    pub(crate) fn prompted_from_outside(&self) -> bool {
+        let arguments = self.arguments.iter().flatten();
+        arguments.into_iter().any(|word| word.text().contains('%'))
     }
 
     pub(crate) fn fingerprint(&self) -> u64 {

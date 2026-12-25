@@ -1,9 +1,15 @@
+use std::hash::{BuildHasher, RandomState};
+use std::num::NonZero;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::Duration;
 
 use super::cache::{self, Cache, Key};
-use super::env::Inherited;
+use super::env::{Inherited, Vars};
 use super::fold::Folder;
+use super::observe;
 use crate::diag::ZshError;
 use crate::eval::state::State;
 use crate::syntax::script;
@@ -24,6 +30,45 @@ pub(crate) struct Expansion<'a> {
     pub protected: &'a str,
 }
 
+/// One expansion to ask zsh about, kept to be asked with others.
+#[derive(Debug, Clone)]
+pub(crate) struct Check {
+    zsh: PathBuf,
+    env: Vars,
+    parts: [String; 5],
+}
+
+impl Check {
+    pub(super) fn new(zsh: &Path, env: &Vars, parts: [&str; 5]) -> Self {
+        Self {
+            zsh: zsh.to_path_buf(),
+            env: env.clone(),
+            parts: parts.map(str::to_string),
+        }
+    }
+
+    fn argv(&self) -> Vec<String> {
+        let zsh = self.zsh.to_string_lossy().into_owned();
+        let head = [zsh, "-fc".to_string(), SAME_EXPANSION.to_string()];
+        let parts = self.parts.iter().cloned();
+        head.into_iter()
+            .chain(["zsh".to_string()])
+            .chain(parts)
+            .collect()
+    }
+
+    fn size(&self) -> usize {
+        self.parts.iter().map(|part| part.len() + 1).sum()
+    }
+}
+
+// the most a zsh asked several checks is given, well inside what the system
+// lets one command line hold
+const TOGETHER: usize = 192 * 1024;
+
+// a zsh is not started for fewer checks than this while another could take them
+const FEWEST: usize = 4;
+
 pub(crate) fn same_expansion(zsh: &Path, expansion: &Expansion, folder: &mut Folder) -> bool {
     let program = zsh.to_string_lossy().into_owned();
     let parts = [
@@ -33,7 +78,7 @@ pub(crate) fn same_expansion(zsh: &Path, expansion: &Expansion, folder: &mut Fol
         expansion.seen,
         expansion.protected,
     ];
-    let identity: Vec<String> = [program.clone(), "alias-expansion".to_string()]
+    let identity: Vec<String> = [program, "alias-expansion".to_string()]
         .into_iter()
         .chain(
             parts
@@ -41,22 +86,125 @@ pub(crate) fn same_expansion(zsh: &Path, expansion: &Expansion, folder: &mut Fol
                 .map(|part| format!("{:016x}", script::hash(part))),
         )
         .collect();
+    let env = folder.inherited.zsh();
+    let key = Key::new(&identity, zsh, &env);
+    let check = || Check::new(zsh, &env, parts);
+    if key
+        .as_ref()
+        .is_some_and(|key| folder.cache.assume(key, check))
+    {
+        return true;
+    }
+    let argv = check().argv();
+    matches!(
+        folder.cache.get_or_run(key, || cache::run(&argv, zsh, &env, TIMEOUT)),
+        Ok(Ok(output)) if same(&output)
+    )
+}
+
+/// Whether what a check printed says zsh reads the expansion as the compiler
+/// does.
+pub(super) fn same(printed: &str) -> bool {
+    printed.trim() == "same"
+}
+
+/// What zsh prints for each check that exits 0, as asking each of its own
+/// zsh would give, from as few zsh processes as the processors and the length
+/// of a command line allow. Each check runs in a command substitution of its
+/// own, a subshell forked from a shell that has run none of them, so none
+/// sees what another did and what one prints reaches no other's answer. A
+/// check that leaves its subshell early is not answered, and a zsh whose
+/// output is not one answer for each of its checks answers none of them.
+pub(super) fn same_expansions(checks: &[Check]) -> Vec<Option<String>> {
+    let processors = thread::available_parallelism().map_or(1, NonZero::get);
+    let batches = batches(checks, checks.len().div_ceil(processors).max(FEWEST));
+    let next = AtomicUsize::new(0);
+    let asked = || {
+        let mut answers = Vec::new();
+        while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
+            answers.push((batch.start, asked_together(&checks[batch.clone()])));
+        }
+        answers
+    };
+    let mut printed = vec![None; checks.len()];
+    let answers = thread::scope(|scope| {
+        let others: Vec<_> = (1..processors.min(batches.len()))
+            .filter_map(|_| {
+                let apart = || observe::aside(asked);
+                thread::Builder::new().spawn_scoped(scope, apart).ok()
+            })
+            .collect();
+        let mut answers = asked();
+        let others = others.into_iter().filter_map(|worker| worker.join().ok());
+        answers.extend(others.flatten());
+        answers
+    });
+    for (start, answers) in answers {
+        printed[start..start + answers.len()].clone_from_slice(&answers);
+    }
+    printed
+}
+
+// runs of at most `most` checks for one zsh and environment
+fn batches(checks: &[Check], most: usize) -> Vec<Range<usize>> {
+    let mut batches: Vec<Range<usize>> = Vec::new();
+    let mut size = 0;
+    for (at, check) in checks.iter().enumerate() {
+        let joins = batches.last().is_some_and(|batch| {
+            let first = &checks[batch.start];
+            (first.zsh == check.zsh && first.env == check.env)
+                && batch.len() < most
+                && size + check.size() <= TOGETHER
+        });
+        match batches.last_mut() {
+            Some(batch) if joins => batch.end = at + 1,
+            _ => {
+                batches.push(at..at + 1);
+                size = 0;
+            }
+        }
+        size += check.size();
+    }
+    batches
+}
+
+fn asked_together(checks: &[Check]) -> Vec<Option<String>> {
+    let unanswered = || vec![None; checks.len()];
+    let Some(first) = checks.first() else {
+        return Vec::new();
+    };
+    let mark = format!("{:016x}", RandomState::new().hash_one(checks.len()));
+    let script = format!(
+        "while (( $# >= 5 )); do\nprint -rn -- \"$(\n{SAME_EXPANSION}\n\
+         print -rn -- {mark}$?\n)\"$'\\0'\nshift 5\ndone"
+    );
     let argv: Vec<String> = [
-        program,
+        first.zsh.to_string_lossy().into_owned(),
         "-fc".to_string(),
-        SAME_EXPANSION.to_string(),
+        script,
         "zsh".to_string(),
     ]
     .into_iter()
-    .chain(parts.iter().map(ToString::to_string))
+    .chain(checks.iter().flat_map(|check| check.parts.iter().cloned()))
     .collect();
-    let env = folder.inherited.zsh();
-    matches!(
-        folder.cache.get_or_run(Key::new(&identity, zsh, &env), || {
-            cache::run(&argv, zsh, &env, TIMEOUT)
-        }),
-        Ok(Ok(output)) if output.trim() == "same"
-    )
+    match cache::run(&argv, &first.zsh, &first.env, TIMEOUT) {
+        Ok(Ok(output)) => answers(&output, &mark, checks.len()).unwrap_or_else(unanswered),
+        _ => unanswered(),
+    }
+}
+
+// each check leaves what it printed, the mark and its status, then NUL; one
+// that left its subshell early leaves no mark
+fn answers(output: &str, mark: &str, count: usize) -> Option<Vec<Option<String>>> {
+    let fields: Vec<&str> = output.split('\0').collect();
+    if fields.len() != count + 1 || fields.last() != Some(&"") {
+        return None;
+    }
+    let answer = |field: &&str| {
+        let (printed, status) = field.rsplit_once(mark)?;
+        (status == "0").then(|| printed.to_string())
+    };
+    Some(fields[..count].iter().map(answer).collect())
 }
 
 pub(crate) fn loads_module(zsh: &Path, module: &str, folder: &mut Folder) -> bool {
@@ -76,6 +224,28 @@ pub(crate) fn loads_module(zsh: &Path, module: &str, folder: &mut Folder) -> boo
         }),
         Ok(Ok(output)) if output.trim() == "loaded"
     )
+}
+
+/// The file `autoload` reads function `name` from in a zsh that has read no
+/// startup file, when there is one.
+pub(crate) fn autoloads(zsh: &Path, name: &str, folder: &mut Folder) -> Option<String> {
+    let program = zsh.to_string_lossy().into_owned();
+    let identity = [program.clone(), "autoload".to_string(), name.to_string()];
+    let argv = [
+        program,
+        "-fc".to_string(),
+        "autoload -Uz +X -- \"$1\" 2>/dev/null && print -r -- $functions_source[$1]".to_string(),
+        "zsh".to_string(),
+        name.to_string(),
+    ];
+    let env = folder.inherited.zsh();
+    let found = folder.cache.get_or_run(Key::new(&identity, zsh, &env), || {
+        cache::run(&argv, zsh, &env, TIMEOUT)
+    });
+    match found {
+        Ok(Ok(output)) => Some(output.trim().to_string()).filter(|file| file.starts_with('/')),
+        _ => None,
+    }
 }
 
 pub(crate) fn shell(login: Option<&Path>, search: &State) -> Option<PathBuf> {
@@ -112,3 +282,7 @@ pub(crate) fn shell_version(
         version => Ok(version.to_string()),
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/exec/probe_tests.rs"]
+mod tests;

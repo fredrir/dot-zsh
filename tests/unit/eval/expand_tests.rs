@@ -183,6 +183,38 @@ fn braces_end_parameter_names_and_keep_their_alternatives_whole() {
 }
 
 #[test]
+fn a_pattern_that_ends_in_a_slash_matches_directories_and_keeps_the_slash() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().display();
+    for name in ["a", "c"] {
+        std::fs::create_dir(root.path().join(name)).unwrap();
+    }
+    std::fs::write(root.path().join("file"), "").unwrap();
+    std::os::unix::fs::symlink("a", root.path().join("link")).unwrap();
+    std::os::unix::fs::symlink("file", root.path().join("other")).unwrap();
+    std::os::unix::fs::symlink("nowhere", root.path().join("dangling")).unwrap();
+    assert_eq!(
+        args(&format!("{base}/*/")),
+        Some(vec![
+            format!("{base}/a/"),
+            format!("{base}/c/"),
+            format!("{base}/link/"),
+        ])
+    );
+    assert_eq!(args(&format!("{base}/none*/(N)")), Some(Vec::new()));
+    assert_eq!(
+        args(&format!("{base}/*//")),
+        Some(vec![
+            format!("{base}/a//"),
+            format!("{base}/c//"),
+            format!("{base}/link//"),
+        ])
+    );
+    std::fs::create_dir(root.path().join("a-b")).unwrap();
+    assert_eq!(args(&format!("{base}/*/")), None);
+}
+
+#[test]
 fn qualifiers_other_than_null_glob_are_not_modelled() {
     assert_eq!(args("/tmp/*(N-/)"), None);
 }
@@ -199,13 +231,6 @@ fn globs_need_an_absolute_pattern_and_an_order_every_locale_agrees_on() {
     );
     std::fs::write(root.path().join("B.zsh"), "").unwrap();
     assert_eq!(args(&format!("{base}/*.zsh")), None);
-    assert!(collates("02-utils.zsh", "10-history.zsh"));
-    assert!(collates("96-dev-hooks.zsh", "96-git-hooks.zsh"));
-    assert!(!collates("a-b.zsh", "a_b.zsh"));
-    assert_eq!(
-        collates("cli.zsh", "clipboard.zsh"),
-        cfg!(target_os = "macos")
-    );
     assert_eq!(args("["), Some(vec!["[".into()]));
 }
 
@@ -276,4 +301,172 @@ fn filters_drop_the_elements_a_pattern_matches() {
         Some(vec!["git".into(), "fzf".into()])
     );
     assert_eq!(expand(r#""${(@)plugins:#$OTHER}""#), None);
+}
+
+#[test]
+fn index_subscripts_find_the_element_that_is_the_word() {
+    let mut env = env();
+    let list = ["/usr/bin", "git", "", "a*", "/usr/bin"].map(String::from);
+    env.vars.insert("list", Var::Array(list.to_vec()));
+    env.vars.insert("dir", Var::Scalar("/usr".into()));
+    let index = |text| scalar(&script::word(text), &env);
+    for (text, expected) in [
+        ("${list[(i)git]}", "2"),
+        ("${list[(I)$dir/bin]}", "5"),
+        ("${list[(ie)${dir}/bin]}", "1"),
+        ("${list[(Ie)$dir/bin]}", "5"),
+        ("$list[(eI)git]", "2"),
+        ("\"${list[(Ie)$EMPTY]}\"", "3"),
+        ("${list[(I)none]}", "0"),
+        ("${list[(i)none]}", "6"),
+        ("${list[(Ie)$pattern]}", "0"),
+        ("x$list[(i)git]:", "x2:"),
+    ] {
+        assert_eq!(index(text).as_deref(), Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn index_subscripts_zsh_reads_another_way_are_not_evaluated() {
+    let mut env = env();
+    env.vars.insert("list", Var::Array(vec!["a*".into()]));
+    for text in [
+        "${list[(I)a*]}",
+        "${list[(I)$pattern]}",
+        "${list[(Ie)a*]}",
+        "${list[(Ie)'git']}",
+        "${list[(Ie)a b]}",
+        "${list[(Ie)$GONE]}",
+        "${list[(Ie)$plugins]}",
+        "${list[(Ie)$NEVER_SET]}",
+        "${list[(Ie)$file:t]}",
+        "${list[(r)git]}",
+        "${list[(In:2:)git]}",
+        "${list[1]}",
+        "${file[(I)a]}",
+        "${NEVER_SET[(Ie)a]}",
+        "$list[(Ie)git]:h",
+        "\"$list[(Ie)\"git\"]\"",
+    ] {
+        assert_eq!(scalar(&script::word(text), &env), None, "{text}");
+    }
+    let expand = |text, env: &Vars| scalar(&script::word(text), env);
+    assert_eq!(expand("${plugins[(Ie)git]}", &with(&["ksharrays"])), None);
+    assert_eq!(
+        expand("${plugins[(Ie)$pattern]}", &with(&["globsubst"])),
+        None
+    );
+    assert_eq!(
+        expand("${plugins[(Ie)git]}", &with(&["globsubst"])),
+        Some("1".into())
+    );
+}
+
+fn refused(text: &str, setting: &[&str]) -> bool {
+    may_refuse(&script::word(text), &with(setting))
+}
+
+#[test]
+fn a_pattern_or_name_the_build_could_not_expand_may_be_refused() {
+    for word in [
+        "/nonexistent/dot-zsh/*",
+        "$UNKNOWN/*.zsh",
+        "*.zsh",
+        "--exclude=*.o",
+        "file?",
+        "/etc/host[s",
+        "x[",
+        "$UNKNOWN/*(^N)",
+        "$UNKNOWN/*(oN)",
+        "$UNKNOWN/*(e:N:)",
+        "$UNKNOWN/(a|b)",
+        "$~UNKNOWN",
+        "${~UNKNOWN}",
+        "${(s: :)~UNKNOWN}",
+        "~no-such-user",
+        "~$UNKNOWN",
+        "=no-such-command",
+    ] {
+        assert!(refused(word, &[]), "{word}");
+    }
+    assert!(refused("$UNKNOWN", &["globsubst"]));
+    assert!(refused("$(print x)", &["globsubst"]));
+    assert!(refused("x^y", &["extendedglob"]));
+    assert!(refused("$UNKNOWN/*(#qN)", &[]));
+    assert!(refused("$UNKNOWN/*", &["nullglob", "cshnullglob"]));
+    assert!(refused("x[", &["nonomatch"]));
+}
+
+#[test]
+fn a_word_zsh_takes_as_written_or_empties_is_not_refused() {
+    for word in [
+        "plain",
+        "[",
+        "]",
+        "'*'",
+        "\"$UNKNOWN/*\"",
+        r"\*",
+        "$'*'",
+        "$UNKNOWN",
+        "$UNKNOWN/lib",
+        "${UNKNOWN[*]}",
+        "$UNKNOWN[*]",
+        "$terminfo[kcuu1]",
+        "$?",
+        "$*",
+        "$#",
+        "$((1 * 2))",
+        "$(print '*')",
+        "`print '*'`",
+        "<(print '*')",
+        "=(print '*')",
+        "{a,b}",
+        "x^y",
+        "~/bin",
+        "~",
+        "$UNKNOWN/*(N)",
+        "$UNKNOWN/*(N.)",
+        "$UNKNOWN/*(.N)",
+        "$UNKNOWN/*(-.DN)",
+        "$UNKNOWN/*(N:t)",
+        "$UNKNOWN/*(Nom[1])",
+        "name=value",
+    ] {
+        assert!(!refused(word, &[]), "{word}");
+    }
+    assert!(!refused("$UNKNOWN/*", &["nonomatch"]));
+    assert!(!refused("$UNKNOWN/*", &["nullglob"]));
+    assert!(!refused("~no-such-user", &["nonomatch"]));
+    assert!(!refused("$UNKNOWN/*", &["noglob"]));
+    assert!(!refused("=no-such-command", &["noequals"]));
+    assert!(!refused("$UNKNOWN/*(#qN)", &["extendedglob"]));
+}
+
+#[test]
+fn a_pattern_that_begins_a_name_with_a_dot_names_the_files_zsh_names() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().display();
+    std::fs::write(root.path().join(".zsh_local"), "").unwrap();
+    let local = Some(vec![format!("{base}/.zsh_local")]);
+    for pattern in [".zsh_*(N)", ".zsh_*", ".*(N)", ".*", ".?sh_local(N)"] {
+        let found = args(&format!("{base}/{pattern}"));
+        assert!(found.is_none() || found == local, "{pattern}: {found:?}");
+    }
+}
+
+#[test]
+fn a_globbed_word_keeps_the_slashes_its_pattern_has() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().display();
+    std::fs::create_dir(root.path().join("sub")).unwrap();
+    std::fs::write(root.path().join("a.zsh"), "").unwrap();
+    for (pattern, word) in [
+        ("/*/", "/sub/"),
+        ("/*/(N)", "/sub/"),
+        ("//*.zsh", "//a.zsh"),
+    ] {
+        let found = args(&format!("{base}{pattern}"));
+        let named = Some(vec![format!("{base}{word}")]);
+        assert!(found.is_none() || found == named, "{pattern}: {found:?}");
+    }
 }

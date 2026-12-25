@@ -24,6 +24,11 @@ pub(crate) fn modifier(word: &str) -> bool {
     unquoted(word).is_some_and(|word| MODIFIERS.contains(&word.as_str()))
 }
 
+// a word zsh has expanded to `value`
+pub(crate) fn modifies(value: &str) -> bool {
+    MODIFIERS.contains(&value)
+}
+
 pub(crate) fn invoked<S: AsRef<str>>(words: &[S]) -> &[S] {
     let modifiers = words
         .iter()
@@ -126,6 +131,118 @@ fn command<'a>(cmd: &'a Command, depth: usize, out: &mut Vec<(usize, &'a Command
             }
         }
         _ => {}
+    }
+}
+
+/// The words of a simple command: its assignments, arguments and redirections.
+pub(crate) fn parts(simple: &Simple) -> Vec<&Word> {
+    let mut out = Vec::new();
+    simple_words(simple, &mut |word| out.push(word));
+    out
+}
+
+/// Every simple command of the lists, those of function bodies and subshells
+/// too; not those inside a command or process substitution.
+pub(crate) fn simples(lists: &[List]) -> Vec<&Simple> {
+    let mut out = Vec::new();
+    for command in every_command(lists) {
+        if let Command::Simple(simple) = command {
+            out.push(simple);
+        }
+    }
+    out
+}
+
+/// Whether the text defines a function under a word zsh reserves, as
+/// `else () { ... }` would. zsh reads no such definition: there the word is
+/// the reserved one and the function has no name.
+pub(crate) fn defines_reserved_word(lists: &[List]) -> bool {
+    const RESERVED: &[&str] = &[
+        "then",
+        "else",
+        "elif",
+        "fi",
+        "do",
+        "done",
+        "esac",
+        "end",
+        "if",
+        "while",
+        "until",
+        "for",
+        "foreach",
+        "case",
+        "select",
+        "repeat",
+        "time",
+        "coproc",
+        "nocorrect",
+        "function",
+        "{",
+        "}",
+        "!",
+        "[[",
+    ];
+    every_command(lists)
+        .into_iter()
+        .any(|command| match command {
+            Command::Function(node) => {
+                let mut names = node.names.iter();
+                names.any(|name| RESERVED.contains(&name.text()))
+            }
+            _ => false,
+        })
+}
+
+fn every_command(lists: &[List]) -> Vec<&Command> {
+    let mut out = Vec::new();
+    gather(lists, &mut out);
+    out
+}
+
+fn gather<'a>(lists: &'a [List], out: &mut Vec<&'a Command>) {
+    for pipe in lists.iter().flat_map(pipes) {
+        gather_command(&pipe.command, out);
+    }
+}
+
+fn gather_command<'a>(cmd: &'a Command, out: &mut Vec<&'a Command>) {
+    out.push(cmd);
+    match cmd {
+        Command::Subshell(body) | Command::Group(body) => gather(&body.lists, out),
+        Command::For(node) => gather(&node.body.lists, out),
+        Command::Repeat(node) => gather(&node.body.lists, out),
+        Command::Function(node) => gather(&node.body.lists, out),
+        Command::While(node) => {
+            gather(&node.cond.lists, out);
+            gather(&node.body.lists, out);
+        }
+        Command::If(node) => {
+            gather(&node.cond.lists, out);
+            gather(&node.then.lists, out);
+            for (cond, body) in &node.elif {
+                gather(&cond.lists, out);
+                gather(&body.lists, out);
+            }
+            if let Some(body) = &node.else_ {
+                gather(&body.lists, out);
+            }
+        }
+        Command::Case(node) => node
+            .arms
+            .iter()
+            .for_each(|arm| gather(&arm.body.lists, out)),
+        Command::Try(node) => {
+            gather(&node.body.lists, out);
+            gather(&node.always.lists, out);
+        }
+        Command::Redirected(inner, _) => gather_command(inner, out),
+        Command::Time(Some(timed)) => {
+            for pipe in sublist_pipes(timed) {
+                gather_command(&pipe.command, out);
+            }
+        }
+        Command::Simple(_) | Command::Time(None) | Command::Cond(_) | Command::Arith(_) => {}
     }
 }
 
@@ -477,19 +594,102 @@ fn normalized(name: &str) -> String {
 
 const LOCAL_OPTIONS: &[&str] = &["localoptions", "localpatterns", "localtraps"];
 
+// the names zsh takes for another option, and whether they turn it on
+const OPTION_ALIASES: &[(&str, &str, bool)] = &[
+    ("braceexpand", "ignorebraces", false),
+    ("dotglob", "globdots", true),
+    ("hashall", "hashcmds", true),
+    ("histappend", "appendhistory", true),
+    ("histexpand", "banghist", true),
+    ("log", "histnofunctions", false),
+    ("mailwarn", "mailwarning", true),
+    ("onecmd", "singlecommand", true),
+    ("physical", "chaselinks", true),
+    ("promptvars", "promptsubst", true),
+    ("stdin", "shinstdin", true),
+    ("trackall", "hashcmds", true),
+];
+
+// the option a word names whatever its case, underscores, `no` or alias, and whether it means on
+pub(crate) fn option_sense(word: &str) -> (String, bool) {
+    let name = normalized(word);
+    let (name, on) = match name.strip_prefix("no") {
+        Some(rest) if !matches!(name.as_str(), "nomatch" | "notify") => (rest.to_string(), false),
+        _ => (name, true),
+    };
+    match OPTION_ALIASES.iter().find(|(alias, _, _)| *alias == name) {
+        Some((_, option, same)) => ((*option).to_string(), on == *same),
+        None => (name, on),
+    }
+}
+
+// `nomatch` and `notify` are names of their own, not `match` and `tify` turned off
 pub(crate) fn option_name(name: &str) -> String {
-    let name = normalized(name);
-    name.strip_prefix("no").map_or(name.clone(), str::to_string)
+    option_sense(name).0
 }
 
 pub(crate) fn local_option(arg: &str) -> bool {
     LOCAL_OPTIONS.contains(&option_name(arg).as_str())
 }
 
+// the code these statements run in subshells of their own: substitutions outside function bodies
+pub(crate) fn forked(lists: &[List]) -> Vec<&[List]> {
+    let mut out = Vec::new();
+    super::tree::words_outside_functions(lists, &mut |word| {
+        let expansions = word.expansions();
+        let substituted = expansions.substitutions.iter().map(|found| &found.body);
+        out.extend(
+            substituted
+                .chain(&expansions.processes)
+                .map(|program| program.lists.as_slice()),
+        );
+    });
+    out
+}
+
+/// The words outside function bodies that run code of their own: one holding a substitution,
+/// and one that begins `=(`, which the parser leaves a word.
+pub(crate) fn forking(lists: &[List]) -> Vec<&Word> {
+    let mut out = Vec::new();
+    super::tree::words_outside_functions(lists, &mut |word| {
+        let expansions = word.expansions();
+        let forks = !expansions.substitutions.is_empty() || !expansions.processes.is_empty();
+        if forks || word.text().starts_with("=(") {
+            out.push(word);
+        }
+    });
+    out
+}
+
+/// How many words, those of function bodies among them, are written as `text`.
+pub(crate) fn written(lists: &[List], text: &str) -> usize {
+    let mut count = 0;
+    super::tree::all_words(lists, &mut |word| count += usize::from(word.text() == text));
+    count
+}
+
 pub(crate) fn any_word(lists: &[List], test: &dyn Fn(&str) -> bool) -> bool {
     let mut found = false;
     super::tree::all_words(lists, &mut |word| found |= test(word.text()));
     found
+}
+
+/// Whether a word of a simple command passes the test: one it assigns, one
+/// of its arguments, or what it redirects to. The text of a here-document is
+/// not such a word.
+pub(crate) fn command_word(lists: &[List], test: &dyn Fn(&str) -> bool) -> bool {
+    simples(lists).into_iter().any(|simple| {
+        let assigned = simple
+            .assigns
+            .iter()
+            .flat_map(|assign| match &assign.value {
+                Value::Scalar(word) => std::slice::from_ref(word),
+                Value::Array(words) => words.as_slice(),
+            });
+        let targets = simple.redirects.iter().map(|redirect| &redirect.target);
+        let mut words = assigned.chain(&simple.words).chain(targets);
+        words.any(|word| test(word.text()))
+    })
 }
 
 pub(crate) fn sets_options(lists: &[List]) -> bool {

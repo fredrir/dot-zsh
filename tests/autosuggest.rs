@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 #![cfg(unix)]
 
 use std::fs;
@@ -171,6 +171,44 @@ fn the_recorded_binding_is_kept_between_builds() {
     let dry = dot_zsh(root.path(), &["--dry-run"], &[]);
     assert!(dry.stdout.contains("current"), "{dry:?}");
     assert_eq!(bound(root.path()), "");
+}
+
+#[test]
+fn a_kept_binding_needs_no_scratch_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = fixture();
+    let scratch = root.path().join("tmp");
+    fs::create_dir(&scratch).unwrap();
+    let tmp = [("TMPDIR", scratch.to_str().unwrap())];
+    let closed = |closed: bool| {
+        let mode = if closed { 0o555 } else { 0o755 };
+        fs::set_permissions(&scratch, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let record = root.path().join(".cache/build/inputs.json");
+
+    closed(true);
+    let unbound = dot_zsh(root.path(), &[], &tmp);
+    closed(false);
+    assert!(unbound.stderr.contains("scratch directory"), "{unbound:?}");
+    assert!(!record.exists());
+    let built = dot_zsh(root.path(), &[], &tmp);
+    assert!(
+        built.stdout.contains("  updated  ") && built.stderr.is_empty(),
+        "{built:?}"
+    );
+    dot_zsh(root.path(), &[], &tmp);
+    assert!(record.is_file());
+
+    closed(true);
+    let kept = dot_zsh(root.path(), &[], &tmp);
+    fs::remove_file(&record).unwrap();
+    let read = dot_zsh(root.path(), &[], &tmp);
+    closed(false);
+    assert!(
+        kept.stdout.contains("  current  ") && kept.stderr.is_empty(),
+        "{kept:?}"
+    );
+    assert_eq!((read.stdout, read.stderr), (kept.stdout, kept.stderr));
 }
 
 #[test]

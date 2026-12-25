@@ -61,3 +61,43 @@ fn a_zero_timeout_never_starts_the_command() {
     let error = output(&mut sh("exit 0"), Duration::ZERO).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::TimedOut);
 }
+
+#[test]
+fn a_command_that_closes_its_pipes_is_waited_for_until_it_exits() {
+    let started = Instant::now();
+    let result = output(
+        &mut sh("exec >&- 2>&-; sleep 0.2; exit 3"),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(result.status.code(), Some(3));
+    assert!(started.elapsed() >= Duration::from_millis(200));
+
+    let started = Instant::now();
+    let error = output(
+        &mut sh("exec >&- 2>&-; sleep 30"),
+        Duration::from_millis(50),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_command_that_closed_its_pipes_is_asked_about_many_times_within_a_tick() {
+    let mut reap = Reap::default();
+    let waits: Vec<Duration> = (0..16).map(|_| reap.wait()).collect();
+    assert_eq!(waits[0], REAP);
+    let doubles = |pair: &[Duration]| pair[1] == (pair[0] * 2).min(TICK);
+    assert!(waits.windows(2).all(doubles), "{waits:?}");
+    assert_eq!(waits[15], TICK);
+    let mut waited = Duration::ZERO;
+    let within = waits.iter().take_while(|wait| {
+        waited += **wait;
+        waited < TICK
+    });
+    assert!(within.count() >= 7, "{waits:?}");
+
+    let ended = output(&mut Command::new("true"), Duration::from_secs(5)).unwrap();
+    assert!(ended.status.success() && ended.stdout.is_empty());
+}

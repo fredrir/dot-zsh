@@ -4,7 +4,8 @@
 use std::path::{Component, Path, PathBuf};
 
 use super::options::Opt;
-use crate::syntax::{Brace, BraceKind, Operation, Param, Part, Plain, Subscript, Word};
+use crate::exec::filenames::{self, Locale, Piece};
+use crate::syntax::{Brace, BraceKind, Index, Operation, Param, Part, Plain, Subscript, Word};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Var {
@@ -54,6 +55,220 @@ pub(crate) fn words(word: &Word, env: &dyn Env) -> Option<Vec<String>> {
         eval.generate(field, &mut out)?;
     }
     Some(out)
+}
+
+/// Whether zsh may refuse to expand the word as one of a command's words:
+/// it has a pattern that may name no file or be badly formed, or a `~name`
+/// or `=name` that may name nothing, and the build could not expand it.
+pub(crate) fn may_refuse(word: &Word, env: &dyn Env) -> bool {
+    let bare = unquoted(word.text(), env);
+    let on = |option| env.option(option);
+    let named = match bare.as_slice() {
+        ['~', next, ..] => *next != '/',
+        ['=', next, ..] => *next != '(' && on(Opt::Equals) != Some(false),
+        _ => false,
+    };
+    let extended = on(Opt::ExtendedGlob) != Some(false);
+    let wild = |(at, c): (usize, &char)| match c {
+        '*' | '?' | '[' | '(' | '|' | '<' => true,
+        '^' | '#' => extended,
+        '~' => extended && at > 0,
+        _ => false,
+    };
+    let lone = matches!(bare.as_slice(), ['[' | ']']);
+    let pattern = on(Opt::Glob) != Some(false) && !lone && bare.iter().enumerate().any(wild);
+    let named = named || bare.contains(&FALLBACK);
+    if !(named || pattern) || words(word, env).is_some() {
+        return false;
+    }
+    let malformed = pattern && !balanced(&bare) && on(Opt::BadPattern) != Some(false);
+    let silent = on(Opt::CshNullGlob) == Some(false)
+        && (on(Opt::NullGlob) == Some(true) || on(Opt::Nomatch) == Some(false));
+    let unmatched = pattern && !silent && !null_qualified(&bare, env);
+    malformed || unmatched || (named && on(Opt::Nomatch) != Some(false))
+}
+
+/// Whether zsh reads the word on past where the build's reading of it ends:
+/// after a `(` it does not close zsh takes blanks and line ends as part of
+/// the word, up to the `)` that closes it or the end of the text.
+pub(crate) fn reads_on(word: &str) -> bool {
+    let bare = unquoted(word, &Opaque);
+    let mut depth = 0_usize;
+    for c in bare {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth > 0
+}
+
+/// Whether zsh may refuse the word where it matches no pattern but still
+/// looks names up: a `~name` or `=name` at its start, a `~name` after a `:`
+/// of a value that is `assigned`, or one a `${name:-~word}` falls back to.
+pub(crate) fn may_refuse_name(word: &Word, env: &dyn Env, assigned: bool) -> bool {
+    let bare = unquoted(word.text(), env);
+    let equals = env.option(Opt::Equals) != Some(false);
+    let names = |field: &[char]| match field {
+        ['~', next, ..] => *next != '/',
+        ['=', next, ..] => *next != '(' && equals,
+        _ => false,
+    };
+    let later = |field: &[char]| matches!(field, ['~', next, ..] if *next != '/');
+    let named = names(&bare)
+        || (assigned && bare.split(|c| *c == ':').skip(1).any(later))
+        || bare.contains(&FALLBACK);
+    let expanded = match assigned {
+        true => self::assigned(word, env).is_some(),
+        false => words(word, env).is_some(),
+    };
+    named && !expanded && env.option(Opt::Nomatch) != Some(false)
+}
+
+// stands for an expansion that may fall back to a `~name`
+const FALLBACK: char = '\u{3}';
+
+// The characters of a word zsh reads as written, with a placeholder for
+// quoted text and for each expansion. An expansion zsh globs the value of
+// stands as `*`.
+fn unquoted(text: &str, env: &dyn Env) -> Vec<char> {
+    const OTHER: char = '\u{1}';
+    let chars: Vec<char> = text.chars().collect();
+    let closing = |from: usize, open: char, close: char| {
+        let mut depth = 0usize;
+        for (offset, c) in chars[from..].iter().enumerate() {
+            if *c == open {
+                depth += 1;
+            } else if *c == close {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return from + offset + 1;
+                }
+            }
+        }
+        chars.len()
+    };
+    let quoted = |from: usize, quote: char, escapes: bool| {
+        let mut at = from;
+        while let Some(c) = chars.get(at) {
+            match *c {
+                '\\' if escapes => at += 1,
+                c if c == quote => return at + 1,
+                _ => {}
+            }
+            at += 1;
+        }
+        chars.len()
+    };
+    let globbed = env.option(Opt::GlobSubst) != Some(false);
+    let value = |range: std::ops::Range<usize>| {
+        let inner = &chars[range];
+        let braced = usize::from(inner.first() == Some(&'{'));
+        let flagged = match inner.get(braced) {
+            Some('(') => inner
+                .iter()
+                .position(|c| *c == ')')
+                .map_or(inner.len(), |end| end + 1),
+            _ => braced,
+        };
+        let marked = inner[flagged..]
+            .iter()
+            .take_while(|c| "^=~#+".contains(**c))
+            .any(|c| *c == '~');
+        let fallback = inner
+            .windows(3)
+            .any(|three| matches!(three, ['-' | '=' | '+', '~', next] if !"/}\"'".contains(*next)));
+        match () {
+            () if globbed || marked => '*',
+            () if fallback => FALLBACK,
+            () => OTHER,
+        }
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(c) = chars.get(at).copied() {
+        let next = chars.get(at + 1).copied();
+        let (end, stands) = match (c, next) {
+            ('\\', _) => (at + 2, OTHER),
+            ('\'', _) => (quoted(at + 1, '\'', false), OTHER),
+            ('"', _) => (quoted(at + 1, '"', true), OTHER),
+            ('`', _) => (quoted(at + 1, '`', true), value(at..at)),
+            ('$', Some('\'')) => (quoted(at + 2, '\'', true), OTHER),
+            ('$', Some('(')) if chars.get(at + 2) == Some(&'(') => {
+                (closing(at + 1, '(', ')'), OTHER)
+            }
+            ('$', Some('(')) => (closing(at + 1, '(', ')'), value(at..at)),
+            ('$', Some('[')) => (closing(at + 1, '[', ']'), OTHER),
+            ('$', Some('{')) => {
+                let end = closing(at + 1, '{', '}');
+                (end, value(at + 1..end))
+            }
+            ('$', _) => {
+                let named = |c: &char| c.is_alphanumeric() || *c == '_';
+                let flags = chars[at + 1..].iter().take_while(|c| "+#~=^".contains(**c));
+                let mut end = at + 1 + flags.count();
+                match chars[end..].iter().position(|c| !named(c)) {
+                    Some(0) => end += 1,
+                    Some(name) => end += name,
+                    None => end = chars.len(),
+                }
+                while chars.get(end) == Some(&'[') {
+                    end = closing(end, '[', ']');
+                }
+                (end, value(at + 1..end))
+            }
+            ('<' | '>', Some('(')) => (closing(at + 1, '(', ')'), OTHER),
+            ('=', Some('(')) if at == 0 => (closing(at + 1, '(', ')'), OTHER),
+            _ => (at + 1, c),
+        };
+        out.push(stands);
+        at = end;
+    }
+    out
+}
+
+fn balanced(bare: &[char]) -> bool {
+    [('[', ']'), ('(', ')')].iter().all(|(open, close)| {
+        let mut depth = 0usize;
+        bare.iter().all(|c| {
+            if c == open {
+                depth += 1;
+            } else if c == close {
+                match depth.checked_sub(1) {
+                    Some(less) => depth = less,
+                    None => return false,
+                }
+            }
+            true
+        }) && depth == 0
+    })
+}
+
+// A pattern that ends in a group of glob qualifiers with `N` among them
+// names no file without complaint. `N` is that flag when it comes first, or
+// among qualifiers that take no argument.
+fn null_qualified(bare: &[char], env: &dyn Env) -> bool {
+    const PLAIN: &str = "/.@=p*rwxAIERWXsStUGMTDnN-";
+    let on = |option| env.option(option);
+    let bare_qualifiers = on(Opt::BareGlobQual) == Some(true)
+        && on(Opt::KshGlob) == Some(false)
+        && on(Opt::ShGlob) == Some(false);
+    let Some((&')', rest)) = bare.split_last() else {
+        return false;
+    };
+    let Some(open) = rest.iter().rposition(|c| *c == '(') else {
+        return false;
+    };
+    let group: String = rest[open + 1..].iter().collect();
+    let qualifiers = match group.strip_prefix("#q") {
+        Some(explicit) if on(Opt::ExtendedGlob) == Some(true) => explicit,
+        None if bare_qualifiers && open > 0 => &group,
+        _ => return false,
+    };
+    let flags = qualifiers.split(':').next().unwrap_or_default();
+    let first = flags.starts_with('N') && !flags[1..].contains('N');
+    first || (flags.contains('N') && flags.chars().all(|c| PLAIN.contains(c)))
 }
 
 pub(crate) fn arg(word: &Word, env: &dyn Env) -> Option<String> {
@@ -387,7 +602,45 @@ impl Eval<'_> {
                     (var, subscript) => self.plain(var, subscript),
                 }
             }
+            Operation::Index(index) => match var {
+                Var::Array(elements) => {
+                    let found = self.index(&elements, index)?;
+                    Some(Value::One(Field::literal(&found.to_string())))
+                }
+                _ => None,
+            },
         }
+    }
+
+    // a word that is a pattern to zsh is one the build reads only when it has no pattern characters
+    fn index(&self, elements: &[String], index: &Index) -> Option<usize> {
+        let mut wanted = String::new();
+        for (at, part) in index.word.iter().enumerate() {
+            match part {
+                Part::Text { text, .. } if !text.contains(SUBSCRIPT_SYNTAX) => {
+                    wanted.push_str(text);
+                }
+                Part::Param(param)
+                    if matches!(param.operation, Operation::None)
+                        && !modified(param, index.word.get(at + 1)) =>
+                {
+                    match (self.lookup(&param.name)?, param.subscript) {
+                        (Var::Scalar(value), None) => wanted.push_str(&value),
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let substituted = self.on(Opt::GlobSubst) != Some(false);
+        if (!index.exact || substituted) && wanted.contains(PATTERN_SYNTAX) {
+            return None;
+        }
+        let is = |element: &String| *element == wanted;
+        Some(match index.last {
+            true => elements.iter().rposition(is).map_or(0, |at| at + 1),
+            false => elements.iter().position(is).unwrap_or(elements.len()) + 1,
+        })
     }
 
     fn plain(&self, var: Var, subscript: Option<Subscript>) -> Option<Value> {
@@ -567,20 +820,38 @@ impl Eval<'_> {
         {
             return None;
         }
-        let options = glob::MatchOptions {
-            case_sensitive: true,
-            require_literal_separator: true,
-            require_literal_leading_dot: true,
+        let words = filenames::generated(&parts(chars)?, self.locale().as_ref())?;
+        (null || !words.is_empty()).then_some(Generated::Matches(words))
+    }
+
+    // the locale the shell matches and sorts under, when what sets it is known
+    fn locale(&self) -> Option<Locale> {
+        let set = |name: &str| match self.env.var(name) {
+            Var::Scalar(value) => Some(Some(value).filter(|value| !value.is_empty())),
+            Var::Unset => Some(None),
+            Var::Unknown | Var::Array(_) => None,
         };
-        let mut matches = Vec::new();
-        for path in glob::glob_with(&compile(chars, false)?, options).ok()? {
-            matches.push(path.ok()?.into_os_string().into_string().ok()?);
-        }
-        matches.sort();
-        let ordered = matches.windows(2).all(|pair| collates(&pair[0], &pair[1]));
-        (ordered && (null || !matches.is_empty())).then_some(Generated::Matches(matches))
+        let all = set("LC_ALL")?;
+        let category = |name: &str| match (&all, set(name)?) {
+            (Some(all), _) => Some(all.clone()),
+            (None, Some(category)) => Some(category),
+            (None, None) => Some(set("LANG")?.unwrap_or_else(|| "C".to_string())),
+        };
+        Some(Locale {
+            collate: category("LC_COLLATE")?,
+            ctype: category("LC_CTYPE")?,
+        })
     }
 }
+
+const PATTERN_SYNTAX: [char; 13] = [
+    '*', '?', '[', ']', '^', '#', '~', '(', ')', '|', '<', '>', '\\',
+];
+
+const SUBSCRIPT_SYNTAX: [char; 22] = [
+    '*', '?', '[', ']', '^', '#', '~', '(', ')', '|', '<', '>', '\\', '\'', '"', '`', '$', ',',
+    '{', '}', ' ', '\t',
+];
 
 fn specials(chars: &[Char], env: &dyn Env) -> Option<()> {
     let extended = env.option(Opt::ExtendedGlob) != Some(false);
@@ -642,34 +913,49 @@ fn class(chars: &[Char], mut index: usize, out: &mut String) -> Option<usize> {
     }
 }
 
-// zsh sorts matches by the locale's collation; an order is kept only where C and UTF-8 locales agree
-fn collates(left: &str, right: &str) -> bool {
-    let class = |byte: u8| match byte {
-        b'0'..=b'9' => Some(Collation::Digit),
-        b'a'..=b'z' => Some(Collation::Lower),
-        b'A'..=b'Z' => Some(Collation::Upper),
-        b' '..=b'/' if cfg!(target_os = "macos") => Some(Collation::Punctuation),
-        _ => None,
-    };
-    let differing = left.bytes().zip(right.bytes()).find(|(l, r)| l != r);
-    match differing.map(|(l, r)| (class(l), class(r))) {
-        None => true,
-        Some((Some(l), Some(r))) => !matches!(
-            (l, r),
-            (Collation::Punctuation, Collation::Punctuation)
-                | (Collation::Lower, Collation::Upper)
-                | (Collation::Upper, Collation::Lower)
-        ),
-        Some(_) => false,
+// the pattern as its parts between slashes, each wildcard as zsh is to read it
+fn parts(chars: &[Char]) -> Option<Vec<Vec<Piece>>> {
+    let mut parts = vec![Vec::new()];
+    let mut index = 0;
+    while let Some(c) = chars.get(index) {
+        let doubled = is_active('*')(c) && chars.get(index + 1).is_some_and(is_active('*'));
+        let part = parts.last_mut()?;
+        match (c.active, c.value) {
+            _ if doubled => return None,
+            (_, '/') => parts.push(Vec::new()),
+            (true, '*' | '?') => part.push(Piece::Wild(c.value.to_string())),
+            (true, '[') => {
+                let mut ignored = String::new();
+                let end = class(chars, index + 1, &mut ignored)?;
+                part.push(Piece::Wild(class_source(&chars[index + 1..end - 1])?));
+                index = end;
+                continue;
+            }
+            _ => match part.last_mut() {
+                Some(Piece::Text(text)) => text.push(c.value),
+                _ => part.push(Piece::Text(c.value.to_string())),
+            },
+        }
+        index += 1;
     }
+    Some(parts)
 }
 
-#[derive(Clone, Copy)]
-enum Collation {
-    Digit,
-    Lower,
-    Upper,
-    Punctuation,
+// a class `class` accepted, respelled for zsh with all but letters, digits and `-` quoted
+fn class_source(members: &[Char]) -> Option<String> {
+    let negated = members
+        .first()
+        .is_some_and(|c| matches!(c.value, '!' | '^'));
+    let mut out = String::from(if negated { "[^" } else { "[" });
+    for member in &members[usize::from(negated)..] {
+        match member.value {
+            '/' => return None,
+            value if value.is_alphanumeric() || value == '-' => out.push(value),
+            value => out.extend(['\\', value]),
+        }
+    }
+    out.push(']');
+    Some(out)
 }
 
 fn is_active(wanted: char) -> impl Fn(&Char) -> bool {
@@ -726,7 +1012,7 @@ fn modified(param: &Param, next: Option<&Part>) -> bool {
     };
     let mut chars = text.chars();
     !param.braced
-        && matches!(param.operation, Operation::None)
+        && matches!(param.operation, Operation::None | Operation::Index(_))
         && chars.next() == Some(':')
         && chars
             .next()
@@ -994,7 +1280,7 @@ fn real(value: &str) -> Option<String> {
     let mut prefix = PathBuf::from(&absolute);
     let mut rest = Vec::new();
     loop {
-        if let Ok(mut real) = std::fs::canonicalize(&prefix) {
+        if let Ok(mut real) = crate::exec::observe::canonicalize(&prefix) {
             real.extend(rest.iter().rev());
             return real.into_os_string().into_string().ok();
         }

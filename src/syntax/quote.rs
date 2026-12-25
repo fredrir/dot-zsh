@@ -84,6 +84,17 @@ pub(crate) fn is_plain_path(value: &str) -> bool {
     value.starts_with('/') && value.bytes().all(is_plain)
 }
 
+/// An expansion that gives `value`, to stand where an expansion stood: alone
+/// or inside another, in quotes or out of them. `value` is plain: zsh 5.9
+/// keeps its own token for `-` and other characters when an unquoted word in
+/// `${:-word}` goes through `:A` or `:P`, so the word is quoted.
+pub(crate) fn held(value: &str) -> String {
+    match value.bytes().all(|byte| byte.is_ascii_digit()) {
+        true => format!("${{:-{value}}}"),
+        false => format!("${{:-\"{value}\"}}"),
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/syntax/quote_tests.rs"]
 mod tests;

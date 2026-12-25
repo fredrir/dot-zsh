@@ -18,7 +18,10 @@ fn body(text: &str) -> Names {
 fn commands_define_names_in_the_shell_tables() {
     assert_eq!(
         touches("alias", &["-g", "ll=ls -l", "la"]),
-        vec![define(Namespace::Alias, "ll")]
+        vec![
+            (Touch::Call, (Namespace::Var, "aliases[la]".into())),
+            define(Namespace::Alias, "ll")
+        ]
     );
     assert_eq!(
         touches("unalias", &["ga", "gc"]),
@@ -63,7 +66,14 @@ fn commands_define_names_in_the_shell_tables() {
     );
     assert_eq!(
         touches("add-zsh-hook", &["chpwd", "hook"]),
-        vec![define(Namespace::Var, "chpwd_functions")]
+        vec![
+            (Touch::Call, (Namespace::Var, "chpwd_functions".to_string())),
+            define(Namespace::Var, "chpwd_functions"),
+            (
+                Touch::Call,
+                (Namespace::Function, "add-zsh-hook".to_string())
+            ),
+        ]
     );
     assert_eq!(
         touches("git_main_branch", &[]),
@@ -185,7 +195,10 @@ fn builtin_runs_the_command_it_names() {
     );
     assert_eq!(
         touches("command", &["alias", "ll=ls -l"]),
-        vec![(Touch::Call, (Namespace::Function, "command".into()))]
+        vec![
+            (Touch::Call, (Namespace::Var, "path".into())),
+            (Touch::Call, (Namespace::Exported, ANY.into()))
+        ]
     );
 }
 
@@ -259,7 +272,11 @@ fn what_a_callee_sets_in_its_callers_locals_stays_local() {
     }
     let run = |text: &str| {
         ledger
-            .running(&read_body(&parse(text).unwrap().lists, true), &|_, _| false)
+            .running(
+                &read_body(&parse(text).unwrap().lists, true),
+                Scope::Here,
+                &|_, _| false,
+            )
             .0
     };
     let reply = define(Namespace::Var, "REPLY");
@@ -316,7 +333,7 @@ fn assignments_to_table_entries_define_what_they_name() {
     ] {
         assert!(names.defined.contains(&(key.0, key.1.into())), "{key:?}");
     }
-    assert!(names.called.contains(&(Namespace::Var, COMPS.into())));
+    assert!(names.called.contains(&(Namespace::Var, NAMED.into())));
     let runtime = body("aliases[$name]=x\n_comps=()");
     assert!(runtime.defined.contains(&(Namespace::Alias, "*".into())));
     assert!(
@@ -349,7 +366,10 @@ fn builtins_that_assign_define_their_targets() {
     assert_eq!(vars("read", &["-k1"]), ["var REPLY"]);
     assert_eq!(vars("read", &["answer?Continue? "]), ["var answer"]);
     assert_eq!(vars("print", &["-f", "%s", "-v", "out", "x"]), ["var out"]);
-    assert_eq!(vars("printf", &["-v", "out", "%s", "x"]), ["var out"]);
+    assert_eq!(
+        vars("printf", &["-v", "out", "%d", "count"]),
+        ["var out", "var count"]
+    );
     assert_eq!(
         vars("getopts", &["ab:", "opt"]),
         ["var opt", "var OPTARG", "var OPTIND"]
@@ -438,7 +458,7 @@ fn functions_a_called_function_defines_are_known_to_later_calls() {
     let outer = read_body(&parse("inner() { REPLY=1 }\ninner").unwrap().lists, true);
     ledger.bodies.insert("outer".to_string(), outer);
     let call = read_body(&parse("outer").unwrap().lists, true);
-    let (touches, functions) = ledger.running(&call, &|_, _| false);
+    let (touches, functions) = ledger.running(&call, Scope::Here, &|_, _| false);
     assert!(touches.contains(&define(Namespace::Var, "REPLY")));
     assert!(functions.contains_key("inner"));
 }
@@ -627,6 +647,8 @@ fn code_read_at_build_time_defines_what_it_runs() {
     }
     let top = read_body(&parse("trap 'later=1' EXIT").unwrap().lists, false).names;
     assert!(!top.defines_var("later"));
+    let signal = read_body(&parse("trap 'seen=$late' USR1").unwrap().lists, false).names;
+    assert!(signal.defines_var("seen"));
 }
 
 #[test]
@@ -634,9 +656,9 @@ fn a_call_to_a_function_the_build_has_not_read_may_change_anything() {
     let ledger = Ledger::default();
     let call = read_body(&parse("helper").unwrap().lists, true);
     let opaque = |name: &str, _: bool| name == "helper";
-    let (touches, _) = ledger.running(&call, &opaque);
+    let (touches, _) = ledger.running(&call, Scope::Here, &opaque);
     assert!(touches.contains(&define(Namespace::Var, ANY)));
-    let (touches, _) = ledger.running(&call, &|_, _| false);
+    let (touches, _) = ledger.running(&call, Scope::Here, &|_, _| false);
     assert!(!touches.contains(&define(Namespace::Var, ANY)));
 }
 
@@ -648,5 +670,40 @@ fn code_that_may_change_anything_conflicts_with_every_name() {
     for (touch, key) in unknown() {
         let expected = matches!(key.0, Namespace::Alias | Namespace::Var);
         assert_eq!(names.conflict(touch, &key).is_some(), expected, "{key:?}");
+    }
+}
+
+#[test]
+fn a_name_meets_the_keys_a_walk_of_all_of_them_finds() {
+    let kinds = [Namespace::Var, Namespace::Function, Namespace::Alias];
+    let names = [
+        "a", "ab", "b_c", "!x", "$y", "+z", "*", "\u{2}a*", "\u{2}*c", "zz",
+    ];
+    let keys: Vec<Key> = kinds
+        .iter()
+        .flat_map(|kind| names.iter().map(|name| (*kind, (*name).to_string())))
+        .collect();
+    for seed in 0..600usize {
+        let picked = |salt: usize| {
+            let pick = move |(at, _): &(usize, &Key)| (seed * 7 + at * 13 + salt).is_multiple_of(5);
+            keys.iter()
+                .enumerate()
+                .filter(pick)
+                .map(|(_, key)| key.clone())
+        };
+        let own = Names {
+            defined: picked(1).collect(),
+            called: picked(3).collect(),
+        };
+        for key in &keys {
+            for touch in [Touch::Define, Touch::Call] {
+                let meets = |set: &BTreeSet<Key>| {
+                    set.iter()
+                        .any(|own| own.0 == key.0 && covers(key.0, &own.1, &key.1))
+                };
+                let walked = meets(&own.defined) || (touch != Touch::Call && meets(&own.called));
+                assert_eq!(own.conflict(touch, key).is_some(), walked, "{seed} {key:?}");
+            }
+        }
     }
 }

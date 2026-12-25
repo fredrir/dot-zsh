@@ -6,11 +6,12 @@ use std::ops::Range;
 
 use crate::syntax::{Command, List, Operation, Param, Part, Simple, Word};
 
-use super::ledger::{ANY, Key, Namespace, Touch};
+use super::arguments::{Arguments, opening};
+use super::ledger::{ANY, Key, Namespace, Touch, wild};
 use super::rules::Helper;
 use super::text::EVAL_FRAMES;
 use super::{Compiler, Cx, Origin, RAISE, STOPPED};
-use crate::diag::{Diagnostic, Unexpanded, Unknowable};
+use crate::diag::{Diagnostic, Undeferred, Unexpanded, Unknowable};
 use crate::eval::alias::{self, Kind, Left};
 use crate::eval::expand::{self, Env, Var};
 use crate::exec::probe::{self, Expansion};
@@ -33,25 +34,17 @@ const TABLES: &[&str] = &[
 
 impl Compiler {
     pub(super) fn alias_command(&mut self, command: Known, args: &[Word]) {
-        let mut flags = String::new();
-        let mut operands = Vec::new();
-        let mut ended = false;
-        for arg in args {
-            match arg.text() {
-                "--" if !ended => ended = true,
-                flag if !ended && flag.len() > 1 && flag.starts_with(['-', '+']) => {
-                    flags.push_str(&flag[1..]);
-                }
-                _ => {
-                    ended = true;
-                    operands.push(arg);
-                }
-            }
+        let arguments = Arguments::read(args, &self.progress.state, true);
+        if arguments.unknown {
+            return self.progress.state.alias_table.forget_all();
         }
+        let flags = arguments.flags();
+        let operands: Vec<&Word> = arguments.words().collect();
         let suffix = flags.contains('s');
-        let values: Vec<Option<String>> = operands
+        let values: Vec<Option<String>> = arguments
+            .operands
             .iter()
-            .map(|operand| expand::arg(operand, &self.progress.state))
+            .map(|operand| operand.value.clone())
             .collect();
         let names: Vec<Option<String>> = operands
             .iter()
@@ -140,9 +133,7 @@ impl Compiler {
             .iter()
             .map(|arg| expand::arg(arg, &self.progress.state))
             .collect();
-        self.alias_effects(&commands, |raw, state| {
-            positional(raw, &values).or_else(|| expand::arg(raw, state))
-        })
+        self.alias_effects(&commands, &values)
     }
 
     pub(super) fn aliased(&mut self, simple: &Simple, cx: &Cx) -> bool {
@@ -165,6 +156,7 @@ impl Compiler {
                     Unknowable::Alias(left.reason),
                 );
                 self.unknown_code();
+                self.aliases_may_return(&text, cx);
                 return true;
             }
         };
@@ -177,26 +169,29 @@ impl Compiler {
                 };
                 let lists = &script.program.lists;
                 self.lists(&script, lists, false, &mut Edits::default(), &inner);
+                self.alias_may_return(Some(&script), cx);
             }
-            Err(_) => self.unknown_code(),
+            Err(_) => {
+                self.unknown_code();
+                self.alias_may_return(None, cx);
+            }
         }
         true
     }
 
     pub(super) fn alias_unfollowed(&mut self, lists: &[List]) {
         let commands = alias_commands(lists);
-        if !commands.is_empty()
-            && !self.alias_effects(&commands, |raw, state| expand::arg(raw, state))
-        {
+        if !commands.is_empty() && !self.alias_effects(&commands, &[]) {
             self.progress.state.alias_table.forget_all();
         }
     }
 
-    fn alias_effects(
-        &mut self,
-        commands: &[Vec<Word>],
-        resolve: impl Fn(&Word, &crate::eval::state::State) -> Option<String>,
-    ) -> bool {
+    // the aliases the `alias` and `unalias` commands of a body set and remove, run with `called` as its arguments
+    fn alias_effects(&mut self, commands: &[Vec<Word>], called: &[Option<String>]) -> bool {
+        let resolve = |raw: &Word, state: &crate::eval::state::State| {
+            positional(raw, called).or_else(|| expand::arg(raw, state))
+        };
+        let first = |operand: &Word| opening(operand, &|param| argument(param, called));
         let mut names = Vec::new();
         for words in commands {
             let Some((command, operands)) = words.split_first() else {
@@ -206,11 +201,15 @@ impl Compiler {
             let mut flags = String::new();
             let mut ended = false;
             for operand in operands {
-                let text = operand.text();
-                if !ended && text.len() > 1 && text.starts_with(['-', '+']) {
-                    ended |= text == "--";
-                    flags.push_str(&text[1..]);
-                    continue;
+                match resolve(operand, &self.progress.state) {
+                    _ if ended => {}
+                    Some(flag) if flag.len() > 1 && flag.starts_with(['-', '+']) => {
+                        ended |= flag == "--";
+                        flags.push_str(&flag[1..]);
+                        continue;
+                    }
+                    None if matches!(first(operand), None | Some('-' | '+')) => return false,
+                    _ => {}
                 }
                 ended = true;
                 let raw = match command {
@@ -317,29 +316,13 @@ impl Compiler {
             let table = &mut self.progress.state.alias_table;
             match *kind {
                 Namespace::Alias if applied => {}
-                Namespace::Alias if name == ANY => table.forget_all(),
+                Namespace::Alias if wild(name) => table.forget_all(),
                 Namespace::Alias => table.forget(name),
                 Namespace::Option if name == ANY || name == "aliases" => table.option = None,
                 Namespace::Var if TABLES.contains(&name.as_str()) => table.forget_all(),
                 Namespace::Var if name == "options" => table.option = None,
                 _ => {}
             }
-        }
-    }
-
-    pub(super) fn alias_exit_frame<R>(
-        &mut self,
-        run: impl FnOnce(&mut Self) -> R,
-    ) -> (R, Vec<alias::Table>) {
-        self.progress.alias_exits.push(Vec::new());
-        let result = run(self);
-        let exits = self.progress.alias_exits.pop().unwrap_or_default();
-        (result, exits)
-    }
-
-    pub(super) fn join_alias_exits(&mut self, exits: Vec<alias::Table>) {
-        for table in exits {
-            self.progress.state.alias_table.merge(&table);
         }
     }
 
@@ -377,21 +360,80 @@ impl Compiler {
                 .any(|done| done.start < edit.end && edit.start < done.end)
         };
         let replaced = edits.replaced_since(mark);
-        match self.alias_rewrite(text, &nested, outside, cx.parse) {
+        let rewritten = self.alias_rewrite(text, &nested, outside, cx.parse);
+        let expanded: Vec<&Edit> = rewritten.iter().flatten().chain(&nested).collect();
+        self.read_where_left(text, &expanded, cx.parse);
+        match rewritten {
             Ok(found) => edits
                 .aliases
                 .extend(found.iter().map(|edit| edit.shifted(range.start))),
-            Err(left) if event && !replaced && runtime_parse_fits(text, &left, cx) => {
+            Err(left)
+                if event
+                    && !replaced
+                    && !cx.scope.deferral_suspended
+                    && runtime_parse_fits(text, &left, cx) =>
+            {
+                if !defines_function(text) {
+                    self.aliases_may_return(text, cx);
+                }
                 self.runtime_parse(text, range, edits);
             }
             Err(left) => {
+                if event && !replaced && runtime_parse_fits(text, &left, cx) {
+                    let lost = self.progress.diagnostics.unknown_after() > 0
+                        && !self.progress.state.knows();
+                    let reason = match lost {
+                        true => Undeferred::Unread,
+                        false => Undeferred::Aliases(left.reason),
+                    };
+                    self.progress.ledger.spoiled = Some(reason);
+                }
+                self.read_plain_words(text);
                 let line = script.text[..range.start].matches('\n').count() + 1;
                 self.alias_left(cx, line, text, &left);
             }
         }
     }
 
-    fn runtime_parse(&mut self, text: &str, range: Range<usize>, edits: &mut Edits) {
+    // zsh expands a global alias where the build does not: as an element of an array, as the
+    // word a redirection names. One written more often than the build expanded it is read where
+    // the statement stands.
+    fn read_where_left(&mut self, text: &str, expanded: &[&Edit], parse: &alias::Table) {
+        let named: Vec<&str> = parse
+            .anywhere()
+            .filter(|name| text.contains(name))
+            .collect();
+        if named.is_empty() {
+            return;
+        }
+        let program = script::parse(text).ok();
+        let left = |name: &&str| {
+            let expanded = expanded.iter();
+            let expanded = expanded.filter(|edit| text.get(edit.range.clone()) == Some(*name));
+            let written = program
+                .as_ref()
+                .map(|program| walk::written(&program.lists, name));
+            written.is_none_or(|written| written > expanded.count())
+        };
+        let names: Vec<String> = named.into_iter().filter(left).map(str::to_string).collect();
+        for name in names {
+            self.touch(Touch::Call, (Namespace::Alias, name));
+        }
+    }
+
+    /// Whether the statement is one zsh may have to read when it runs, for an
+    /// alias the build knows on some paths only. An edit of its text would keep
+    /// it from being left to zsh that way.
+    pub(super) fn read_at_runtime(&self, text: &str, cx: &Cx) -> bool {
+        !cx.scope.deferral_suspended
+            && lexer::words(text).is_some_and(|words| {
+                alias::plan(text, &words, cx.parse, &self.sticky.alias_seen)
+                    .is_err_and(|left| runtime_parse_fits(text, &left, cx))
+            })
+    }
+
+    // a statement left for zsh to read is read with the aliases there are when it runs
+    fn read_plain_words(&mut self, text: &str) {
         let words: BTreeSet<String> = lexer::words(text)
             .unwrap_or_default()
             .into_iter()
@@ -401,6 +443,10 @@ impl Compiler {
         for word in words {
             self.touch(Touch::Call, (Namespace::Alias, word));
         }
+    }
+
+    fn runtime_parse(&mut self, text: &str, range: Range<usize>, edits: &mut Edits) {
+        self.read_plain_words(text);
         let statement = format!(
             "{{ {}\n}} always {{ {STOPPED} }}",
             text.trim_end_matches('\n')
@@ -543,7 +589,7 @@ impl Compiler {
 }
 
 fn runtime_parse_fits(text: &str, left: &Left, cx: &Cx) -> bool {
-    if !left.reason.varies() || cx.scope.deferral_suspended || cx.scope.loops > 0 {
+    if !left.reason.varies() || cx.scope.loops > 0 {
         return false;
     }
     let (Ok(program), Some(_)) = (script::parse(text), lexer::words(text)) else {
@@ -555,9 +601,14 @@ fn runtime_parse_fits(text: &str, left: &Left, cx: &Cx) -> bool {
     if walk::file_returns(&program.lists) != Some(0) {
         return false;
     }
-    let definition = matches!(program.lists.as_slice(), [list]
-        if matches!(walk::sole(list), Some(Command::Function(node)) if !node.is_anonymous()));
-    definition || !EVAL_FRAMES.iter().any(|name| text.contains(name))
+    defines_function(text) || !EVAL_FRAMES.iter().any(|name| text.contains(name))
+}
+
+fn defines_function(text: &str) -> bool {
+    script::parse(text).is_ok_and(|program| {
+        matches!(program.lists.as_slice(), [list]
+            if matches!(walk::sole(list), Some(Command::Function(node)) if !node.is_anonymous()))
+    })
 }
 
 fn literal_name(operand: &str) -> Option<&str> {
@@ -619,6 +670,20 @@ fn take(name: &mut String, text: &str) -> bool {
             false
         }
     }
+}
+
+// a positional parameter of the call, where the body is run with arguments
+fn argument(param: &Param, called: &[Option<String>]) -> Option<String> {
+    let plain = param.subscript.is_none() && matches!(param.operation, Operation::None);
+    let index: usize = param
+        .name
+        .parse()
+        .ok()
+        .filter(|_| plain && !called.is_empty())?;
+    called
+        .get(index.checked_sub(1)?)
+        .cloned()
+        .unwrap_or(Some(String::new()))
 }
 
 fn positional(raw: &Word, values: &[Option<String>]) -> Option<String> {

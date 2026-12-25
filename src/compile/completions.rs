@@ -46,6 +46,20 @@ impl Completions {
         text
     }
 
+    // the commands and the functions compinit sets from the script's file
+    pub(crate) fn binds(&self, script: &Script) -> Option<(Vec<String>, Vec<String>)> {
+        if !self.placed {
+            return None;
+        }
+        autoloadable(script)?;
+        let commands = script.text.lines().next()?.strip_prefix("#compdef ")?;
+        let functions = script.program.lists.iter().filter_map(defined).flatten();
+        Some((
+            commands.split_whitespace().map(str::to_string).collect(),
+            functions.collect(),
+        ))
+    }
+
     pub(crate) fn take(&mut self, script: &Script) -> Option<(PathBuf, Vec<(String, usize)>)> {
         if !self.placed {
             return None;
@@ -87,7 +101,7 @@ fn autoloadable(script: &Script) -> Option<String> {
         return None;
     }
     let (last, rest) = script.program.lists.split_last()?;
-    let function = dispatch(last, &names)?;
+    let (function, mut binds_names) = dispatch(last, &names)?;
     let file_name = function.starts_with('_')
         && !function.contains('/')
         && function.bytes().all(quote::is_plain);
@@ -105,11 +119,11 @@ fn autoloadable(script: &Script) -> Option<String> {
             .map(walk::words)?;
         match words.first().and_then(|word| Known::parse(word)) {
             Some(Known::Autoload) => {}
-            Some(Known::Compdef) if binds(&words, &function, &names) => {}
+            Some(Known::Compdef) if binds(&words, &function, &names) => binds_names = true,
             _ => return None,
         }
     }
-    defines.then_some(function)
+    (defines && binds_names).then_some(function)
 }
 
 fn defined(list: &List) -> Option<Vec<String>> {
@@ -141,7 +155,9 @@ fn binds(words: &[String], function: &str, names: &[String]) -> bool {
     words.len() > 2 && words[1] == function && words[2..] == *names
 }
 
-fn dispatch(list: &List, names: &[String]) -> Option<String> {
+// the function the script calls when it is read as that function's file, and whether it binds
+// the names when it is sourced: a script that binds none leaves them unbound in the sources
+fn dispatch(list: &List, names: &[String]) -> Option<(String, bool)> {
     let Command::If(node) = walk::sole(list)? else {
         return None;
     };
@@ -159,12 +175,15 @@ fn dispatch(list: &List, names: &[String]) -> Option<String> {
     let test = open == "[" && stack == "\"$funcstack[1]\"" && equals == "=" && close == "]";
     let calls = words(&node.then.lists)?.first() == Some(&function);
     let otherwise = match &node.else_ {
-        None => true,
-        Some(body) => words(&body.lists).is_some_and(|words| {
-            Known::parse(&words[0]) == Some(Known::Compdef) && binds(&words, &function, names)
-        }),
+        None => Some(false),
+        Some(body) => words(&body.lists)
+            .filter(|words| {
+                Known::parse(&words[0]) == Some(Known::Compdef) && binds(words, &function, names)
+            })
+            .map(|_| true),
     };
-    (test && calls && node.elif.is_empty() && otherwise).then_some(function)
+    let bound = otherwise.filter(|_| test && calls && node.elif.is_empty())?;
+    Some((function, bound))
 }
 
 #[cfg(test)]

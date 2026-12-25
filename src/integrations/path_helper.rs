@@ -1,8 +1,8 @@
 //! Native zsh for system commands whose output depends on the runtime
 //! environment: their fixed inputs are read now, the rest is left to run.
 
+use crate::exec::observe::{self, FileType};
 use std::cmp::Ordering;
-use std::fs::FileType;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -97,7 +97,7 @@ fn entries(
             name,
         };
         let mut names = Vec::new();
-        for entry in std::fs::read_dir(&directory).map_err(unreadable)? {
+        for entry in observe::read_dir(&directory).map_err(unreadable)? {
             let entry = entry.map_err(unreadable)?;
             names.push(entry.file_name().into_string().map_err(unsupported)?);
         }
@@ -112,7 +112,7 @@ fn entries(
     }
     let mut out: Vec<String> = Vec::new();
     for file in files {
-        let bytes = std::fs::read(&file).map_err(|source| Declined::Unreadable {
+        let bytes = observe::read(&file).map_err(|source| Declined::Unreadable {
             path: file.clone(),
             source,
         })?;
@@ -133,7 +133,7 @@ fn entries(
 }
 
 fn file_type(path: &Path) -> Result<Option<FileType>, Declined> {
-    match path.symlink_metadata() {
+    match observe::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta.file_type())),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok(None)

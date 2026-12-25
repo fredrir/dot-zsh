@@ -6,6 +6,7 @@ use crate::compile::completions::Completions;
 use crate::compile::regenerate::Generated;
 use crate::diag::{Diagnostics, Result};
 use crate::emit;
+use crate::emit::compdump::Place;
 use crate::eval::expand::{Env, Var};
 use crate::exec::cache::Cache;
 
@@ -16,6 +17,7 @@ pub(super) struct Artifacts {
     pub completions: Completions,
     pub generated: Vec<Generated>,
     pub omz: Option<PathBuf>,
+    pub dumps: Vec<Place>,
 }
 
 pub(super) struct File {
@@ -60,6 +62,7 @@ pub(super) fn render(target: &Target, compiled: Compiled) -> Result<(Artifacts, 
         completions: output.completions,
         generated: output.generated,
         omz,
+        dumps: output.dumps,
     };
     let report = Report {
         cache: output.cache,

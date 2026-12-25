@@ -7,9 +7,11 @@ use crate::syntax::known::Known;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Opt {
     AllExport,
+    BadPattern,
     BareGlobQual,
     BraceCcl,
     CaseGlob,
+    CshNullGlob,
     Equals,
     ExtendedGlob,
     FunctionArgZero,
@@ -18,12 +20,15 @@ pub(crate) enum Opt {
     GlobDots,
     GlobStarShort,
     GlobSubst,
+    HashListAll,
     IgnoreBraces,
     KshArrays,
     KshGlob,
     LocalOptions,
     MagicEqualSubst,
     MarkDirs,
+    Nomatch,
+    NullGlob,
     NumericGlobSort,
     PathDirs,
     RcExpandParam,
@@ -36,9 +41,11 @@ pub(crate) enum Opt {
 
 const OPTIONS: &[(&str, Opt, bool)] = &[
     ("allexport", Opt::AllExport, false),
+    ("badpattern", Opt::BadPattern, true),
     ("bareglobqual", Opt::BareGlobQual, true),
     ("braceccl", Opt::BraceCcl, false),
     ("caseglob", Opt::CaseGlob, true),
+    ("cshnullglob", Opt::CshNullGlob, false),
     ("equals", Opt::Equals, true),
     ("extendedglob", Opt::ExtendedGlob, false),
     ("functionargzero", Opt::FunctionArgZero, true),
@@ -47,12 +54,15 @@ const OPTIONS: &[(&str, Opt, bool)] = &[
     ("globdots", Opt::GlobDots, false),
     ("globstarshort", Opt::GlobStarShort, false),
     ("globsubst", Opt::GlobSubst, false),
+    ("hashlistall", Opt::HashListAll, true),
     ("ignorebraces", Opt::IgnoreBraces, false),
     ("ksharrays", Opt::KshArrays, false),
     ("kshglob", Opt::KshGlob, false),
     ("localoptions", Opt::LocalOptions, false),
     ("magicequalsubst", Opt::MagicEqualSubst, false),
     ("markdirs", Opt::MarkDirs, false),
+    ("nomatch", Opt::Nomatch, true),
+    ("nullglob", Opt::NullGlob, false),
     ("numericglobsort", Opt::NumericGlobSort, false),
     ("pathdirs", Opt::PathDirs, false),
     ("rcexpandparam", Opt::RcExpandParam, false),
@@ -69,7 +79,7 @@ const SYNONYMS: &[(&str, Opt, bool)] = &[
 ];
 
 // options `emulate` without `-R` leaves as they are
-const KEPT_BY_EMULATE: &[Opt] = &[Opt::CaseGlob, Opt::MarkDirs];
+const KEPT_BY_EMULATE: &[Opt] = &[Opt::CaseGlob, Opt::HashListAll, Opt::MarkDirs];
 
 const LETTERS: &[(char, &str)] = &[
     ('0', "correct"),

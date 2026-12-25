@@ -91,6 +91,40 @@ impl Known {
         })
     }
 
+    // a builtin whose options change what it does to the shell
+    pub(crate) fn takes_options(self) -> bool {
+        !matches!(
+            self,
+            Self::Break
+                | Self::Colon
+                | Self::Command
+                | Self::Continue
+                | Self::Eval
+                | Self::Exit
+                | Self::False
+                | Self::Let
+                | Self::Return
+                | Self::Source
+                | Self::Trap
+                | Self::True
+        )
+    }
+
+    /// A builtin that ends code or reads more of it: with a function of its
+    /// name defined, the function is what runs.
+    pub(crate) fn ends_or_reads(self) -> bool {
+        matches!(
+            self,
+            Self::Source
+                | Self::Eval
+                | Self::Exit
+                | Self::Return
+                | Self::Break
+                | Self::Continue
+                | Self::Emulate
+        )
+    }
+
     pub(crate) fn declares(self) -> bool {
         matches!(
             self,

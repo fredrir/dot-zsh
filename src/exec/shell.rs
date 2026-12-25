@@ -4,6 +4,11 @@
 //! shell. Whatever is left in the shell's session, or carries its marker
 //! variable, is killed with it.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "reads its own scratch directories; a build that runs it is volatile unless its cache keeps the run"
+)]
+
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read};
 use std::os::fd::AsFd;
@@ -18,6 +23,7 @@ use pty_process::Size;
 use pty_process::blocking::{Command, Pty, open};
 
 use super::env::{self, Vars};
+use super::observe;
 use super::session::Session;
 use crate::diag::{Action, Error, IoContext, Result};
 use crate::emit::compdump;
@@ -45,7 +51,8 @@ const COMPDUMP: &str = "__dzv_compdump() {\n\
                         \\builtin functions -c __dzv_compdump compdump\n\
                         return __dzv_status\n\
                         }\n\
-                        \\builtin functions -c __dzv_compdump compdump\n";
+                        \\builtin functions -c __dzv_compdump compdump\n\
+                        \\builtin typeset -g _dot_zsh_dump_root=@SCRATCH@\n";
 
 const RESTORE: &str = "if (( __dzv_zdotdir_set )); then ZDOTDIR=$__dzv_zdotdir; else \\builtin unset ZDOTDIR; fi\n\
                        [[ $__dzv_global_rcs == on ]] && \\builtin setopt global_rcs\n";
@@ -98,6 +105,7 @@ pub(crate) fn run(
     hook: &str,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
+    observe::volatile();
     let label = startup.label();
     let zdotdir = prepare(launch, scratch, startup, hook).map_err(|source| Error::Prepare {
         label,
@@ -151,6 +159,7 @@ pub(crate) fn run(
     let status = shell
         .end()
         .map_err(|source| Error::Wait { label, source })?;
+    observe::disturbed();
     if let Some(kept) = launch.kept {
         keep(&zdotdir, kept).map_err(|source| Error::Prepare {
             label,

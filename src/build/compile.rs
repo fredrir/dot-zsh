@@ -1,3 +1,9 @@
+//! Compiles one target. The compile first takes for granted what
+//! `exec::ahead` describes; when that did not hold it is dropped, with every
+//! question it asked, and the target is compiled again waiting for each answer.
+
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use super::artifacts::{File, Guard};
@@ -10,7 +16,9 @@ use crate::diag::{Diagnostic, Result};
 use crate::emit;
 use crate::eval::state::State;
 use crate::exec::cache::Cache;
+use crate::exec::filenames;
 use crate::exec::fold::Folder;
+use crate::exec::observe;
 
 pub(super) struct Compiled {
     pub output: Output,
@@ -37,20 +45,56 @@ impl Compiled {
 }
 
 pub(super) fn compile(plan: &Plan, target: &Target, cache: Cache) -> Result<Compiled> {
+    let (again, taken) = (cache.again(), Rc::new(Cell::new(false)));
+    let mut first = cache.clone();
+    let ahead = observe::attempt(|| match once(plan, target, cache.ahead(&taken)) {
+        Ok(compiled) => first.settle().then_some(Ok(compiled)),
+        Err(error) if !taken.get() => Some(Err(error)),
+        Err(_) => None,
+    });
+    match ahead {
+        Some(compiled) => compiled,
+        None => once(plan, target, again.knowing(Some(first))),
+    }
+}
+
+fn once(plan: &Plan, target: &Target, cache: Cache) -> Result<Compiled> {
+    let zsh = plan.zsh.as_ref().ok();
+    let asked =
+        zsh.map(|zsh| filenames::asking(&zsh.path, plan.inherited.zsh(), &plan.path, &cache));
     let mut compiler = Compiler::new(settings(plan, target, cache)?);
-    let (section, aliases) = match &target.system {
-        Some(system) => {
-            let (section, aliases) = startup(&mut compiler, plan, target, system)?;
-            (Some(section), Some(aliases))
-        }
-        None => (None, None),
-    };
+    let (section, text) = compiler.passes(|compiler| pass(compiler, plan, target))?;
     let system = section
         .as_ref()
         .map(|section| matches!(section, Section::Compiled { .. }));
-    let (text, guard) = match section {
-        Some(Section::Compiled { text, guard }) => (text, Some(guard)),
-        _ => (String::new(), None),
+    let guard = match section {
+        Some(Section::Compiled { guard, .. }) => Some(guard),
+        _ => None,
+    };
+    for pattern in asked.iter().flat_map(filenames::Asked::left) {
+        compiler.report(Diagnostic::LocaleOrders(pattern), true);
+    }
+    let mut output = compiler.finish(text)?;
+    place_completions(&mut output);
+    Ok(Compiled {
+        output,
+        guard,
+        system,
+    })
+}
+
+// one pass over the target: its global startup files, then its own, as one text
+fn pass(
+    compiler: &mut Compiler,
+    plan: &Plan,
+    target: &Target,
+) -> Result<(Option<Section>, String)> {
+    let (section, aliases) = match &target.system {
+        Some(system) => {
+            let (section, aliases) = startup(compiler, plan, target, system)?;
+            (Some(section), Some(aliases))
+        }
+        None => (None, None),
     };
     if let Some(aliases) = &aliases {
         compiler.apply_aliases(&aliases.zshenv);
@@ -62,13 +106,11 @@ pub(super) fn compile(plan: &Plan, target: &Target, cache: Cache) -> Result<Comp
         compiler.apply_aliases(&aliases.rcs);
     }
     let body = compiler.root(&target.entry)?;
-    let mut output = compiler.finish(text + &body)?;
-    place_completions(&mut output);
-    Ok(Compiled {
-        output,
-        guard,
-        system,
-    })
+    let text = match &section {
+        Some(Section::Compiled { text, .. }) => format!("{text}{body}"),
+        _ => body,
+    };
+    Ok((section, text))
 }
 
 fn settings(plan: &Plan, target: &Target, cache: Cache) -> Result<Settings> {

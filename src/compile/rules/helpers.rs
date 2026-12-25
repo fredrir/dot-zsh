@@ -4,8 +4,9 @@ use std::sync::LazyLock;
 
 use super::{function_call, unfollowed};
 use crate::compile::{Compiler, Cx, HELPERS, Mode, Origin, unique};
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, Unknowable};
 use crate::eval::expand::{self, Env, Var};
+use crate::exec::{cache, observe};
 use crate::syntax::script::{self, Script};
 use crate::syntax::{Command, List, Word, quote, walk};
 
@@ -181,9 +182,16 @@ pub(in crate::compile) fn cached_eval(
         return unfollowed(compiler);
     };
     let (name, command) = (&argv[0], &argv[1..]);
+    if compiler.not_the_program(&command[0]) {
+        return unfollowed(compiler);
+    }
+    let state = &compiler.progress.state;
+    let shadowed = !command[0].contains('/') && state.listed(&command[0]).flatten().is_none();
     match compiler.progress.state.command(&command[0]) {
+        Some(Some(_)) if shadowed => return unfollowed(compiler),
         Some(Some(_)) if compiler.progress.state.exports_known() => {}
         Some(None) => return (rewrite.then(|| ":\n".to_string()), false),
+        None if !command[0].contains('/') => return unsearched(compiler),
         _ => return unfollowed(compiler),
     }
     let output = match compiler
@@ -191,7 +199,15 @@ pub(in crate::compile) fn cached_eval(
         .run_cached(command, &compiler.progress.state)
     {
         Ok(Ok(output)) => output,
-        Ok(Err(_)) => return (rewrite.then(|| ":\n".to_string()), false),
+        Ok(Err(failure)) => match cache::unheld(&failure) {
+            Some(reason) => {
+                let command = command.to_vec();
+                let unheld = Diagnostic::CachedEvalUnheld { command, reason };
+                compiler.progress.diagnostics.warn(unheld);
+                return unfollowed(compiler);
+            }
+            None => return (rewrite.then(|| ":\n".to_string()), false),
+        },
         Err(_) => return unfollowed(compiler),
     };
     let Ok(script) = Script::parse(output) else {
@@ -203,6 +219,7 @@ pub(in crate::compile) fn cached_eval(
     };
     if rewrite
         && !cx.analysis
+        && compiler.bound_by_compinit(&script, cx)
         && let Some((file, functions)) = compiler.progress.completions.take(&script)
     {
         for (function, line) in functions {
@@ -242,6 +259,13 @@ pub(in crate::compile) fn cached_eval(
     (text, false)
 }
 
+// the command is looked up on a search path the build does not know
+fn unsearched(compiler: &mut Compiler) -> (Option<String>, bool) {
+    let reason = Unknowable::Parameter("PATH".into());
+    compiler.lose(Helper::CachedEval.name(), reason);
+    unfollowed(compiler)
+}
+
 pub(in crate::compile) fn helper(
     compiler: &mut Compiler,
     helper: Helper,
@@ -269,7 +293,7 @@ pub(in crate::compile) fn helper(
 fn evaluate(compiler: &mut Compiler, helper: Helper, values: &[String]) -> Option<String> {
     let dirs: Vec<String> = values
         .iter()
-        .filter(|dir| Path::new(dir).is_dir())
+        .filter(|dir| observe::is_dir(Path::new(dir)))
         .cloned()
         .collect();
     match helper {
@@ -323,7 +347,7 @@ fn plugins(compiler: &Compiler, specs: &[String]) -> Option<(Vec<String>, Vec<St
     'specs: for spec in specs {
         let name = spec.rsplit(':').next().unwrap_or(spec);
         let command = spec.split(':').next().unwrap_or(spec);
-        if compiler.progress.state.command(command)?.is_none() {
+        if compiler.progress.state.listed(command)?.is_none() {
             continue;
         }
         for dir in &search {
@@ -331,9 +355,7 @@ fn plugins(compiler: &Compiler, specs: &[String]) -> Option<(Vec<String>, Vec<St
                 format!("{dir}/{name}/{name}.zsh"),
                 format!("{dir}/{name}.zsh"),
             ] {
-                if std::fs::File::open(&file)
-                    .is_ok_and(|file| file.metadata().is_ok_and(|meta| meta.is_file()))
-                {
+                if observe::opens(Path::new(&file)) {
                     sources.push(file);
                     continue 'specs;
                 }
@@ -342,7 +364,7 @@ fn plugins(compiler: &Compiler, specs: &[String]) -> Option<(Vec<String>, Vec<St
         if zsh
             .as_ref()?
             .as_ref()
-            .is_some_and(|zsh| Path::new(&format!("{zsh}/plugins/{name}")).is_dir())
+            .is_some_and(|zsh| observe::is_dir(Path::new(&format!("{zsh}/plugins/{name}"))))
         {
             plugins.push(name.to_string());
         }

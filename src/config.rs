@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::diag::{Action, ConfigError, Error, IoContext, Result};
+use crate::exec::observe;
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -76,7 +77,10 @@ impl Default for System {
 }
 
 fn default_global_dir() -> PathBuf {
-    global_dir(cfg!(target_os = "macos"), Path::new("/etc/zsh").is_dir())
+    global_dir(
+        cfg!(target_os = "macos"),
+        observe::is_dir(Path::new("/etc/zsh")),
+    )
 }
 
 fn global_dir(macos: bool, etc_zsh: bool) -> PathBuf {
@@ -149,7 +153,7 @@ fn patterns(values: &[String]) -> Vec<glob::Pattern> {
 
 impl Config {
     pub(crate) fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).context(Action::Read, path)?;
+        let text = observe::read_to_string(path).context(Action::Read, path)?;
         Self::parse(&text).map_err(|source| Error::Config {
             path: path.to_path_buf(),
             source,

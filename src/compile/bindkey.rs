@@ -54,24 +54,24 @@ pub(super) fn touches(values: &[String]) -> Vec<(Touch, Key)> {
     };
     out.extend(match () {
         () if flags.contains('d') => vec![define(ANY, ANY)],
-        () if flags.contains('l') => Vec::new(),
-        () if flags.contains('N') => operands
-            .iter()
-            .take(1)
-            .map(|new| define(&group(new), ANY))
-            .collect(),
-        () if flags.contains('A') => operands
-            .iter()
-            .skip(1)
-            .take(1)
-            .map(|new| define(&group(new), ANY))
-            .collect(),
+        () if flags.contains('l') => vec![read(ANY, ANY)],
+        () if flags.contains('N') => {
+            let new = operands.first().map(|new| define(&group(new), ANY));
+            let copied = operands.get(1).map(|old| read(&group(old), ANY));
+            new.into_iter().chain(copied).collect()
+        }
+        () if flags.contains('A') => {
+            let old = operands.first().map(|old| read(&group(old), ANY));
+            let new = operands.get(1).map(|new| define(&group(new), ANY));
+            old.into_iter().chain(new).collect()
+        }
         () if flags.contains('D') => operands
             .iter()
             .map(|map| define(&group(map), ANY))
             .collect(),
         () if flags.contains('m') => vec![define(&map, ANY)],
         () if dynamic => vec![define(&map, ANY), read(&map, ANY)],
+        () if flags.contains('r') && flags.contains('p') => vec![define(&map, ANY)],
         () if flags.contains('r') => keys(&operands, 1),
         () if flags.contains('s') => keys(&operands, 2),
         () if flags.contains(['L', 'p']) => vec![read(&map, ANY)],

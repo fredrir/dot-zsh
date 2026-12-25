@@ -11,9 +11,12 @@ use crate::syntax::{Simple, Word};
 
 use super::{Compiler, Cx, Mode, Origin};
 use crate::diag::{Declined, Unknowable};
+use crate::emit::compdump;
 use crate::eval::expand::{self, Env, Var};
 use crate::eval::options::Opt;
 use crate::eval::state::State;
+use crate::exec::observe;
+use crate::integrations::compinit::{self, Dumped};
 use crate::syntax::known::Known;
 use crate::syntax::quote;
 use crate::syntax::script::Script;
@@ -50,10 +53,14 @@ impl Compiler {
                 Some(text)
             }
             Ok(_) => None,
-            Err(Declined::RcQuotes) => {
+            Err(reason @ (Declined::RcQuotes | Declined::ReadsOn | Declined::ReservedName)) => {
                 self.progress.rewind(mark);
-                self.left_to_runtime(inner.origin, Declined::RcQuotes);
-                self.lose("source", Unknowable::RcQuotes);
+                let unknown = match reason {
+                    Declined::RcQuotes => Unknowable::RcQuotes,
+                    _ => Unknowable::ReadOtherwise,
+                };
+                self.left_to_runtime(inner.origin, reason);
+                self.lose("source", unknown);
                 self.unknown_code();
                 None
             }
@@ -75,10 +82,11 @@ impl Compiler {
 
     fn compile_in(&mut self, script: &Script, cx: &Cx, whole: bool) -> Result<String, Declined> {
         if cx.mode == Mode::Function {
-            self.progress.state.push_frame();
+            self.enter_function();
         }
         let result = self.compile(script, cx, whole);
         if cx.mode == Mode::Function {
+            self.leave_scope();
             self.progress.state.pop_frame();
         }
         result
@@ -149,7 +157,7 @@ impl Compiler {
     }
 
     pub(super) fn sourceable(&self, path: &Path) -> bool {
-        self.inputs.ships(path) || path.is_file()
+        self.inputs.ships(path) || observe::is_file(path)
     }
 
     pub(super) fn source_path(&self, word: &Word) -> Option<PathBuf> {
@@ -173,6 +181,32 @@ impl Compiler {
             .then(|| expand::scalar(word, &Wild(&self.progress.state)))
             .flatten()
             .filter(|shape| shape.contains(WILD))
+    }
+
+    /// Where `compinit` with these arguments keeps its dump. A path the
+    /// build does not know is looked for beside `compinit`'s own default,
+    /// under any name that starts as that one does.
+    pub(super) fn dump_place(&self, args: &[Word]) -> Option<compdump::Place> {
+        let state = &self.progress.state;
+        let read: Vec<Option<String>> = args.iter().map(|arg| expand::arg(arg, state)).collect();
+        let set = |name: &str| match Wild(state).var(name) {
+            Var::Scalar(value) if !value.is_empty() => Some(value),
+            _ => None,
+        };
+        let default = || {
+            Some(format!(
+                "{}/.zcompdump",
+                set("ZDOTDIR").or_else(|| set("HOME"))?
+            ))
+        };
+        let named = match compinit::dumped(&read) {
+            Some(Dumped::Word(at)) => read[at].clone().or_else(|| self.shape_of(&args[at])),
+            Some(Dumped::Default) => default(),
+            None => None,
+        };
+        named
+            .and_then(|path| compdump::Place::of(&path, WILD))
+            .or_else(|| compdump::Place::of(&format!("{}{WILD}", default()?), WILD))
     }
 
     pub(super) fn source_any(&mut self, word: &Word, cx: &Cx) {
@@ -213,7 +247,7 @@ impl Compiler {
             if pattern.matches(".") || pattern.matches("..") {
                 return None;
             }
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+            let Ok(entries) = observe::read_dir_matching(&dir, pattern.as_str()) else {
                 return Some(Vec::new());
             };
             let mut found = Vec::new();
@@ -223,7 +257,7 @@ impl Compiler {
                     continue;
                 }
                 let path = entry.path();
-                if path.is_dir() {
+                if observe::is_dir(&path) {
                     return None;
                 }
                 found.push(path);

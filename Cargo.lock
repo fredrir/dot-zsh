@@ -434,7 +434,7 @@ dependencies = [
 [[package]]
 name = "shucked-ast"
 version = "0.0.5"
-source = "git+https://github.com/fredrir/shucked#f39660d4a1b5d87807acbe30771d65906ed12582"
+source = "git+https://github.com/fredrir/shucked#3c69d504dc2fa3ffb35c6e973eafb4094381a5a9"
 dependencies = [
  "compact_str",
 ]
@@ -442,7 +442,7 @@ dependencies = [
 [[package]]
 name = "shucked-parser"
 version = "0.0.5"
-source = "git+https://github.com/fredrir/shucked#f39660d4a1b5d87807acbe30771d65906ed12582"
+source = "git+https://github.com/fredrir/shucked#3c69d504dc2fa3ffb35c6e973eafb4094381a5a9"
 dependencies = [
  "memchr",
  "shucked-ast",

@@ -268,6 +268,26 @@ fn builtins_run_by_statements_are_command_words() {
 }
 
 #[test]
+fn an_option_has_one_name_however_it_is_spelled() {
+    for (word, option, on) in [
+        ("PROMPT_SUBST", "promptsubst", true),
+        ("no_prompt_subst", "promptsubst", false),
+        ("promptvars", "promptsubst", true),
+        ("nopromptvars", "promptsubst", false),
+        ("brace_expand", "ignorebraces", false),
+        ("nobraceexpand", "ignorebraces", true),
+        ("nomatch", "nomatch", true),
+        ("NO_NOMATCH", "nomatch", false),
+        ("notify", "notify", true),
+        ("nonotify", "notify", false),
+        ("track_all", "hashcmds", true),
+        ("log", "histnofunctions", false),
+    ] {
+        assert_eq!(option_sense(word), (option.to_string(), on), "{word}");
+    }
+}
+
+#[test]
 fn local_options_are_on_when_zsh_leaves_them_on() {
     let local = |text: &str| sets_local_options(&parse(text).unwrap().lists);
     for text in [

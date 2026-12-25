@@ -42,6 +42,8 @@ pub enum Error {
     Script { path: PathBuf, reason: Declined },
     #[error("{}", lines(.0))]
     Redefined(Vec<Redefinition>),
+    #[error("deferred code did not settle: a pass asked for another and recorded no place")]
+    Unsettled,
     #[error("{}: unsupported characters in output path", .0.display())]
     OutputPath(PathBuf),
     #[error("{}: not UTF-8", .0.display())]
@@ -67,6 +69,18 @@ pub enum Error {
     ZcompileFailed { path: PathBuf, stderr: String },
     #[error("zcompile {}: {status}", .path.display())]
     ZcompileExited { path: PathBuf, status: ExitStatus },
+    #[error(
+        "{}:{line}: zsh cannot parse the bundle {near}: {statement}{}",
+        .path.display(),
+        if *.written { "" } else { "; not written, the bundle there is as it was" }
+    )]
+    BundleUnparsed {
+        path: PathBuf,
+        line: usize,
+        near: String,
+        statement: String,
+        written: bool,
+    },
     #[error("{}: no mtime", .0.display())]
     NoMtime(PathBuf),
     #[error("{}: not built", .0.display())]
@@ -237,6 +251,12 @@ pub enum Undeferred {
     LoopControl,
     #[error("precmd hook")]
     PrecmdHook,
+    #[error("aliases: {0}")]
+    Aliases(Unexpanded),
+    #[error("aliases unknown after code the build cannot read")]
+    Unread,
+    #[error("its status is read")]
+    StatusRead,
     #[error("fpath set with compinit")]
     FpathWithCompinit,
     #[error("$0 reference")]
@@ -247,6 +267,20 @@ pub enum Undeferred {
     CompinitReturn,
     #[error("compinit section shares lines")]
     CompinitSharesLines,
+    #[error("changes {0}")]
+    Changes(String),
+    #[error("runs {0}, which the build keeps no account of")]
+    Unaccounted(String),
+    #[error("reads {0}")]
+    Reads(String),
+    #[error("uses the terminal")]
+    Terminal,
+    #[error("sets the positional parameters")]
+    Positional,
+    #[error("TRAPEXIT")]
+    ExitTrap,
+    #[error("warn_create_global may be set")]
+    WarnsOfGlobals,
     #[error("{kind} {name} changed later")]
     ChangedLater { kind: &'static str, name: String },
     #[error("{kind} names set at runtime, {kind} {name} changed later")]
@@ -279,6 +313,8 @@ pub enum Unknowable {
     Parameter(String),
     #[error("function not read")]
     FunctionNotRead,
+    #[error("may be a function since {0}")]
+    MayBeFunction(String),
     #[error("text does not parse")]
     Unparsed,
     #[error("file unreadable")]
@@ -291,6 +327,8 @@ pub enum Unknowable {
     Output,
     #[error("read otherwise with rc_quotes")]
     RcQuotes,
+    #[error("text zsh reads otherwise")]
+    ReadOtherwise,
     #[error("runs code at points it does not know")]
     Fires,
     #[error("runs code in an expansion")]
@@ -317,6 +355,14 @@ pub enum Declined {
     SubshellReturn,
     #[error("top-level return not rewritable")]
     TopLevelReturn,
+    #[error("a command or eval the build cannot read may return")]
+    MayReturn,
+    #[error("asks how it is being run")]
+    AsksHowRun,
+    #[error("a word with an open ( that zsh reads on past its line")]
+    ReadsOn,
+    #[error("a reserved word before () that the build reads as a function's name")]
+    ReservedName,
     #[error("prompt file reference not rewritable")]
     PromptReference,
     #[error("$0 reference with no source file")]
@@ -402,10 +448,27 @@ pub enum Diagnostic {
     },
     FoldFailed(String),
     CachedEvalUnparsed(Vec<String>),
+    LocaleOrders(String),
+    CachedEvalUnheld {
+        command: Vec<String>,
+        reason: &'static str,
+    },
     DeferUnrecognized(u64),
+    DumpChecksKept {
+        place: Option<PathBuf>,
+        fingerprint: u64,
+    },
     NotDeferred {
         place: PathBuf,
         reason: Undeferred,
+    },
+    RunsDeferred {
+        place: String,
+    },
+    DeferredFrom {
+        place: PathBuf,
+        reason: Undeferred,
+        line: usize,
     },
     AliasNotExpanded {
         place: String,
@@ -447,12 +510,48 @@ impl fmt::Display for Diagnostic {
                 "cached_eval {}: output does not parse",
                 command.join(" ")
             ),
+            Self::LocaleOrders(pattern) => write!(
+                formatter,
+                "{pattern}: the order of these files is the locale's; left to zsh unless \
+                 LANG, LC_ALL, LC_COLLATE and LC_CTYPE are in ambient"
+            ),
+            Self::CachedEvalUnheld { command, reason } => {
+                write!(
+                    formatter,
+                    "cached_eval {}: {reason}; left to run",
+                    command.join(" ")
+                )
+            }
             Self::DeferUnrecognized(fingerprint) => write!(
                 formatter,
                 "defer: unrecognized definition {fingerprint:#018x}; [defer] code runs in place"
             ),
+            Self::DumpChecksKept { place, fingerprint } => {
+                let place = place.as_deref().map_or_else(
+                    || "generated code".to_string(),
+                    |path| path.display().to_string(),
+                );
+                write!(
+                    formatter,
+                    "{place}: oh-my-zsh completion section: unrecognized definition {fingerprint:#018x}; the dump is read for its metadata at every start"
+                )
+            }
             Self::NotDeferred { place, reason } => {
                 write!(formatter, "{}: {reason}; not deferred", place.display())
+            }
+            Self::RunsDeferred { place } => {
+                write!(
+                    formatter,
+                    "{place}: runs what is deferred before it when reached"
+                )
+            }
+            Self::DeferredFrom {
+                place,
+                reason,
+                line,
+            } => {
+                let place = place.display();
+                write!(formatter, "{place}: {reason}; deferred from line {line}")
             }
             Self::AliasNotExpanded {
                 place,
@@ -543,6 +642,17 @@ impl Diagnostics {
             _ => None,
         });
         unknown.skip(from).collect()
+    }
+
+    /// Drops the notes of lost knowledge after the first `kept`: those of a
+    /// walk whose end state the build then replaced with one it knows.
+    pub(crate) fn forget_unknown_after(&mut self, kept: usize) {
+        let mut seen = 0;
+        self.warnings.retain(|warning| {
+            let unknown = matches!(warning, Diagnostic::UnknownAfter { .. });
+            seen += usize::from(unknown);
+            !unknown || seen <= kept
+        });
     }
 
     pub(crate) fn unknown_after(&self) -> usize {

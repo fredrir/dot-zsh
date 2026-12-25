@@ -46,7 +46,9 @@ impl Plan {
         let path = environment.path();
         let mut system_ambient = zdotdir;
         system_ambient.extend(environment.ambient(&config.system.ambient));
-        let mut cache = Cache::load(layout.output.join(cache::FILE));
+        let mut cache = layout
+            .cache
+            .unwrap_or_else(|| Cache::load(layout.output.join(cache::FILE)));
         let inherited = environment.inherited();
         let search = State::new(BTreeMap::new(), host.clone(), path.clone());
         let zsh = probe::shell(environment.shell(), &search)
