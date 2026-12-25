@@ -1239,6 +1239,40 @@ fn code_after_a_file_or_function_that_may_return_early_starts_from_either_place(
     assert_eq!(same(root.path(), report), "a\n");
 }
 
+const MAY_BE_FUNCTIONS: &[&str] = &[
+    "[[ -n $UNKNOWN ]] && pick() { dir=$HOME/a }\npick 2>/dev/null\n",
+    "pick() { dir=$HOME/b }\n[[ -n $UNKNOWN ]] && pick() { dir=$HOME/a }\npick\n",
+    "pick() { dir=$HOME/a }\n[[ -n $UNKNOWN ]] || unfunction pick\npick 2>/dev/null\n",
+    "[[ -n $UNKNOWN ]] && echo() { dir=$HOME/a }\necho -n ''\n",
+    "[[ -n $UNKNOWN ]] && uname() { dir=$HOME/a }\nuname >/dev/null\n",
+    "[[ -n $UNKNOWN ]] && pick() { dir=$HOME/a; return 1; dir=$HOME/b }\npick 2>/dev/null\n",
+    "inner() { dir=$HOME/a }\n[[ -n $UNKNOWN ]] && pick() { inner }\npick 2>/dev/null\n",
+    "[[ -n $UNKNOWN ]] && pick() { dir=$HOME/a }\nouter() { pick 2>/dev/null }\nouter\n",
+];
+
+#[test]
+fn a_call_of_a_function_only_some_paths_define_runs_each_body_it_may_have() {
+    let report = r#"print -r -- "$which ${after-unset}""#;
+    for part in MAY_BE_FUNCTIONS {
+        let root = fixture();
+        later_choice(root.path(), &format!("{part}source $CONF/after.zsh\n"));
+        fs::write(root.path().join("zsh/after.zsh"), "after=1\n").unwrap();
+        let built = build(root.path(), &[]);
+        let unread = built.stderr.contains("function not read");
+        assert!(built.success() && !unread, "{part}: {built:?}");
+        let bundle = bundle_text(root.path());
+        assert!(bundle.contains("\nafter=1\n"), "{part}: {bundle}");
+        assert!(bundle.contains("source $dir/x.zsh"), "{part}: {bundle}");
+        let run = |bundle: bool, unknown: &str| {
+            shell(root.path(), bundle, report, &[("UNKNOWN", unknown)]).stdout
+        };
+        assert_eq!(run(false, ""), "b 1\n", "{part}");
+        assert_eq!(run(false, "set"), "a 1\n", "{part}");
+        assert_eq!(run(true, ""), "b 1\n", "{part}");
+        assert_eq!(run(true, "set"), "a 1\n", "{part}");
+    }
+}
+
 const REFUSED_WORDS: &[&str] = &[
     ": $HOME/nonexistent/*\n",
     "files=($HOME/nonexistent/*.zsh)\n",

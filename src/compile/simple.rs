@@ -8,7 +8,7 @@ use super::{Compiler, Cx, Mode};
 use crate::diag::{Declined, Unknowable};
 use crate::eval::expand::{self, Env, Var};
 use crate::eval::options::{Held, TableRead};
-use crate::eval::state::Attribute;
+use crate::eval::state::{Attribute, State};
 use crate::integrations::compinit;
 use crate::syntax::known::Known;
 use crate::syntax::{script, walk};
@@ -67,6 +67,9 @@ impl Compiler {
         };
         let name =
             expand::arg(first, &self.progress.state).unwrap_or_else(|| first.text().to_string());
+        if let Some(ends) = self.either(simple, &name, cx) {
+            return (None, ends);
+        }
         let rewrite = rewrite && simple.assigns.is_empty() && simple.redirects.is_empty();
         let args = &invoked[1..];
         let aliases_applied = invoked.len() == simple.words.len() && self.alias_call(&name, args);
@@ -140,6 +143,36 @@ impl Compiler {
                 (None, walk::ends_shell(simple))
             }
         }
+    }
+
+    // A name the paths that lead here do not agree on: a function on some of
+    // them, or one of several. The command runs once for each body the name
+    // may have and once for the name with no function, and the paths join
+    // behind it. Tells whether every one of them ended the code around it.
+    fn either(&mut self, simple: &Simple, name: &str, cx: &Cx) -> Option<bool> {
+        let perhaps = self.progress.state.perhaps(name)?.clone();
+        let before = self.progress.state.clone();
+        let absent = perhaps.absent.then_some(None);
+        let mut after: Option<State> = None;
+        let mut ends = true;
+        for case in perhaps.bodies.into_iter().map(Some).chain(absent) {
+            self.progress.state = before.clone();
+            match case {
+                Some(body) => self.progress.state.define_function(name, body),
+                None => self.progress.state.remove_function(name),
+            }
+            let (_, ended) = self.run(simple, false, cx);
+            ends &= ended;
+            match &mut after {
+                _ if ended => {}
+                Some(joined) => joined.merge(&self.progress.state),
+                None => after = Some(self.progress.state.clone()),
+            }
+        }
+        if let Some(after) = after {
+            self.progress.state = after;
+        }
+        Some(ends)
     }
 
     pub(super) fn checked_compinit(

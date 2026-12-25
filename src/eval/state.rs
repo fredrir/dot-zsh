@@ -115,6 +115,38 @@ impl PartialEq for Function {
 
 impl Eq for Function {}
 
+// more bodies than this for one name are not worth following one by one
+const BODIES: usize = 4;
+
+/// What a name is where the paths that reach a place do not agree on it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Perhaps {
+    /// The bodies the function may have, each one the build has read.
+    pub bodies: Vec<Function>,
+    /// Whether it may be a function the build has not read.
+    pub unread: bool,
+    /// Whether it may be no function at all.
+    pub absent: bool,
+}
+
+impl Perhaps {
+    fn join(mut self, other: Perhaps) -> Perhaps {
+        for body in other.bodies {
+            if !self.bodies.contains(&body) {
+                self.bodies.push(body);
+            }
+        }
+        self.unread |= other.unread || self.bodies.len() > BODIES;
+        self.absent |= other.absent;
+        if self.unread {
+            self.bodies.clear();
+        }
+        self.bodies
+            .sort_by(|a, b| (a.fingerprint, &a.file).cmp(&(b.fingerprint, &b.file)));
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Attribute {
     Unique,
@@ -251,8 +283,8 @@ pub(crate) struct State {
     path: Option<Search>,
     pub functions: Shared<BTreeMap<String, Function>>,
     opaque: Names,
-    // names that are functions on one path and not on another
-    perhaps: Shared<BTreeSet<String>>,
+    // names the paths do not agree on: a function on one and none on another, or one of several bodies
+    perhaps: Shared<BTreeMap<String, Perhaps>>,
     // the statement after which any name may be a function
     any_function_since: Option<String>,
     // the names that are aliases on every path; `alias_table` has the rest
@@ -496,29 +528,56 @@ impl State {
 
     pub(crate) fn define_function(&mut self, name: &str, function: Function) {
         self.opaque.remove(name);
-        forget_name(&mut self.perhaps, name);
+        forget_key(&mut self.perhaps, name);
         self.functions.insert(name.to_string(), function);
     }
 
     pub(crate) fn define_opaque(&mut self, name: &str) {
         forget_key(&mut self.functions, name);
-        forget_name(&mut self.perhaps, name);
+        forget_key(&mut self.perhaps, name);
         self.opaque.insert(name.to_string());
     }
 
     pub(crate) fn remove_function(&mut self, name: &str) {
         forget_key(&mut self.functions, name);
-        forget_name(&mut self.perhaps, name);
+        forget_key(&mut self.perhaps, name);
         self.opaque.remove(name);
     }
 
-    // a function on one path only: neither known to be one nor known not to be
-    fn define_perhaps(&mut self, name: &str) {
-        forget_key(&mut self.functions, name);
-        self.opaque.remove(name);
-        if !self.perhaps.contains(name) {
-            self.perhaps.insert(name.to_string());
+    // what the paths that joined here made of the name between them
+    fn define_perhaps(&mut self, name: &str, perhaps: Perhaps) {
+        match (perhaps.bodies.as_slice(), perhaps.unread, perhaps.absent) {
+            ([body], false, false) => self.define_function(name, body.clone()),
+            ([], false, true) => self.remove_function(name),
+            (_, true, false) => self.define_opaque(name),
+            _ => {
+                forget_key(&mut self.functions, name);
+                self.opaque.remove(name);
+                put(&mut self.perhaps, name, perhaps);
+            }
         }
+    }
+
+    // every case of the name on the paths that reach this place
+    fn cases(&self, name: &str) -> Perhaps {
+        let one = |bodies, unread, absent| Perhaps {
+            bodies,
+            unread,
+            absent,
+        };
+        match (self.functions.get(name), self.perhaps.get(name)) {
+            (Some(function), _) => one(vec![function.clone()], false, false),
+            (None, _) if self.opaque.contains(name) => one(Vec::new(), true, false),
+            (None, Some(perhaps)) => perhaps.clone(),
+            (None, None) => one(Vec::new(), false, true),
+        }
+    }
+
+    /// The cases of a name the paths do not agree on, when the build has
+    /// read the body of each: a call of it runs one of them, or what the
+    /// name is with no function.
+    pub(crate) fn perhaps(&self, name: &str) -> Option<&Perhaps> {
+        self.perhaps.get(name).filter(|perhaps| !perhaps.unread)
     }
 
     pub(crate) fn forget_functions(&mut self) {
@@ -530,10 +589,14 @@ impl State {
         self.opaque.any = true;
     }
 
-    /// Whether `name` is a function the build has not read. With `read`,
-    /// only when it is one on every path; without, also when it may be one.
+    /// Whether `name` is a function the build has not read as one body.
+    /// With `read`, only when it is a function on every path; without, also
+    /// when it may be one.
     pub(crate) fn opaque(&self, name: &str, read: bool) -> bool {
-        self.opaque.contains(name) || (!read && (self.opaque.any || self.perhaps.contains(name)))
+        let perhaps = self.perhaps.get(name);
+        self.opaque.contains(name)
+            || perhaps.is_some_and(|perhaps| !perhaps.absent)
+            || (!read && (self.opaque.any || perhaps.is_some()))
     }
 
     pub(crate) fn any_function(&self) -> bool {
@@ -869,25 +932,19 @@ impl State {
         }
     }
 
-    // a function both paths define alike stays; one they define otherwise is
-    // a function the build has not read; one a path lacks may be one
+    // a function both paths define alike stays; one they define otherwise,
+    // or one a path lacks, is every case either path has of it
     fn merge_functions(&mut self, other: &State) {
         let same = self.functions.same(&other.functions)
             && self.opaque.names.same(&other.opaque.names)
             && self.perhaps.same(&other.perhaps);
         if !same {
             for name in self.unlike_functions(other) {
-                match self.is_function(&name) && other.is_function(&name) {
-                    true => self.define_opaque(&name),
-                    false => self.define_perhaps(&name),
-                }
+                let cases = self.cases(&name).join(other.cases(&name));
+                self.define_perhaps(&name, cases);
             }
         }
         self.opaque.any |= other.opaque.any;
-    }
-
-    fn is_function(&self, name: &str) -> bool {
-        self.functions.contains_key(name) || self.opaque.contains(name)
     }
 
     // the names the two states do not hold as one function read alike, or
@@ -908,8 +965,11 @@ impl State {
             let may_be = mine
                 .perhaps
                 .iter()
-                .filter(|name| !theirs.perhaps.contains(*name));
-            unread.chain(may_be).cloned().collect()
+                .filter(|(name, perhaps)| theirs.perhaps.get(*name) != Some(*perhaps));
+            unread
+                .chain(may_be.map(|(name, _)| name))
+                .cloned()
+                .collect()
         };
         let mut names = match self.functions.same(&other.functions) {
             true => Vec::new(),

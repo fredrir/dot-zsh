@@ -260,26 +260,53 @@ fn merged_one_by_one(mine: &State, other: &State) -> State {
 }
 
 fn join_functions(state: &mut State, mine: &State, other: &State) {
-    let is_one = |state: &State, name: &String| {
-        state.functions.contains_key(name) || state.opaque.names.contains(name)
-    };
     let named = |state: &State| -> Vec<String> {
         let read = state.functions.keys().cloned();
-        let rest = state.opaque.names.iter().chain(state.perhaps.iter());
+        let rest = state.opaque.names.iter().chain(state.perhaps.keys());
         read.chain(rest.cloned()).collect()
     };
+    // the bodies the name may have, whether one is unread, whether it may be no function
+    let cases = |state: &State, name: &String| -> (Vec<Function>, bool, bool) {
+        if let Some(function) = state.functions.get(name) {
+            return (vec![function.clone()], false, false);
+        }
+        if state.opaque.names.contains(name) {
+            return (Vec::new(), true, false);
+        }
+        match state.perhaps.get(name) {
+            Some(perhaps) => (perhaps.bodies.clone(), perhaps.unread, perhaps.absent),
+            None => (Vec::new(), false, true),
+        }
+    };
     for name in named(mine).into_iter().chain(named(other)) {
-        let read = mine.functions.get(&name);
-        match (is_one(mine, &name), is_one(other, &name)) {
-            (true, true) if read.is_some() && read == other.functions.get(&name) => {}
-            (true, true) => {
-                state.functions.remove(&name);
+        let (mut bodies, unread, absent) = cases(mine, &name);
+        let (theirs, their_unread, their_absent) = cases(other, &name);
+        bodies.extend(theirs);
+        bodies.sort_by(|a, b| (a.fingerprint, &a.file).cmp(&(b.fingerprint, &b.file)));
+        bodies.dedup();
+        let unread = unread || their_unread || bodies.len() > 4;
+        let absent = absent || their_absent;
+        if unread {
+            bodies.clear();
+        }
+        state.functions.remove(&name);
+        state.opaque.names.remove(&name);
+        state.perhaps.remove(&name);
+        match (bodies.as_slice(), unread, absent) {
+            ([body], false, false) => {
+                state.functions.insert(name, body.clone());
+            }
+            ([], false, true) => {}
+            (_, true, false) => {
                 state.opaque.names.insert(name);
             }
             _ => {
-                state.functions.remove(&name);
-                state.opaque.names.remove(&name);
-                state.perhaps.insert(name);
+                let perhaps = Perhaps {
+                    bodies,
+                    unread,
+                    absent,
+                };
+                state.perhaps.insert(name, perhaps);
             }
         }
     }
@@ -516,6 +543,62 @@ fn a_function_one_path_defines_or_removes_may_be_one_where_the_paths_join() {
         assert!(!joined.opaque("removed", false));
         assert!(joined.opaque("loaded", true));
     }
+}
+
+#[test]
+fn a_function_the_paths_do_not_agree_on_keeps_every_body_the_build_read() {
+    let mut base = state();
+    base.define_function("kept", defined("/one"));
+    base.define_function("removed", defined("/one"));
+    let mut one = base.clone();
+    one.define_function("added", defined("/one"));
+    one.define_function("kept", defined("/two"));
+    one.define_opaque("autoloaded");
+    one.remove_function("removed");
+
+    for (mut joined, other) in [(one.clone(), base.clone()), (base.clone(), one.clone())] {
+        joined.merge(&other);
+        for name in ["added", "removed"] {
+            let perhaps = joined.perhaps(name).unwrap();
+            assert_eq!(perhaps.bodies, [defined("/one")], "{name}");
+            assert!(perhaps.absent && !perhaps.unread, "{name}");
+        }
+        let kept = joined.perhaps("kept").unwrap();
+        assert_eq!(kept.bodies, [defined("/one"), defined("/two")]);
+        assert!(!kept.absent && !kept.unread);
+        assert!(joined.perhaps("autoloaded").is_none() && joined.opaque("autoloaded", false));
+        assert!(joined.perhaps("never").is_none() && !joined.opaque("never", false));
+
+        let mut again = joined.clone();
+        again.merge(&one);
+        assert_eq!(again, joined);
+        let mut third = joined.clone();
+        third.define_function("kept", defined("/three"));
+        third.remove_function("added");
+        third.merge(&joined);
+        assert_eq!(third.perhaps("kept").unwrap().bodies.len(), 3);
+        assert_eq!(third.perhaps("added"), joined.perhaps("added"));
+        third.define_opaque("kept");
+        third.merge(&joined);
+        assert!(third.perhaps("kept").is_none() && third.opaque("kept", true));
+    }
+}
+
+#[test]
+fn more_bodies_than_the_build_follows_make_a_function_it_has_not_read() {
+    let body = |file: &str| defined(file);
+    let mut joined = state();
+    joined.define_function("f", body("/0"));
+    for file in ["/1", "/2", "/3"] {
+        let mut other = state();
+        other.define_function("f", body(file));
+        joined.merge(&other);
+    }
+    assert_eq!(joined.perhaps("f").unwrap().bodies.len(), 4);
+    let mut other = state();
+    other.define_function("f", body("/4"));
+    joined.merge(&other);
+    assert!(joined.perhaps("f").is_none() && joined.opaque("f", true));
 }
 
 #[test]
