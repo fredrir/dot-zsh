@@ -364,6 +364,9 @@ impl Compiler {
         if walk::command_word(lists, &expand::reads_on) {
             return Some(Declined::ReadsOn);
         }
+        if walk::defines_reserved_word(lists) {
+            return Some(Declined::ReservedName);
+        }
         let file = cx.mode != Mode::Root && !whole;
         (file && asks_how_run(lists)).then_some(Declined::AsksHowRun)
     }

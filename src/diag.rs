@@ -329,6 +329,8 @@ pub enum Declined {
     AsksHowRun,
     #[error("a word with an open ( that zsh reads on past its line")]
     ReadsOn,
+    #[error("a reserved word before () that the build reads as a function's name")]
+    ReservedName,
     #[error("prompt file reference not rewritable")]
     PromptReference,
     #[error("$0 reference with no source file")]

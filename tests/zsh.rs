@@ -2868,6 +2868,10 @@ fn a_file_that_asks_for_its_frames_or_line_stays_a_source() {
             "print -r -- $line $where",
         ),
         ("print x*(\nafter=1\n", "print -r -- ${after-unset}"),
+        (
+            "if false; then seen=then; else () { seen=anon }; seen+=after; fi\n",
+            "print -r -- $seen",
+        ),
     ] {
         let root = fixture();
         let part = root.path().join("zsh/parts/50-asks.zsh");

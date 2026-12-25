@@ -145,53 +145,104 @@ pub(crate) fn parts(simple: &Simple) -> Vec<&Word> {
 /// too; not those inside a command or process substitution.
 pub(crate) fn simples(lists: &[List]) -> Vec<&Simple> {
     let mut out = Vec::new();
-    gather_simples(lists, &mut out);
+    for command in every_command(lists) {
+        if let Command::Simple(simple) = command {
+            out.push(simple);
+        }
+    }
     out
 }
 
-fn gather_simples<'a>(lists: &'a [List], out: &mut Vec<&'a Simple>) {
+/// Whether the text defines a function under a word zsh reserves, as
+/// `else () { ... }` would. zsh reads no such definition: there the word is
+/// the reserved one and the function has no name.
+pub(crate) fn defines_reserved_word(lists: &[List]) -> bool {
+    const RESERVED: &[&str] = &[
+        "then",
+        "else",
+        "elif",
+        "fi",
+        "do",
+        "done",
+        "esac",
+        "end",
+        "if",
+        "while",
+        "until",
+        "for",
+        "foreach",
+        "case",
+        "select",
+        "repeat",
+        "time",
+        "coproc",
+        "nocorrect",
+        "function",
+        "{",
+        "}",
+        "!",
+        "[[",
+    ];
+    every_command(lists)
+        .into_iter()
+        .any(|command| match command {
+            Command::Function(node) => {
+                let mut names = node.names.iter();
+                names.any(|name| RESERVED.contains(&name.text()))
+            }
+            _ => false,
+        })
+}
+
+fn every_command(lists: &[List]) -> Vec<&Command> {
+    let mut out = Vec::new();
+    gather(lists, &mut out);
+    out
+}
+
+fn gather<'a>(lists: &'a [List], out: &mut Vec<&'a Command>) {
     for pipe in lists.iter().flat_map(pipes) {
-        command_simples(&pipe.command, out);
+        gather_command(&pipe.command, out);
     }
 }
 
-fn command_simples<'a>(cmd: &'a Command, out: &mut Vec<&'a Simple>) {
+fn gather_command<'a>(cmd: &'a Command, out: &mut Vec<&'a Command>) {
+    out.push(cmd);
     match cmd {
-        Command::Simple(simple) => out.push(simple),
-        Command::Subshell(body) | Command::Group(body) => gather_simples(&body.lists, out),
-        Command::For(node) => gather_simples(&node.body.lists, out),
-        Command::Repeat(node) => gather_simples(&node.body.lists, out),
-        Command::Function(node) => gather_simples(&node.body.lists, out),
+        Command::Subshell(body) | Command::Group(body) => gather(&body.lists, out),
+        Command::For(node) => gather(&node.body.lists, out),
+        Command::Repeat(node) => gather(&node.body.lists, out),
+        Command::Function(node) => gather(&node.body.lists, out),
         Command::While(node) => {
-            gather_simples(&node.cond.lists, out);
-            gather_simples(&node.body.lists, out);
+            gather(&node.cond.lists, out);
+            gather(&node.body.lists, out);
         }
         Command::If(node) => {
-            gather_simples(&node.cond.lists, out);
-            gather_simples(&node.then.lists, out);
+            gather(&node.cond.lists, out);
+            gather(&node.then.lists, out);
             for (cond, body) in &node.elif {
-                gather_simples(&cond.lists, out);
-                gather_simples(&body.lists, out);
+                gather(&cond.lists, out);
+                gather(&body.lists, out);
             }
             if let Some(body) = &node.else_ {
-                gather_simples(&body.lists, out);
+                gather(&body.lists, out);
             }
         }
         Command::Case(node) => node
             .arms
             .iter()
-            .for_each(|arm| gather_simples(&arm.body.lists, out)),
+            .for_each(|arm| gather(&arm.body.lists, out)),
         Command::Try(node) => {
-            gather_simples(&node.body.lists, out);
-            gather_simples(&node.always.lists, out);
+            gather(&node.body.lists, out);
+            gather(&node.always.lists, out);
         }
-        Command::Redirected(inner, _) => command_simples(inner, out),
+        Command::Redirected(inner, _) => gather_command(inner, out),
         Command::Time(Some(timed)) => {
             for pipe in sublist_pipes(timed) {
-                command_simples(&pipe.command, out);
+                gather_command(&pipe.command, out);
             }
         }
-        Command::Time(None) | Command::Cond(_) | Command::Arith(_) => {}
+        Command::Simple(_) | Command::Time(None) | Command::Cond(_) | Command::Arith(_) => {}
     }
 }
 

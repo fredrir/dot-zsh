@@ -394,9 +394,7 @@ fn binds_looser(expr: &str) -> bool {
             && match byte {
                 b',' | b'?' | b':' => true,
                 b'^' => after == Some(&b'^'),
-                b'=' => {
-                    !matches!(before, Some(b'=' | b'!' | b'<' | b'>')) && after != Some(&b'=')
-                }
+                b'=' => !matches!(before, Some(b'=' | b'!' | b'<' | b'>')) && after != Some(&b'='),
                 _ => false,
             }
     })
