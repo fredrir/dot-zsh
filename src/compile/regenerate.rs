@@ -1,7 +1,9 @@
 //! oh-my-zsh plugins that rewrite a completion file in the background on each
 //! start, `$ZSH_CACHE_DIR/completions/_NAME`: the build runs that job once
 //! against a scratch cache and writes the file, and the bundle runs the job
-//! only when the file is missing.
+//! only when the file is missing. Where the build may (`exec::ahead`), the job
+//! runs beside the compile, which goes on as if the file were written and
+//! waits for it when the pass is done.
 
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -14,7 +16,7 @@ use crate::syntax::List;
 use super::{Compiler, Cx};
 use crate::diag::{Action, Declined, Error, IoContext, Result};
 use crate::eval::expand::{Env, Var};
-use crate::exec::cache::{Key, Outcome};
+use crate::exec::cache::{Cache, Key, Outcome, Unkept};
 use crate::exec::env::Vars;
 use crate::exec::observe;
 use crate::syntax::quote;
@@ -30,6 +32,26 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) struct Generated {
     pub path: PathBuf,
     pub text: String,
+    running: Option<Key>,
+}
+
+enum Job {
+    Ended(Outcome),
+    Running(Key),
+}
+
+#[derive(Clone)]
+struct Sandboxed {
+    zsh: PathBuf,
+    code: String,
+    name: String,
+    env: Vars,
+}
+
+impl Sandboxed {
+    fn run(&self) -> Result<Outcome> {
+        run(&self.zsh, &self.code, &self.name, &self.env)
+    }
 }
 
 impl Compiler {
@@ -73,33 +95,51 @@ impl Compiler {
         let file = PathBuf::from(cache)
             .join("completions")
             .join(format!("_{name}"));
-        let outcome = match self.sticky.regenerated.get(&file) {
-            Some(text) => Ok(text.clone()),
+        let job = match self.sticky.regenerated.get(&file) {
+            Some(text) => Job::Ended(Ok(text.clone())),
             None => {
-                let key = Key::new(&identity, &program, &env);
-                self.folder
-                    .cache
-                    .get_or_run(key, || run(zsh, &code, &name, &env))
-                    .unwrap_or_else(|error| Err(error.to_string()))
+                let key = Key::new(&identity, &program, &env)
+                    .ok_or_else(|| Unkept::new(&identity, &program, &env, true));
+                let (zsh, name) = (zsh.to_path_buf(), name.clone());
+                let job = Sandboxed {
+                    zsh,
+                    code,
+                    name,
+                    env,
+                };
+                started(&mut self.folder.cache, key, &job)
             }
         };
-        match outcome {
-            Ok(generated) => {
-                self.progress.generated.push(Generated {
-                    path: file,
-                    text: generated,
-                });
-                self.progress.folded += 1;
-                Some(format!("[[ -f {TARGET}{name}\" ]] || {{\n{text}}}\n"))
-            }
-            Err(failure) => {
+        let (generated, running) = match job {
+            Job::Ended(Ok(generated)) => (generated, None),
+            Job::Running(key) => (String::new(), Some(key)),
+            Job::Ended(Err(failure)) => {
                 self.left_to_runtime(Some(origin), Declined::CompletionJob { name, failure });
-                None
+                return None;
+            }
+        };
+        self.progress.generated.push(Generated {
+            path: file,
+            text: generated,
+            running,
+        });
+        self.progress.folded += 1;
+        Some(format!("[[ -f {TARGET}{name}\" ]] || {{\n{text}}}\n"))
+    }
+
+    // the text each job running beside the pass wrote, once it has ended
+    fn wait_for_jobs(&mut self) {
+        self.folder.cache.join();
+        for generated in &mut self.progress.generated {
+            let key = generated.running.take();
+            if let Some(text) = key.and_then(|key| self.folder.cache.wrote(&key)) {
+                generated.text.clone_from(text);
             }
         }
     }
 
     pub(super) fn overlay_regenerated(&mut self) -> bool {
+        self.wait_for_jobs();
         let mut changed = false;
         for generated in &self.progress.generated {
             let read = || observe::read_to_string(&generated.path).ok();
@@ -115,6 +155,20 @@ impl Compiler {
         }
         changed
     }
+}
+
+fn started(cache: &mut Cache, key: Result<Key, Unkept>, job: &Sandboxed) -> Job {
+    let ended = match key {
+        Ok(key) => {
+            let beside = job.clone();
+            if cache.start(&key, move || beside.run().ok()) {
+                return Job::Running(key);
+            }
+            cache.get_or_run(Some(key), || job.run())
+        }
+        Err(unkept) => cache.run_unkept(unkept, || job.run()),
+    };
+    Job::Ended(ended.unwrap_or_else(|error| Err(error.to_string())))
 }
 
 fn target(text: &str) -> Option<String> {

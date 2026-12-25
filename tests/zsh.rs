@@ -1808,6 +1808,118 @@ fn a_completion_file_the_build_rewrites_is_compiled_with_its_new_text() {
     assert_eq!(bundle.stdout, sources.stdout);
 }
 
+fn completions_job(name: &str, others: [&str; 2], text: &str) -> String {
+    let seen = format!(
+        "[[ -e $HOME/started.{} && -e $HOME/started.{} ]]",
+        others[0], others[1]
+    );
+    format!(
+        "() {{\n  : >| \"$HOME/started.{name}\"\n  print -r -- {name} >> \"$HOME/jobs.log\"\n  \
+         repeat 30; do {seen} && break; sleep 0.1; done\n  \
+         {seen} || print -r -- alone >> \"$HOME/jobs.log\"\n  \
+         print -rn -- {text} >| \"$ZSH_CACHE_DIR/completions/_{name}\"\n}} &|\n"
+    )
+}
+
+fn job_lines(root: &Path) -> Vec<String> {
+    let mut lines: Vec<String> = fs::read_to_string(root.join("jobs.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    lines.sort();
+    lines
+}
+
+#[test]
+fn completion_jobs_run_beside_one_another_and_each_file_is_written() {
+    let root = fixture();
+    let jobs = [
+        completions_job("env", ["tr", "printf"], "'#compdef env\n'"),
+        completions_job("tr", ["env", "printf"], "'#compdef tr\n'"),
+        completions_job("printf", ["env", "tr"], "'#compdef printf\n'"),
+    ];
+    fs::write(
+        root.path().join("zsh/parts/50-jobs.zsh"),
+        format!("ZSH_CACHE_DIR=\"$HOME/cache\"\n{}", jobs.concat()),
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    for name in ["env", "tr", "printf"] {
+        let file = root
+            .path()
+            .join("cache/completions")
+            .join(format!("_{name}"));
+        assert_eq!(
+            fs::read_to_string(file).unwrap(),
+            format!("#compdef {name}\n")
+        );
+    }
+    assert_eq!(job_lines(root.path()), ["env", "printf", "tr"]);
+    let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert_eq!(
+        bundle
+            .matches("]] || {\n() {\n  : >| \"$HOME/started.")
+            .count(),
+        3,
+        "{bundle}"
+    );
+    let again = build(root.path(), &[]);
+    assert!(again.stdout.contains("  current  "), "{again:?}");
+    assert_eq!(job_lines(root.path()), ["env", "printf", "tr"]);
+}
+
+#[test]
+fn a_completion_job_that_writes_nothing_is_run_again_alone_and_left_to_runtime() {
+    let root = fixture();
+    let jobs = [
+        completions_job("env", ["tr", "false"], "'#compdef env\n'"),
+        completions_job("false", ["env", "tr"], "''"),
+        completions_job("tr", ["env", "false"], "'#compdef tr\n'"),
+    ];
+    executable(&root.path().join("bin/gen"), GEN);
+    let unkept = "() {\n  gen completion >| \"$ZSH_CACHE_DIR/completions/_gen\"\n} &|\n";
+    let part = root.path().join("zsh/parts/50-jobs.zsh");
+    fs::write(
+        &part,
+        format!("ZSH_CACHE_DIR=\"$HOME/cache\"\n{unkept}{}", jobs.concat()),
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    assert_eq!(
+        built.stderr,
+        format!(
+            "dot-zsh: {}: _false: job wrote no file; left to runtime\n",
+            part.display()
+        )
+    );
+    let written = |name: &str| root.path().join("cache/completions").join(name).exists();
+    assert!(written("_env") && written("_tr") && !written("_false"));
+    assert!(written("_gen"));
+    assert_eq!(job_lines(root.path()), ["env", "false", "false", "tr"]);
+    let commands = fs::read_to_string(root.path().join("build.log")).unwrap();
+    assert_eq!(commands, "probe\ntool\ngen\n");
+    let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+    assert_eq!(
+        bundle
+            .matches("]] || {\n() {\n  : >| \"$HOME/started.")
+            .count(),
+        2,
+        "{bundle}"
+    );
+    assert!(
+        bundle.contains("\n() {\n  : >| \"$HOME/started.false\""),
+        "{bundle}"
+    );
+
+    let again = build(root.path(), &[]);
+    assert!(again.stdout.contains("  current  "), "{again:?}");
+    assert_eq!(again.stderr, built.stderr);
+    assert_eq!(job_lines(root.path()).len(), 4);
+}
+
 #[test]
 fn an_env_file_that_sources_itself_is_compiled_once() {
     let root = fixture();
