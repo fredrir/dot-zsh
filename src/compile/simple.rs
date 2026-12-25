@@ -581,13 +581,20 @@ impl Compiler {
                 self.progress.state.forget(base);
                 continue;
             }
+            let searched = match value {
+                Some(Var::Unknown) => self.searched_operand(name, operand),
+                _ => None,
+            };
             match value {
                 Some(value) => {
                     self.record_assign(name, local);
                     if local {
                         self.progress.state.declare_local(name);
                     }
-                    self.progress.state.set(name, value);
+                    match searched {
+                        Some(search) => self.progress.state.set_search(name, search),
+                        None => self.progress.state.set(name, value),
+                    }
                 }
                 None if local => {
                     self.progress.state.declare_local(name);
@@ -721,6 +728,10 @@ impl Compiler {
             (Some(value), false) => value,
             (Some(value), true) => append(self.progress.state.var(name), value),
         };
+        let searched = match next {
+            Var::Unknown => self.searched(name, &assign.value, assign.append),
+            _ => None,
+        };
         if local {
             self.progress.state.declare_local(name);
         }
@@ -731,7 +742,10 @@ impl Compiler {
                 self.define_text(function, text);
             }
             _ if !name.contains('[') => {
-                self.progress.state.set(name, next);
+                match searched {
+                    Some(search) => self.progress.state.set_search(name, search),
+                    None => self.progress.state.set(name, next),
+                }
                 if let Some(shape) = shape {
                     self.progress.state.set_shape(name, shape);
                 }
@@ -773,7 +787,7 @@ fn reserved(simple: &Simple) -> bool {
         .is_some_and(Known::declares)
 }
 
-fn append(current: Var, value: Var) -> Var {
+pub(super) fn append(current: Var, value: Var) -> Var {
     match (current, value) {
         (Var::Unknown, _) | (_, Var::Unknown | Var::Unset) => Var::Unknown,
         (Var::Unset, value) => value,

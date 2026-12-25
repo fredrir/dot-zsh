@@ -59,11 +59,13 @@ impl Compiler {
         let read = Read::parse(&text[range.clone()], &text[range.end..])?;
         let state = &self.progress.state;
         let unset_reads = state.options.get(Opt::Unset) == Some(true);
-        let value = match (&read.form, state.listed(read.name)?) {
-            (Form::Count, found) => u8::from(found.is_some()).to_string(),
-            (_, Some(path)) => Some(path).filter(|path| quote::is_plain_path(path))?,
-            (Form::Tested, None) => String::new(),
-            (Form::Whole | Form::Modified, None) => unset_reads.then(String::new)?,
+        let value = match (&read.form, state.lists(read.name)?) {
+            (Form::Count, listed) => u8::from(listed).to_string(),
+            (_, true) => state
+                .listed_ahead(read.name)
+                .filter(|path| quote::is_plain_path(path))?,
+            (Form::Tested, false) => String::new(),
+            (Form::Whole | Form::Modified, false) => unset_reads.then(String::new)?,
         };
         let replaced = match read.form {
             Form::Count | Form::Whole => range.clone(),

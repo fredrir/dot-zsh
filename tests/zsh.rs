@@ -2731,7 +2731,7 @@ fn a_cached_command_looked_up_on_an_unknown_path_is_named_with_its_reason() {
     let root = fixture();
     fs::write(
         root.path().join("zsh/parts/35-path.zsh"),
-        "[[ -n $MAYBE ]] && path+=($HOME/other)\n",
+        "[[ -n $MAYBE ]] && path=(${path:#$HOME/bin})\n",
     )
     .unwrap();
     let built = build(root.path(), &[]);
@@ -2769,9 +2769,48 @@ fn a_test_of_where_a_directory_is_on_the_search_path_keeps_the_path_known() {
     let bundle = bundle_text(root.path());
     assert!(!bundle.contains("\ncached_eval "), "{bundle}");
     assert!(bundle.contains("tool_completion() {"), "{bundle}");
+    assert!(bundle.contains(SEARCHED), "{bundle}");
     let report = same(root.path(), r#"print -r -- "$path[1] $(tool_completion)""#);
     let sbin = root.path().join("sbin");
     assert_eq!(report, format!("{} completed\n", sbin.display()));
+
+    fs::create_dir_all(&sbin).unwrap();
+    executable(&sbin.join("tool"), TOOL);
+    let built = build(root.path(), &[]);
+    let place = root.path().join("zsh/parts/40-cached.zsh");
+    assert_eq!(
+        built.stderr,
+        format!(
+            "dot-zsh: {}:1: cached_eval: PATH unknown; nothing known after it\n",
+            place.display()
+        )
+    );
+}
+
+#[test]
+fn the_path_of_a_command_is_written_only_from_a_directory_the_config_put_ahead() {
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/50-reads.zsh"),
+        "ahead=$commands[probe] started=$commands[ls] counted=$+commands[ls]\npath+=($HOME/late)\nlate=$commands[after] early=$commands[probe]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.path().join("late")).unwrap();
+    executable(&root.path().join("late/after"), PROBE);
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let probe = root.path().join("bin/probe");
+    let bundle = bundle_text(root.path());
+    let written = format!(
+        "ahead=${{:-{0}}} started=$commands[ls] counted=${{:-1}}\npath+=($HOME/late)\nlate=$commands[after] early=${{:-{0}}}\n",
+        probe.display()
+    );
+    assert!(bundle.contains(&written), "{bundle}");
+    let report = r#"print -r -- "$ahead $started $late $early""#;
+    for start in ["/bin", "/usr/bin:/bin"] {
+        let run = |bundle| shell(root.path(), bundle, report, &[("PATH", start)]).stdout;
+        assert_eq!(run(true), run(false), "{start}");
+    }
 }
 
 #[test]

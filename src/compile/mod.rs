@@ -23,6 +23,7 @@ mod returns;
 mod rollback;
 mod rules;
 mod scope;
+mod search;
 mod simple;
 mod snapshots;
 mod statements;
