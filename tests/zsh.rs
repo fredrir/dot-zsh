@@ -1776,6 +1776,85 @@ fn a_completion_file_a_job_rewrites_on_each_start_is_written_by_the_build() {
     assert!(file.exists());
 }
 
+const VERSIONED: &str = "() {\n  if ! is-at-least 1.0; then\n    print -r -- '#compdef old' >| \"$ZSH_CACHE_DIR/completions/_gen\"\n  else\n    gen completion >| \"$ZSH_CACHE_DIR/completions/_gen\"\n  fi\n} &|\n";
+
+// what a start prints and what the job it starts leaves, once the job has ended
+fn job_outcome(root: &Path, bundle: bool) -> (String, String, bool) {
+    let _ = fs::remove_file(root.join("run.log"));
+    let ran = shell(root, bundle, "wait", &[]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let file = fs::read_to_string(root.join("cache/completions/_gen")).unwrap_or_default();
+    (ran.stderr, file, log(root).contains("gen"))
+}
+
+#[test]
+fn a_completion_job_is_run_with_what_the_shell_holds_where_it_stands() {
+    let held = "&& ${functions_source[is-at-least]-} == /";
+    let missing = "command not found: is-at-least";
+    for (before, loaded) in [
+        ("", false),
+        ("autoload -Uz is-at-least\n", false),
+        ("autoload -Uz is-at-least\nis-at-least 1.0\n", true),
+    ] {
+        let root = fixture();
+        executable(&root.path().join("bin/gen"), GEN);
+        let part = format!("ZSH_CACHE_DIR=\"$HOME/cache\"\n{before}{VERSIONED}");
+        fs::write(root.path().join("zsh/parts/50-gen.zsh"), part).unwrap();
+        let built = build(root.path(), &[]);
+        assert!(built.success(), "{before}: {built:?}");
+        let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
+        assert!(bundle.contains(held), "{before}: {bundle}");
+        let written = fs::read_to_string(root.path().join("cache/completions/_gen")).unwrap();
+        assert_eq!(written, "#compdef gen\n_gen() { : }\n", "{before}");
+
+        let sources = job_outcome(root.path(), false);
+        assert_eq!(
+            sources.0.contains(missing),
+            before.is_empty(),
+            "{sources:?}"
+        );
+        assert_eq!(sources.2, !before.is_empty(), "{sources:?}");
+        fs::write(root.path().join("cache/completions/_gen"), &written).unwrap();
+        let bundled = job_outcome(root.path(), true);
+        assert_eq!(bundled.0, sources.0, "{before}");
+        assert_eq!(
+            bundled.2,
+            !before.is_empty() && !loaded,
+            "{before}: {bundled:?}"
+        );
+        let expected = if before.is_empty() {
+            "#compdef old\n"
+        } else {
+            written.as_str()
+        };
+        assert_eq!(bundled.1, expected, "{before}");
+        assert_eq!(sources.1, expected, "{before}");
+    }
+}
+
+#[test]
+fn a_completion_job_that_prints_is_left_to_runtime() {
+    let root = fixture();
+    executable(&root.path().join("bin/gen"), GEN);
+    let part = "ZSH_CACHE_DIR=\"$HOME/cache\"\n() {\n  print -u2 warned\n  gen completion >| \"$ZSH_CACHE_DIR/completions/_gen\"\n} &|\n";
+    let file = root.path().join("zsh/parts/50-gen.zsh");
+    fs::write(&file, part).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    assert_eq!(
+        built.stderr,
+        format!(
+            "dot-zsh: {}: _gen: job printed: warned; left to runtime\n",
+            file.display()
+        )
+    );
+    fs::create_dir_all(root.path().join("cache/completions")).unwrap();
+    let sources = job_outcome(root.path(), false);
+    let bundled = job_outcome(root.path(), true);
+    assert_eq!(bundled, sources);
+    assert!(bundled.0.contains("warned") && bundled.2, "{bundled:?}");
+}
+
 #[test]
 fn a_completion_file_the_build_rewrites_is_compiled_with_its_new_text() {
     let root = fixture();

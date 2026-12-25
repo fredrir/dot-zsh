@@ -4,14 +4,22 @@
 //! only when the file is missing. Where the build may (`exec::ahead`), the job
 //! runs beside the compile, which goes on as if the file were written and
 //! waits for it when the pass is done.
+//!
+//! The job's shell has read no startup file. What the job calls that such a
+//! shell lacks, a function zsh ships or a builtin of `zsh/files`, it is
+//! given, and the bundle takes the file for the job only in a shell that
+//! holds the same; a job that prints is left as written, since the sources
+//! would print at every start.
 
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::exec::probe;
 use crate::exec::process::output;
-use crate::syntax::List;
+use crate::syntax::walk;
+use crate::syntax::{Command as Statement, List};
 
 use super::{Compiler, Cx};
 use crate::diag::{Action, Declined, Error, IoContext, Result};
@@ -24,7 +32,47 @@ use crate::syntax::script::{self, Script};
 
 const TARGET: &str = "\"$ZSH_CACHE_DIR/completions/_";
 
-const PRELUDE: &str = "zmodload -F zsh/files b:zf_mv\nautoload -Uz is-at-least\n";
+// builtins a job may call that zsh has only once `zsh/files` gives them
+const FILES: [&str; 9] = [
+    "zf_chgrp", "zf_chmod", "zf_chown", "zf_ln", "zf_mkdir", "zf_mv", "zf_rm", "zf_rmdir",
+    "zf_sync",
+];
+
+/// What a job calls that a zsh which has read no startup file does not have.
+/// The job is run with it, and its file stands in for the job only in a
+/// shell that holds the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Helper {
+    Function { name: String, file: String },
+    Builtin(String),
+}
+
+impl Helper {
+    fn given(&self) -> String {
+        match self {
+            Self::Function { name, .. } => format!("autoload -Uz -- {name}\n"),
+            Self::Builtin(name) => format!("zmodload -F zsh/files b:{name}\n"),
+        }
+    }
+
+    fn names(&self, called: &str) -> bool {
+        match self {
+            Self::Function { name, .. } | Self::Builtin(name) => name == called,
+        }
+    }
+
+    fn held(&self) -> String {
+        match self {
+            Self::Function { name, file } => {
+                format!(
+                    " && ${{functions_source[{name}]-}} == {}",
+                    quote::word(file)
+                )
+            }
+            Self::Builtin(name) => format!(" && ${{builtins[{name}]-}} == defined"),
+        }
+    }
+}
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -84,8 +132,10 @@ impl Compiler {
         let zsh = self
             .inputs
             .zsh()
-            .filter(|_| self.progress.state.exports_known())?;
-        let code = sandbox(origin, &self.progress.state.var("ZSH"), job)?;
+            .filter(|_| self.progress.state.exports_known())?
+            .to_path_buf();
+        let helpers = self.helpers(list, &zsh)?;
+        let code = sandbox(origin, &self.progress.state.var("ZSH"), &helpers, job)?;
         let env = self.folder.inherited.command(&self.progress.state);
         let identity = [
             "completion-file".to_string(),
@@ -100,7 +150,7 @@ impl Compiler {
             None => {
                 let key = Key::new(&identity, &program, &env)
                     .ok_or_else(|| Unkept::new(&identity, &program, &env, true));
-                let (zsh, name) = (zsh.to_path_buf(), name.clone());
+                let name = name.clone();
                 let job = Sandboxed {
                     zsh,
                     code,
@@ -124,7 +174,37 @@ impl Compiler {
             running,
         });
         self.progress.folded += 1;
-        Some(format!("[[ -f {TARGET}{name}\" ]] || {{\n{text}}}\n"))
+        let held: String = helpers.iter().map(Helper::held).collect();
+        Some(format!("[[ -f {TARGET}{name}\"{held} ]] || {{\n{text}}}\n"))
+    }
+
+    // None when the job calls a function of the config, which the job's shell cannot be given
+    fn helpers(&mut self, list: &List, zsh: &Path) -> Option<Vec<Helper>> {
+        let mut helpers: Vec<Helper> = Vec::new();
+        for name in called(std::slice::from_ref(list)) {
+            let state = &self.progress.state;
+            let plain = !name.is_empty() && name.bytes().all(quote::is_plain);
+            if !plain || helpers.iter().any(|helper| helper.names(&name)) {
+                continue;
+            }
+            if state.functions.contains_key(&name) {
+                return None;
+            }
+            let function = state.opaque(&name, true);
+            if FILES.contains(&name.as_str()) && !function {
+                helpers.push(Helper::Builtin(name));
+                continue;
+            }
+            if matches!(state.command(&name), Some(Some(_))) && !function {
+                continue;
+            }
+            match probe::autoloads(zsh, &name, &mut self.folder) {
+                Some(file) => helpers.push(Helper::Function { name, file }),
+                None if function => return None,
+                None => {}
+            }
+        }
+        Some(helpers)
     }
 
     // the text each job running beside the pass wrote, once it has ended
@@ -155,6 +235,21 @@ impl Compiler {
         }
         changed
     }
+}
+
+// the name each command of the job runs, in the bodies of the functions it defines as well
+fn called(lists: &[List]) -> Vec<String> {
+    let mut names = Vec::new();
+    for (_, command) in walk::commands(lists) {
+        match command {
+            Statement::Simple(simple) => {
+                names.extend(walk::invoked(&walk::words(simple)).first().cloned());
+            }
+            Statement::Function(node) => names.extend(called(&node.body.lists)),
+            _ => {}
+        }
+    }
+    names
 }
 
 fn started(cache: &mut Cache, key: Result<Key, Unkept>, job: &Sandboxed) -> Job {
@@ -192,13 +287,14 @@ fn without_trailing_comments(text: &str) -> &str {
     end
 }
 
-fn sandbox(origin: &Path, zsh: &Var, job: &str) -> Option<String> {
+fn sandbox(origin: &Path, zsh: &Var, helpers: &[Helper], job: &str) -> Option<String> {
     let origin = quote::word(origin.to_str()?);
     let zsh = match zsh {
         Var::Scalar(zsh) => format!("ZSH={}\n", quote::word(zsh)),
         _ => String::new(),
     };
-    Some(format!("0={origin}\n{zsh}{PRELUDE}{job}\n"))
+    let given: String = helpers.iter().map(Helper::given).collect();
+    Some(format!("0={origin}\n{zsh}{given}{job}\n"))
 }
 
 fn run(zsh: &Path, code: &str, name: &str, env: &Vars) -> Result<Outcome> {
@@ -215,11 +311,21 @@ fn run(zsh: &Path, code: &str, name: &str, env: &Vars) -> Result<Outcome> {
         .stdin(Stdio::null());
     let captured = output(&mut command, TIMEOUT).map_err(Error::Job)?;
     let file = completions.join(format!("_{name}"));
+    let printed = [&captured.stderr, &captured.stdout]
+        .into_iter()
+        .find(|printed| !printed.is_empty());
     Ok(match observe::read_to_string(&file) {
+        _ if printed.is_some() => Err(format!("job printed: {}", first_line(printed))),
         Ok(text) if !text.trim().is_empty() => Ok(text),
         _ if !captured.status.success() => Err(format!("job failed: {}", captured.status)),
         _ => Err("job wrote no file".to_string()),
     })
+}
+
+// what the sources would print at every start, the bundle never
+fn first_line(printed: Option<&Vec<u8>>) -> String {
+    let text = String::from_utf8_lossy(printed.map_or(&[], Vec::as_slice));
+    text.lines().next().unwrap_or_default().to_string()
 }
 
 #[cfg(test)]
