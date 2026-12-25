@@ -2674,3 +2674,223 @@ fn a_declaration_with_quoted_options_declares_the_names_it_lists() {
     );
     assert!(report.contains("global=1 local=aliases"), "{report}");
 }
+
+const MODULES: &str = r"zmodload zsh/datetime && with_time=1
+if zmodload zsh/mathfunc; then
+  with_math=1
+fi
+zmodload zsh/zpty && zmodload zsh/system && with_both=1
+zmodload zsh/stat 2>/dev/null || return
+";
+
+#[test]
+fn a_module_load_the_build_decides_still_loads_the_module() {
+    let root = fixture();
+    fs::write(root.path().join("zsh/parts/50-modules.zsh"), MODULES).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let report = same(
+        root.path(),
+        r#"print -r -- "ran=$with_time$with_math$with_both datetime=${modules[zsh/datetime]-no} mathfunc=${modules[zsh/mathfunc]-no} zpty=${modules[zsh/zpty]-no} system=${modules[zsh/system]-no} stat=${modules[zsh/stat]-no}""#,
+    );
+    assert!(
+        report.contains(
+            "ran=111 datetime=loaded mathfunc=loaded zpty=loaded system=loaded stat=loaded"
+        ),
+        "{report}"
+    );
+}
+
+const ONE_PATH_ONLY: &[&str] = &[
+    "[[ -n $UNKNOWN ]] && choose() { dir=$HOME/a }\n(( $+functions[choose] )) && choose\n",
+    "if [[ -n $UNKNOWN ]]; then\n  choose() { dir=$HOME/a }\nfi\nif (( ${+functions[choose]} )); then\n  choose\nfi\n",
+    "choose() { dir=$HOME/a }\n[[ -n $UNKNOWN ]] || unfunction choose\n(( $+functions[choose] )) && choose\n",
+    "dir=$HOME/b\nchoose() {\n  [[ -z $UNKNOWN ]] && local dir\n  dir=$HOME/a\n}\nchoose\n",
+    "dir=$HOME/b\nchoose() {\n  if [[ -n $UNKNOWN ]]; then\n    dir=$HOME/a\n    return\n  fi\n  local dir=$HOME/c\n}\nchoose\n",
+];
+
+#[test]
+fn what_only_one_path_defines_or_makes_local_is_not_known_where_the_paths_join() {
+    let report = r#"print -r -- "$which""#;
+    for part in ONE_PATH_ONLY {
+        let root = fixture();
+        later_choice(root.path(), part);
+        assert!(build(root.path(), &[]).success());
+        let run = |bundle: bool, unknown: &str| {
+            shell(root.path(), bundle, report, &[("UNKNOWN", unknown)]).stdout
+        };
+        assert_eq!(run(true, ""), run(false, ""), "{part}");
+        assert_eq!(run(true, "set"), run(false, "set"), "{part}");
+        assert_ne!(run(false, ""), run(false, "set"), "{part}");
+    }
+}
+
+#[test]
+fn an_alias_that_names_a_returning_alias_on_one_path_leaves_only_its_file() {
+    let root = fixture();
+    let part = "seen=1\nalias inner=return\n[[ -n $seen ]] && alias maybe=inner\n[[ -n $NOPE ]] && alias maybe=true\nmaybe\nmissed=1\n";
+    fs::write(root.path().join("zsh/parts/50-hidden.zsh"), part).unwrap();
+    fs::write(root.path().join("zsh/parts/60-later.zsh"), "later=1\n").unwrap();
+    assert!(build(root.path(), &[]).success());
+    let report = r#"print -r -- "seen=$seen missed=${missed-unset} later=${later-unset}""#;
+    let sources = shell(root.path(), false, report, &[]);
+    let bundle = shell(root.path(), true, report, &[]);
+    assert_eq!(sources.stdout, "seen=1 missed=unset later=1\n");
+    assert_eq!(bundle.stdout, sources.stdout);
+}
+
+#[test]
+fn a_loop_whose_body_calls_a_function_that_leaves_the_loop_is_not_unrolled() {
+    for (control, expected) in [
+        ("continue", "looped=one three after=1\n"),
+        ("break", "looped=one after=1\n"),
+    ] {
+        let root = fixture();
+        let rc = root.path().join("zsh/rc.zsh");
+        let text = fs::read_to_string(&rc).unwrap()
+            + &format!(
+                "leave_at_two() {{ [[ $1 == */two.zsh ]] && {control} }}\n\
+                 for file in $CONF/loop/one.zsh $CONF/loop/two.zsh $CONF/loop/three.zsh; do\n  \
+                 leave_at_two $file\n  source $file\ndone\nafter_loop=1\n"
+            );
+        fs::write(&rc, text).unwrap();
+        fs::create_dir_all(root.path().join("zsh/loop")).unwrap();
+        for name in ["one", "two", "three"] {
+            let file = root.path().join(format!("zsh/loop/{name}.zsh"));
+            fs::write(file, format!("looped+=({name})\n")).unwrap();
+        }
+        assert!(build(root.path(), &[]).success());
+        let report = r#"print -r -- "looped=$looped after=${after_loop-unset}""#;
+        let sources = shell(root.path(), false, report, &[]);
+        let bundle = shell(root.path(), true, report, &[]);
+        assert_eq!(sources.stdout, expected, "{control}: {sources:?}");
+        assert_eq!(bundle.stdout, sources.stdout, "{control}: {bundle:?}");
+    }
+}
+
+#[test]
+fn a_word_zsh_refuses_in_the_text_of_an_eval_ends_the_eval_only() {
+    let root = fixture();
+    later_choice(
+        root.path(),
+        "dir=$HOME/b\neval ': $HOME/nonexistent/*; dir=$HOME/a'\nsource $dir/x.zsh\nfirst=$which\n",
+    );
+    assert!(build(root.path(), &[]).success());
+    let report = r#"print -r -- "$first""#;
+    let sources = shell(root.path(), false, report, &[]);
+    let bundle = shell(root.path(), true, report, &[]);
+    assert_eq!(sources.stdout, "b\n", "{sources:?}");
+    assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+}
+
+const REFUSED_NAMES: &[&str] = &[
+    "user=~no-such-user-or-directory\n",
+    "export editor==no-such-command\n",
+    "typeset user=~no-such-user-or-directory\n",
+    "[[ -d ~no-such-user-or-directory ]]\n",
+    ": ${never_set:-~no-such-user-or-directory}\n",
+    "noglob : ~no-such-user-or-directory\n",
+    "{ : } > $HOME/nonexistent/*\n",
+];
+
+#[test]
+fn a_name_zsh_does_not_find_ends_its_file_wherever_zsh_expands_it() {
+    let report = r#"print -r -- "$which""#;
+    for refused in REFUSED_NAMES {
+        let root = fixture();
+        later_choice(root.path(), &format!("{refused}dir=$HOME/a\n"));
+        assert!(build(root.path(), &[]).success());
+        let sources = shell(root.path(), false, report, &[]);
+        let bundle = shell(root.path(), true, report, &[]);
+        assert_eq!(sources.stdout, "b\n", "{refused}: {sources:?}");
+        assert_eq!(bundle.stdout, sources.stdout, "{refused}");
+    }
+}
+
+#[test]
+fn a_refused_statement_leaves_what_it_assigned_before_the_word() {
+    let report = r#"print -r -- "$which""#;
+    for refused in [
+        "dir=$HOME/b files=($HOME/nonexistent/*)\n",
+        ": ${dir::=$HOME/b} $HOME/nonexistent/*\n",
+    ] {
+        let root = fixture();
+        later_choice(root.path(), &format!("dir=$HOME/a\n{refused}dir=$HOME/a\n"));
+        assert!(build(root.path(), &[]).success());
+        let sources = shell(root.path(), false, report, &[]);
+        let bundle = shell(root.path(), true, report, &[]);
+        assert_eq!(sources.stdout, "b\n", "{refused}: {sources:?}");
+        assert_eq!(bundle.stdout, sources.stdout, "{refused}");
+    }
+}
+
+#[test]
+fn a_test_of_what_the_search_path_holds_is_not_decided_by_the_path_the_build_ran_with() {
+    let root = fixture();
+    fs::create_dir_all(root.path().join("zsh/membership")).unwrap();
+    fs::write(root.path().join("zsh/membership/late.zsh"), "late_ran=1\n").unwrap();
+    fs::write(
+        root.path().join("zsh/parts/50-membership.zsh"),
+        "added=no\nif (( ! ${path[(I)/usr/bin]} )); then\n  path+=(/usr/bin)\n  added=yes\nfi\n[[ $added == no ]] && source $CONF/membership/late.zsh\n",
+    )
+    .unwrap();
+    assert!(build(root.path(), &[]).success());
+    let report = r#"print -r -- "added=$added late=${late_ran-unset}""#;
+    let login = [("PATH", "/bin")];
+    let sources = shell(root.path(), false, report, &login);
+    let bundle = shell(root.path(), true, report, &login);
+    assert_eq!(sources.stdout, "added=yes late=unset\n", "{sources:?}");
+    assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+}
+
+#[test]
+fn a_function_defined_under_a_quoted_or_computed_name_is_one_the_build_knows() {
+    let report = r#"print -r -- "$which""#;
+    for defined in [
+        "name=choose\n$name() { dir=$HOME/a }\nchoose\n",
+        "'choose'() { dir=$HOME/a }\nchoose\n",
+        "function \"choose\" { dir=$HOME/a }\nchoose\n",
+    ] {
+        let root = fixture();
+        later_choice(root.path(), &format!("dir=$HOME/b\n{defined}"));
+        assert!(build(root.path(), &[]).success());
+        let sources = shell(root.path(), false, report, &[]);
+        let bundle = shell(root.path(), true, report, &[]);
+        assert_eq!(sources.stdout, "a\n", "{defined}: {sources:?}");
+        assert_eq!(bundle.stdout, sources.stdout, "{defined}");
+    }
+}
+
+#[test]
+fn a_file_that_asks_how_it_is_being_run_is_answered_as_a_sourced_file() {
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/50-context.zsh"),
+        "[[ $ZSH_EVAL_CONTEXT == *:file ]] && sourced=yes || sourced=no\n",
+    )
+    .unwrap();
+    assert!(build(root.path(), &[]).success());
+    let report = r#"print -r -- "sourced=$sourced""#;
+    let sources = shell(root.path(), false, report, &[]);
+    let bundle = shell(root.path(), true, report, &[]);
+    assert_eq!(sources.stdout, "sourced=yes\n", "{sources:?}");
+    assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+}
+
+#[test]
+fn a_function_named_source_runs_where_the_sources_run_it() {
+    let root = fixture();
+    fs::create_dir_all(root.path().join("zsh/wrapped")).unwrap();
+    fs::write(root.path().join("zsh/wrapped/inner.zsh"), "inner=1\n").unwrap();
+    fs::write(
+        root.path().join("zsh/parts/50-wrapper.zsh"),
+        "source() { wrapped=1; builtin source \"$@\" }\nsource $CONF/wrapped/inner.zsh\nunfunction source\n",
+    )
+    .unwrap();
+    assert!(build(root.path(), &[]).success());
+    let report = r#"print -r -- "wrapped=${wrapped-unset} inner=${inner-unset}""#;
+    let sources = shell(root.path(), false, report, &[]);
+    let bundle = shell(root.path(), true, report, &[]);
+    assert_eq!(sources.stdout, "wrapped=1 inner=1\n", "{sources:?}");
+    assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+}

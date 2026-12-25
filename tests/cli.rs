@@ -504,6 +504,56 @@ fn cached_eval_keeps_a_failure_until_the_command_is_newer_and_starts_no_process_
     );
 }
 
+#[test]
+fn cached_eval_of_a_name_that_is_no_command_caches_nothing_where_a_file_has_that_name() {
+    let home = tree_pairs(&[("helpers.zsh", HELPERS), ("project/", "")]);
+    executable(&home.path().join("project/tool"), CACHED);
+    let script = "source ~/helpers.zsh\n\
+        cached_eval init tool ok; print -r -- init=$? cached ~/.cache/dot-zsh/eval/*(N:t)";
+    let ran = Bin::new("zsh")
+        .args(["-fc", script])
+        .current_dir(home.path().join("project"))
+        .home(home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .run();
+    assert!(ran.success() && ran.stderr.is_empty(), "{ran:?}");
+    assert_eq!(ran.stdout, "init=0 cached\n");
+}
+
+const LATIN1: &str = "#!/bin/sh\nprintf 'tool_fn() { print -r -- tool } # caf\\351\\n'\n";
+
+#[test]
+fn cached_eval_output_the_build_cannot_hold_runs_like_the_sources() {
+    let home = shipped_home();
+    executable(&home.path().join("bin/tool"), LATIN1);
+    assert!(dot_zsh(home.path()).run().success());
+    let report = "print -r -- $(tool_fn)";
+    let sources = startup(home.path(), report, true);
+    assert_eq!(sources.stdout, "tool\n", "{sources:?}");
+    let bundle = startup(home.path(), report, false);
+    assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+}
+
+#[test]
+fn cached_eval_of_a_command_a_function_shadows_runs_like_the_sources() {
+    let rc = SHIPPED_RC.replace(
+        "has_cmd tool &&",
+        "tool() { print -r -- 'tool_fn() { print -r -- wrapped }' }\nhas_cmd tool &&",
+    );
+    let home = tree_pairs(&[
+        (".zshrc", rc.as_str()),
+        (".zshenv", "export XDG_CACHE_HOME=$HOME/.cache\n"),
+        ("bin/", ""),
+    ]);
+    executable(&home.path().join("bin/tool"), TOOL);
+    assert!(dot_zsh(home.path()).run().success());
+    let report = "print -r -- $(tool_fn)";
+    let sources = startup(home.path(), report, true);
+    assert_eq!(sources.stdout, "wrapped\n", "{sources:?}");
+    let bundle = startup(home.path(), report, false);
+    assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+}
+
 const PORTABLE_RC: &str = "# dot-zsh: omit
 if [[ -z $DOT_ZSH_SKIP && -r ${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/zshrc.zsh ]]; then
   source ${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/zshrc.zsh
