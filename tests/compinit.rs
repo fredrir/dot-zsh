@@ -3,7 +3,9 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 mod support;
 
@@ -26,12 +28,20 @@ fi
 
 if [[ "$ZSH_DISABLE_COMPFIX" != true ]]; then
   source "$ZSH/lib/compfix.zsh"
+  # Keep the original search path for the warning because compinit can prune it.
+  _omz_compfix_fpath=("${fpath[@]}")
   # Load only from secure directories
   # Reset the flag compinit sets when -i excludes insecure entries
   unset _comp_secure
   compinit -i -d "$ZSH_COMPDUMP"
   # If completion insecurities exist, warn the user
-  [[ "$_comp_secure" == yes ]] && handle_completion_insecurities &|
+  if [[ "$_comp_secure" == yes ]]; then
+    {
+      fpath=("${_omz_compfix_fpath[@]}")
+      handle_completion_insecurities
+    } &|
+  fi
+  unset _omz_compfix_fpath
 else
   # If the user wants it, load from all found directories
   compinit -u -d "$ZSH_COMPDUMP"
@@ -60,18 +70,77 @@ fi
 
 "#;
 
+const SECURE_BEFORE: &str = r#"  _omz_compfix_fpath=("${fpath[@]}")
+  # Load only from secure directories
+  # Reset the flag compinit sets when -i excludes insecure entries
+  unset _comp_secure
+  compinit -i -d "$ZSH_COMPDUMP"
+  # If completion insecurities exist, warn the user
+  if [[ "$_comp_secure" == yes ]]; then
+    {
+      fpath=("${_omz_compfix_fpath[@]}")
+      handle_completion_insecurities
+    } &|
+  fi
+  unset _omz_compfix_fpath
+"#;
+
+const SECURE_BEFORE_14328: &str = r#"  # Load only from secure directories
+  # Reset the flag compinit sets when -i excludes insecure entries
+  unset _comp_secure
+  compinit -i -d "$ZSH_COMPDUMP"
+  # If completion insecurities exist, warn the user
+  [[ "$_comp_secure" == yes ]] && handle_completion_insecurities &|
+"#;
+
 const PREAMBLE: &str = r##"fpath=("$HOME/completions" $fpath)
+[[ -n $SECURE ]] && fpath=(${fpath:#*/site-functions})
 autoload -U compaudit compinit zrecompile
-compaudit() { print -r -- audit >> "$HOME/audit.log"; return 0 }
-ZSH_DISABLE_COMPFIX=true
+ZSH="$HOME/omz"
+[[ -n $SECURE ]] || ZSH_DISABLE_COMPFIX=true
 ZSH_COMPDUMP="$HOME/.zcompdump-test"
-zcompdump_revision="#omz revision: test"
+zcompdump_revision="#omz revision: ${REVISION:-test}"
 zcompdump_fpath="#omz fpath: $fpath"
 "##;
 
+fn plain(first: &str, call: &str) -> String {
+    format!("fpath=({first} ${{fpath:#*/site-functions}})\nautoload -Uz compinit\n{call}\n")
+}
+
+const COMPLETIONS: &str = "\"$HOME/completions\"";
+
+const STATE: &str = r#"source zsh/rc.zsh
+() {
+  emulate -L zsh
+  local name key
+  local -a names
+  for name in _comps _services _patcomps _postpatcomps _compautos _lastcomp; do
+    print -r -- "$name ${(Pt)name}"
+    for key in ${(Pok)name}; do
+      print -r -- "  ${(q)key} ${(q)${(P)name}[$key]}"
+    done
+  done
+  print -r -- "dump ${(q)_comp_dumpfile} secure ${+_comp_secure} fpath ${(q)fpath}"
+  print -r -- "options $_comp_options"
+  print -r -- "setup ${(q)_comp_setup}"
+  print -r -- "left ${(k)parameters[(I)_dot_zsh_dump*]}"
+  names=(${(ok)functions})
+  names=(${(M)names:#(_*|comp*|getent)})
+  for name in ${names:#(_dot_zsh_|__dz)*}; do
+    print -r -- "function $name ${(q)functions[$name]}"
+  done
+  print -r -- "zstat $+builtins[zstat]"
+  zle -lL
+  bindkey -L
+}
+"#;
+
 fn fixture() -> tempfile::TempDir {
-    let omz = format!("{PREAMBLE}{SECTION}");
-    tree_pairs(&[
+    with_omz(&format!("{PREAMBLE}{SECTION}"))
+}
+
+fn with_omz(omz: &str) -> tempfile::TempDir {
+    let root = tree_pairs(&[
         (
             "config.toml",
             "output = \".cache/build\"\nambient = [\"HOME\"]\n\n[[target]]\nname = \"zshrc\"\nsource = \"zsh/rc.zsh\"\n",
@@ -80,12 +149,32 @@ fn fixture() -> tempfile::TempDir {
             "zsh/rc.zsh",
             "# dot-zsh: omit\nif [[ -z $NO_BUNDLE && -r $HOME/.cache/build/zshrc.zsh ]]; then\n  source $HOME/.cache/build/zshrc.zsh\n  return\nfi\nsource \"$HOME/zsh/omz.zsh\"\n",
         ),
-        ("zsh/omz.zsh", &omz),
+        ("zsh/omz.zsh", omz),
+        (
+            "omz/lib/compfix.zsh",
+            "handle_completion_insecurities() { print -r -- insecure >> \"$HOME/insecure.log\" }\n",
+        ),
         (
             "completions/_fixturecmd",
             "#compdef fixturecmd\n_message fixture\n",
         ),
-    ])
+    ]);
+    settle();
+    root
+}
+
+fn second() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn settle() {
+    let changed = second();
+    while second() == changed {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn build(root: &Path) -> Ran {
@@ -96,39 +185,65 @@ fn build(root: &Path) -> Ran {
         .run()
 }
 
-fn startup(root: &Path, bundle: bool) -> (String, usize) {
+fn startup(root: &Path, bundle: bool) -> (String, bool) {
+    started(root, bundle, &[])
+}
+
+fn started(root: &Path, bundle: bool, env: &[(&str, &str)]) -> (String, bool) {
+    let script = "zmodload zsh/zprof; source zsh/rc.zsh; print -r -- ${_comps[fixturecmd]}:${_comps[newcmd]}; [[ \"$(zprof)\" != *compaudit* ]] || print audited";
+    let ran = shell(root, bundle, env, script);
+    let (comps, audited) = ran.stdout.split_once('\n').unwrap();
+    (comps.to_string(), audited.trim() == "audited")
+}
+
+fn state(root: &Path, bundle: bool, env: &[(&str, &str)]) -> String {
+    shell(root, bundle, env, STATE).stdout
+}
+
+fn shell(root: &Path, bundle: bool, env: &[(&str, &str)], script: &str) -> Ran {
     let mut command = Bin::new("zsh")
-        .args([
-            "-fc",
-            "source zsh/rc.zsh; print -r -- ${_comps[fixturecmd]}:${_comps[newcmd]}",
-        ])
+        .args(["-fc", script])
         .current_dir(root)
-        .home(root);
+        .home(root)
+        .envs(env.iter().copied());
     if !bundle {
         command = command.env("NO_BUNDLE", "1");
     }
     let ran = command.run();
     assert!(ran.success(), "{ran:?}");
-    let audits = fs::read_to_string(root.join("audit.log"))
-        .unwrap_or_default()
+    ran
+}
+
+fn assert_same(loaded: &str, full: &str) {
+    let differing: Vec<_> = loaded
         .lines()
-        .count();
-    (ran.stdout.trim().to_string(), audits)
+        .zip(full.lines())
+        .filter(|(loaded, full)| loaded != full)
+        .take(3)
+        .collect();
+    assert!(differing.is_empty(), "{differing:?}");
+    assert_eq!(loaded.len(), full.len());
+}
+
+fn bundle(root: &Path) -> String {
+    fs::read_to_string(root.join(".cache/build/zshrc.zsh")).unwrap()
+}
+
+const FULL: bool = true;
+
+const LOADED: bool = false;
+
+fn comps(comps: &str, audited: bool) -> (String, bool) {
+    (comps.to_string(), audited)
 }
 
 fn verifiable(omz_edit: impl Fn(String) -> String) -> tempfile::TempDir {
     let root = fixture();
     let omz = root.path().join("zsh/omz.zsh");
-    let text = fs::read_to_string(&omz)
-        .unwrap()
-        .replace(
-            "compaudit() { print -r -- audit >> \"$HOME/audit.log\"; return 0 }\n",
-            "",
-        )
-        .replace(
-            "ZSH_COMPDUMP=\"$HOME/.zcompdump-test\"",
-            "[[ -z $ZSH_COMPDUMP ]] && ZSH_COMPDUMP=\"$HOME/.zcompdump-test\"",
-        );
+    let text = fs::read_to_string(&omz).unwrap().replace(
+        "ZSH_COMPDUMP=\"$HOME/.zcompdump-test\"",
+        "[[ -z $ZSH_COMPDUMP ]] && ZSH_COMPDUMP=\"$HOME/.zcompdump-test\"",
+    );
     fs::write(&omz, omz_edit(text)).unwrap();
     let rc = root.path().join("zsh/rc.zsh");
     let text = fs::read_to_string(&rc)
@@ -214,7 +329,7 @@ fn each_side_is_compared_on_the_dump_it_settles_itself() {
 }
 
 #[test]
-fn what_only_a_full_compinit_leaves_on_a_settled_dump_is_reported() {
+fn a_config_with_its_own_compaudit_keeps_the_full_compinit() {
     let root = verifiable(|text| {
         text.replace(
             "autoload -U compaudit compinit zrecompile\n",
@@ -222,40 +337,82 @@ fn what_only_a_full_compinit_leaves_on_a_settled_dump_is_reported() {
         )
     });
     assert!(dot_zsh(root.path(), &[]).success());
-    let audited = |verified: Ran| {
-        let report: serde_json::Value = serde_json::from_str(&verified.stdout)
-            .unwrap_or_else(|error| panic!("{error}: {verified:?}"));
-        assert_eq!(
-            report["differences"].as_array().unwrap().len(),
-            1,
-            "{report}"
-        );
-        let difference = &report["differences"][0];
-        assert_eq!(difference["name"], "audited", "{report}");
-        assert_eq!(difference["bundle"], serde_json::Value::Null, "{report}");
-        assert_eq!(difference["sources"], "1", "{report}");
-    };
-    audited(dot_zsh(root.path(), &["verify", "--json"]));
-    startup(root.path(), true);
-    audited(dot_zsh(root.path(), &["verify", "--json"]));
+    let verified = dot_zsh(root.path(), &["verify", "--json"]);
+    assert_eq!(verified.stdout, MATCHES, "{verified:?}");
+    assert_eq!(startup(root.path(), true).1, FULL);
+    assert_eq!(startup(root.path(), true).1, FULL);
+    let verified = dot_zsh(root.path(), &["verify", "--json"]);
+    assert_eq!(verified.stdout, MATCHES, "{verified:?}");
 }
 
 #[test]
 fn a_current_dump_is_loaded_without_an_audit() {
-    let root = fixture();
-    let built = build(root.path());
-    assert!(built.success(), "{built:?}");
-    let bundle = fs::read_to_string(root.path().join(".cache/build/zshrc.zsh")).unwrap();
-    assert!(bundle.contains("compinit -C -d"), "{bundle}");
+    for section in [
+        SECTION.to_string(),
+        SECTION.replace(SECURE_BEFORE, SECURE_BEFORE_14328),
+    ] {
+        let root = with_omz(&format!("{PREAMBLE}{section}"));
+        let built = build(root.path());
+        assert!(built.success(), "{built:?}");
+        assert!(!built.stderr.contains("unrecognized"), "{built:?}");
+        let text = bundle(root.path());
+        assert!(text.contains("compinit -C -u -d"), "{text}");
+        assert!(text.contains("compinit -C -i -d"), "{text}");
 
-    assert_eq!(startup(root.path(), true), ("_fixturecmd:".to_string(), 1));
-    assert!(root.path().join(".zcompdump-test.fpath").is_file());
-    assert_eq!(startup(root.path(), true), ("_fixturecmd:".to_string(), 1));
-    assert_eq!(startup(root.path(), false).0, "_fixturecmd:");
+        assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+        assert!(root.path().join(".zcompdump-test.fpath").is_file());
+        assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+        assert_eq!(startup(root.path(), false), comps("_fixturecmd:", FULL));
+        assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+    }
 }
 
 #[test]
-fn a_new_completion_function_appears_after_the_next_build() {
+fn a_loaded_dump_leaves_what_a_full_compinit_leaves() {
+    for (root, env) in [
+        (fixture(), &[][..]),
+        (fixture(), &[("SECURE", "1")][..]),
+        (with_omz(&plain(COMPLETIONS, "compinit")), &[][..]),
+        (
+            with_omz(&plain(COMPLETIONS, "compinit -i -d $HOME/dump")),
+            &[][..],
+        ),
+    ] {
+        assert!(build(root.path()).success());
+        assert_eq!(started(root.path(), true, env).1, FULL);
+        assert_eq!(started(root.path(), true, env).1, LOADED);
+        let loaded = state(root.path(), true, env);
+        assert!(loaded.contains("  fixturecmd _fixturecmd\n"), "{loaded}");
+        assert!(loaded.contains("\nleft \n"), "{loaded}");
+        assert_same(&loaded, &state(root.path(), false, env));
+    }
+}
+
+#[test]
+fn a_new_completion_function_appears_at_the_next_start() {
+    let root = fixture();
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+    let new = root.path().join("completions/_newcmd");
+    fs::write(&new, "#compdef newcmd\n_message new\n").unwrap();
+    settle();
+    assert_eq!(
+        startup(root.path(), true),
+        comps("_fixturecmd:_newcmd", FULL)
+    );
+    assert_eq!(
+        startup(root.path(), true),
+        comps("_fixturecmd:_newcmd", LOADED)
+    );
+    fs::remove_file(new).unwrap();
+    settle();
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+}
+
+#[test]
+fn a_build_removes_a_dump_that_lacks_a_new_function() {
     let root = fixture();
     assert!(build(root.path()).success());
     startup(root.path(), true);
@@ -264,7 +421,6 @@ fn a_new_completion_function_appears_after_the_next_build() {
         "#compdef newcmd\n_message new\n",
     )
     .unwrap();
-    assert_eq!(startup(root.path(), true).0, "_fixturecmd:");
 
     let rebuilt = build(root.path());
     assert!(
@@ -342,37 +498,220 @@ fn a_dump_two_targets_share_is_refreshed_once_and_predicted_once() {
 fn a_dump_rebuilt_without_the_bundle_takes_the_full_path() {
     let root = fixture();
     assert!(build(root.path()).success());
-    let (_, audits) = startup(root.path(), true);
+    startup(root.path(), true);
     let dump = root.path().join(".zcompdump-test");
     let later = fs::metadata(root.path().join(".zcompdump-test.fpath"))
         .unwrap()
         .modified()
         .unwrap()
-        + std::time::Duration::from_secs(1);
+        + Duration::from_millis(10);
     fs::File::options()
         .write(true)
         .open(&dump)
         .unwrap()
         .set_modified(later)
         .unwrap();
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    settle();
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+}
+
+#[test]
+fn a_changed_search_path_takes_the_full_path() {
+    let root = fixture();
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    let stamp = root.path().join(".zcompdump-test.fpath");
+    let recorded = fs::read_to_string(&stamp).unwrap();
+    assert!(recorded.contains("/completions\n"), "{recorded}");
+    fs::write(&stamp, recorded.replace("/completions\n", "/elsewhere\n")).unwrap();
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+}
+
+#[test]
+fn a_directory_that_appears_takes_the_full_path() {
+    let root = with_omz(&plain("\"$HOME/completions\" \"$HOME/later\"", "compinit"));
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+    fs::create_dir(root.path().join("later")).unwrap();
+    settle();
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+    fs::remove_dir(root.path().join("later")).unwrap();
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+}
+
+#[test]
+fn a_link_that_moves_takes_the_full_path() {
+    let root = with_omz(&plain("\"$HOME/link\"", "compinit"));
+    fs::create_dir(root.path().join("other")).unwrap();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(root.path().join("completions"), &link).unwrap();
+    settle();
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(root.path().join("other"), &link).unwrap();
+    assert_eq!(startup(root.path(), true), comps(":", FULL));
+}
+
+#[test]
+fn a_new_oh_my_zsh_revision_takes_the_full_path() {
+    let root = fixture();
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    assert_eq!(startup(root.path(), true).1, LOADED);
+    let next = &[("REVISION", "next")][..];
+    assert_eq!(started(root.path(), true, next).1, FULL);
+    let dump = fs::read_to_string(root.path().join(".zcompdump-test")).unwrap();
+    assert!(dump.contains("#omz revision: next\n"), "{dump}");
+    assert!(!dump.contains("#omz revision: test\n"), "{dump}");
+    assert_eq!(started(root.path(), true, next).1, LOADED);
+}
+
+#[test]
+fn the_audit_asked_for_is_run_before_it_is_skipped() {
+    let root = fixture();
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    assert_eq!(startup(root.path(), true).1, LOADED);
+    let secure = &[("SECURE", "1")][..];
+    assert_eq!(started(root.path(), true, secure).1, FULL);
+    assert_eq!(started(root.path(), true, secure).1, LOADED);
+    assert_eq!(startup(root.path(), true).1, FULL);
+}
+
+#[test]
+fn a_parent_directory_opened_to_others_is_audited_again() {
+    let root = fixture();
+    assert!(build(root.path()).success());
+    let secure = &[("SECURE", "1")][..];
+    started(root.path(), true, secure);
+    assert_eq!(started(root.path(), true, secure).1, LOADED);
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(started(root.path(), true, secure).1, FULL);
+    assert_eq!(started(root.path(), true, secure).1, FULL);
+}
+
+#[test]
+fn a_search_path_the_stamp_cannot_name_is_audited_at_every_start() {
+    let root = with_omz(&plain("completions", "compinit"));
+    assert!(build(root.path()).success());
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    assert!(!root.path().join(".zcompdump.fpath").exists());
+}
+
+#[test]
+fn a_dump_the_full_compinit_rejects_and_does_not_replace_is_not_stamped() {
+    let root = with_omz(&plain(COMPLETIONS, "compdump() { : }\ncompinit"));
+    fs::write(
+        root.path().join(".zcompdump"),
+        "#files: 0\tversion: 5.9\n_comps[stalecmd]=_stale\n",
+    )
+    .unwrap();
+    assert!(build(root.path()).success());
+    assert!(bundle(root.path()).contains("compinit -C\n"));
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    assert!(root.path().join(".zcompdump").is_file());
+    assert!(!root.path().join(".zcompdump.fpath").exists());
+}
+
+#[test]
+fn a_compinit_call_on_its_own_is_guarded() {
+    let root = with_omz(&plain(COMPLETIONS, "compinit"));
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(!built.stderr.contains("unrecognized"), "{built:?}");
+    let text = bundle(root.path());
+    assert!(
+        text.contains("if _dot_zsh_dump_current ''; then\ncompinit -C\n"),
+        "{text}"
+    );
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    assert!(root.path().join(".zcompdump.fpath").is_file());
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+    fs::write(
+        root.path().join("completions/_newcmd"),
+        "#compdef newcmd\n_message new\n",
+    )
+    .unwrap();
+    settle();
     assert_eq!(
         startup(root.path(), true),
-        ("_fixturecmd:".to_string(), audits + 1)
+        comps("_fixturecmd:_newcmd", FULL)
     );
     assert_eq!(
         startup(root.path(), true),
-        ("_fixturecmd:".to_string(), audits + 1)
+        comps("_fixturecmd:_newcmd", LOADED)
     );
 }
 
 #[test]
-fn a_changed_fpath_takes_the_full_path() {
-    let root = fixture();
+fn a_compinit_call_that_ends_a_chain_is_guarded() {
+    let chained = plain(COMPLETIONS, "true").replace("compinit\ntrue", "compinit && compinit -u");
+    let root = with_omz(&chained);
     assert!(build(root.path()).success());
-    let (_, audits) = startup(root.path(), true);
-    fs::write(root.path().join(".zcompdump-test.fpath"), "/elsewhere\n").unwrap();
-    assert_eq!(
-        startup(root.path(), true),
-        ("_fixturecmd:".to_string(), audits + 1)
+    let text = bundle(root.path());
+    assert!(
+        text.contains("autoload -Uz compinit && {\nif _dot_zsh_dump_current '' -u; then\n"),
+        "{text}"
+    );
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+    assert_same(
+        &state(root.path(), true, &[]),
+        &state(root.path(), false, &[]),
+    );
+}
+
+#[test]
+fn a_compinit_call_with_other_options_stays_as_written() {
+    for call in [
+        "compinit -D",
+        "compinit -C",
+        "compinit -w",
+        "compinit -d -i",
+        "compinit -u 2>/dev/null",
+        "LC_ALL=C compinit",
+        "compinit -u && print loaded",
+    ] {
+        let root = with_omz(&plain(COMPLETIONS, call));
+        assert!(build(root.path()).success());
+        let text = bundle(root.path());
+        assert!(!text.contains("_dot_zsh_dump"), "{call}: {text}");
+        assert!(text.contains(&format!("\n{call}\n")), "{call}: {text}");
+    }
+}
+
+#[test]
+fn an_oh_my_zsh_section_not_known_here_is_reported_and_keeps_its_metadata_reads() {
+    let drifted = SECTION.replace("zcompdump_refresh=0\n", "zcompdump_refresh=0\n: drifted\n");
+    let root = with_omz(&format!("{PREAMBLE}{drifted}"));
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(
+        built
+            .stderr
+            .contains("oh-my-zsh completion section: unrecognized definition 0x"),
+        "{built:?}"
+    );
+    let text = bundle(root.path());
+    assert!(
+        text.contains("if ! _omz_compdump_has_metadata; then"),
+        "{text}"
+    );
+    assert!(text.contains("compinit -C -u -d"), "{text}");
+
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+    assert_same(
+        &state(root.path(), true, &[]),
+        &state(root.path(), false, &[]),
     );
 }

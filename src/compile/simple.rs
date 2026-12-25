@@ -8,6 +8,7 @@ use crate::diag::{Declined, Unknowable};
 use crate::eval::expand::{self, Env, Var};
 use crate::eval::options::{Held, TableRead};
 use crate::eval::state::Attribute;
+use crate::integrations::compinit;
 use crate::syntax::known::Known;
 use crate::syntax::{quote, script, walk};
 
@@ -112,6 +113,10 @@ impl Compiler {
                 rules::remove(walk::invoked(&walk::words(simple)), rewrite),
                 false,
             ),
+            Some(Known::Compinit) if callable.is_none() => {
+                self.builtin(command, args, &effects);
+                (self.checked_compinit(simple, rewrite, cx), false)
+            }
             command => {
                 match callable {
                     Some(body) => self.call(&name, &body, args, cx),
@@ -121,6 +126,23 @@ impl Compiler {
                 (None, walk::ends_shell(simple))
             }
         }
+    }
+
+    pub(super) fn checked_compinit(
+        &mut self,
+        simple: &Simple,
+        rewrite: bool,
+        cx: &Cx,
+    ) -> Option<String> {
+        let state = &self.progress.state;
+        let shipped = state.opaque("compinit", true) && !state.functions.contains_key("compinit");
+        let bare = simple.assigns.is_empty() && simple.redirects.is_empty();
+        if !(rewrite && shipped && bare) || cx.analysis {
+            return None;
+        }
+        let text = compinit::guarded(&walk::words(simple))?;
+        self.use_helper(compinit::HELPERS);
+        Some(text)
     }
 
     fn invoked<'a>(&mut self, simple: &'a Simple) -> Option<&'a [Word]> {
