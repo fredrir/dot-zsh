@@ -292,7 +292,7 @@ Files sourced by absolute path, `cached_eval` output, and `_omz_source` files ar
 
 `[fold].commands` lists the commands whose output is run once at build time. A command substitution of a listed command is folded to a `${__dzN}` constant when the build can evaluate it; `eval "$(cmd)"` output is inlined as code. `cached_eval` output is also run at build time: it is inlined, written to `zshrc.completions/` when it is an autoloadable `#compdef` script and `compinit` is deferred, or deferred when `[defer].evals` matches. See [Build cache](#build-cache) for reuse rules and [Fold](#fold) for the configuration.
 
-A `cached_eval` call is compiled when the build knows its words, the search path, and every exported parameter name:
+A `cached_eval` call is compiled when the build knows its words, the search path, and every exported parameter name, and its command is the program on the search path: a name that is or may be a function, or that zsh has a builtin for, is left to the shell, which runs that. The same holds for a `[fold].commands` command, which an alias can stand in for as well:
 
 | `CMD` | In the bundle |
 | --- | --- |

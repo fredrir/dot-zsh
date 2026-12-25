@@ -303,8 +303,8 @@ impl Compiler {
             .map(|word| expand::words(word, &self.progress.state))
             .collect::<Option<Vec<_>>>()?
             .concat();
-        if !self.folder.applies(&argv, &self.progress.state) || !self.progress.state.exports_known()
-        {
+        let known = self.progress.state.exports_known() && !self.not_the_program(&argv[0]);
+        if !self.folder.applies(&argv, &self.progress.state) || !known {
             return None;
         }
         match self.folder.run(&argv, &self.progress.state) {

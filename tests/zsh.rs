@@ -2797,6 +2797,44 @@ fn a_test_of_where_a_directory_is_on_the_search_path_keeps_the_path_known() {
 }
 
 #[test]
+fn a_command_a_function_alias_or_builtin_may_shadow_is_left_to_the_shell() {
+    let report = r#"print -r -- "$folded $(tool_completion 2>/dev/null)""#;
+    for (shadow, expected) in [
+        (
+            "probe() { print -r -- from-function }\n",
+            "from-function completed\n",
+        ),
+        (
+            "alias probe='print -r -- from-alias'\n",
+            "from-alias --value completed\n",
+        ),
+        (
+            "tool() { print -r -- 'tool_completion() { print -r -- wrapped }' }\n",
+            "folded value wrapped\n",
+        ),
+    ] {
+        let root = fixture();
+        fs::write(root.path().join("zsh/parts/25-shadow.zsh"), shadow).unwrap();
+        let built = build(root.path(), &[]);
+        assert!(built.success(), "{built:?}");
+        assert_eq!(same(root.path(), report), expected, "{shadow}");
+    }
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/50-builtin.zsh"),
+        "cached_eval said echo 'said=builtin'\n",
+    )
+    .unwrap();
+    assert!(build(root.path(), &[]).success());
+    let bundle = bundle_text(root.path());
+    assert!(
+        bundle.contains("\ncached_eval said echo 'said=builtin'\n"),
+        "{bundle}"
+    );
+    assert_eq!(same(root.path(), "print -r -- $said"), "builtin\n");
+}
+
+#[test]
 fn a_module_load_stays_in_front_of_the_file_the_build_compiled_behind_it() {
     let root = fixture();
     fs::write(
