@@ -12,6 +12,8 @@ use crate::exec::git;
 
 const STAMP: &str = ".fpath";
 
+const HEAD: usize = 3;
+
 const ABANDONED: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
@@ -137,10 +139,11 @@ fn remove(path: &Path) -> Result<()> {
 }
 
 fn is_stale(dump: &Path, stamp: &Path, omz: Option<&Path>, rebound: &[&Path]) -> bool {
-    let (Ok(text), Ok(fpath)) = (fs::read(dump), fs::read_to_string(stamp)) else {
+    let (Ok(text), Ok(stamp)) = (fs::read(dump), fs::read_to_string(stamp)) else {
         return true;
     };
-    if fpath.lines().any(|dir| rebound.contains(&Path::new(dir))) {
+    let fpath: Vec<&Path> = searched(&stamp).map(Path::new).collect();
+    if fpath.iter().any(|dir| rebound.contains(dir)) {
         return true;
     }
     let text = String::from_utf8_lossy(&text);
@@ -153,7 +156,7 @@ fn is_stale(dump: &Path, stamp: &Path, omz: Option<&Path>, rebound: &[&Path]) ->
     else {
         return true;
     };
-    let on_disk = completion_files(fpath.lines().map(Path::new));
+    let on_disk = completion_files(fpath.into_iter());
     if on_disk.len() != count {
         return true;
     }
@@ -172,6 +175,12 @@ fn is_stale(dump: &Path, stamp: &Path, omz: Option<&Path>, rebound: &[&Path]) ->
         (Some(recorded), Some(current)) => recorded.trim() != current,
         _ => false,
     }
+}
+
+// the stamp opens with the time, the shell and what the config adds; the search path ends at a blank line
+fn searched(stamp: &str) -> impl Iterator<Item = &str> {
+    let head = stamp.split("\n\n").next().unwrap_or_default();
+    head.lines().skip(HEAD)
 }
 
 #[allow(clippy::case_sensitive_file_extension_comparisons)]
