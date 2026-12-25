@@ -1,5 +1,6 @@
 use crate::syntax::{Assign, Command, List, Simple, Value, Word};
 
+use super::arguments::{self, Arguments, runs_command};
 use super::effects::unknown_parameters;
 use super::ledger::{ANY, Key, Namespace, Touch};
 use super::rules::{self, Helper};
@@ -10,7 +11,7 @@ use crate::eval::options::{Held, TableRead};
 use crate::eval::state::Attribute;
 use crate::integrations::compinit;
 use crate::syntax::known::Known;
-use crate::syntax::{quote, script, walk};
+use crate::syntax::{script, walk};
 
 impl Compiler {
     pub(super) fn simple(
@@ -95,10 +96,9 @@ impl Compiler {
                 (None, true)
             }
             Some(Known::Exit) => (None, true),
-            Some(flow @ (Known::Break | Known::Continue))
-                if args.iter().all(|arg| arg.text() == "1") =>
-            {
-                (None, self.leave_iterated_pass(flow == Known::Break))
+            Some(Known::Break | Known::Continue) => {
+                let count = self.loop_count(args);
+                (None, self.leave_loops(&name, count))
             }
             Some(Known::Source) => rules::source(self, args, rewrite, cx),
             Some(Known::Eval) => rules::eval(self, simple, args, rewrite, cx),
@@ -115,14 +115,14 @@ impl Compiler {
             ),
             Some(Known::Compinit) if callable.is_none() => {
                 self.sticky.dumps.extend(self.dump_place(args));
-                self.builtin(command, args, &effects);
+                self.builtin(command, args, reserved(simple), &effects);
                 (self.checked_compinit(simple, rewrite, cx), false)
             }
             command => {
                 match callable {
                     Some(body) => self.call(&name, &body, args, cx),
                     None if name == "shift" => self.shift(args, &effects),
-                    None => self.builtin(command, args, &effects),
+                    None => self.builtin(command, args, reserved(simple), &effects),
                 }
                 (None, walk::ends_shell(simple))
             }
@@ -146,20 +146,37 @@ impl Compiler {
         Some(text)
     }
 
+    // precommand modifiers are the leading words that expand to one, however they are spelled
     fn invoked<'a>(&mut self, simple: &'a Simple) -> Option<&'a [Word]> {
-        let invoked = walk::invoked(&simple.words);
-        let modifiers = &simple.words[..simple.words.len() - invoked.len()];
-        if modifiers
+        let state = &self.progress.state;
+        let modifiers: Vec<String> = simple
+            .words
             .iter()
-            .any(|word| quote::unquoted(word.text()).as_deref() == Some("noglob"))
-        {
+            .map_while(|word| expand::arg(word, state).filter(|value| walk::modifies(value)))
+            .collect();
+        if modifiers.iter().any(|modifier| modifier == "noglob") {
             self.forget(&[List::of(Command::Simple(simple.clone()))]);
             return None;
         }
-        Some(invoked)
+        Some(&simple.words[modifiers.len()..])
     }
 
-    fn builtin(&mut self, command: Option<Known>, args: &[Word], effects: &[(Touch, Key)]) {
+    // how many loops `break` and `continue` leave: one, or the count they are given
+    fn loop_count(&self, args: &[Word]) -> Option<usize> {
+        match arguments::constants(args, &self.progress.state).as_slice() {
+            [] => Some(1),
+            [Some(count)] => count.parse().ok().filter(|count| *count > 0),
+            _ => None,
+        }
+    }
+
+    fn builtin(
+        &mut self,
+        command: Option<Known>,
+        args: &[Word],
+        reserved: bool,
+        effects: &[(Touch, Key)],
+    ) {
         match command {
             Some(command @ (Known::Alias | Known::Unalias | Known::Disable | Known::Enable)) => {
                 self.alias_command(command, args);
@@ -169,6 +186,7 @@ impl Compiler {
                     self.track_aliases(command, args);
                 }
                 self.apply(effects);
+                self.switch_functions(command, args);
             }
             Some(Known::Unset) => self.unset(args),
             Some(Known::Unfunction) => self.unfunction(args),
@@ -185,7 +203,7 @@ impl Compiler {
             }
             Some(Known::Set) => self.set(args),
             Some(Known::AddZshHook) => self.add_zsh_hook(args, effects),
-            Some(command) if command.declares() => self.declare(command, args),
+            Some(command) if command.declares() => self.declare(command, args, reserved),
             _ => self.apply(effects),
         }
     }
@@ -257,17 +275,20 @@ impl Compiler {
     }
 
     fn unset(&mut self, args: &[Word]) {
-        let flags = flags(args);
-        if flags.contains('f') {
-            self.unfunction(args);
+        let arguments = Arguments::read(args, &self.progress.state, false);
+        if arguments.unknown {
+            self.progress.state.forget_vars();
+            self.progress.state.forget_functions();
             return;
         }
-        for arg in args
-            .iter()
-            .filter(|arg| !arg.text().starts_with(['-', '+']))
-        {
+        let flags = arguments.flags();
+        if flags.contains('f') {
+            self.unfunction_named(&arguments);
+            return;
+        }
+        for operand in &arguments.operands {
             let state = &mut self.progress.state;
-            match expand::arg(arg, state) {
+            match operand.value.clone() {
                 None => state.forget_vars(),
                 Some(pattern) if flags.contains('m') => match glob::Pattern::new(&pattern) {
                     Ok(pattern) => state.unset_matching(|name| pattern.matches(name)),
@@ -285,21 +306,50 @@ impl Compiler {
         }
     }
 
+    // `disable -f` takes a function away; `enable -f` brings back one the build no longer holds
+    fn switch_functions(&mut self, command: Known, args: &[Word]) {
+        let arguments = Arguments::read(args, &self.progress.state, true);
+        let named = arguments.flags().contains('f') || arguments.unknown;
+        match command {
+            Known::Disable if named => self.unfunction_named(&arguments),
+            Known::Enable if named => self.enable_named(&arguments),
+            _ => {}
+        }
+    }
+
+    fn enable_named(&mut self, arguments: &Arguments) {
+        let pattern = arguments.unknown || arguments.flags().contains('m');
+        for operand in &arguments.operands {
+            match &operand.value {
+                Some(name) if !pattern => self.progress.state.define_opaque(name),
+                _ => return self.progress.state.forget_functions(),
+            }
+        }
+        if arguments.unknown {
+            self.progress.state.forget_functions();
+        }
+    }
+
     fn unfunction(&mut self, args: &[Word]) {
-        let flags = flags(args);
-        for arg in args
-            .iter()
-            .filter(|arg| !arg.text().starts_with(['-', '+']))
-        {
-            let value = expand::arg(arg, &self.progress.state);
+        let arguments = Arguments::read(args, &self.progress.state, false);
+        self.unfunction_named(&arguments);
+    }
+
+    // a name or pattern the build cannot compute may be any function
+    fn unfunction_named(&mut self, arguments: &Arguments) {
+        let pattern = arguments.flags().contains('m');
+        if arguments.unknown {
+            return self.progress.state.forget_functions();
+        }
+        for operand in &arguments.operands {
             let functions = self.progress.state.functions.keys().cloned();
-            let removed: Vec<String> = match value {
-                Some(pattern) if flags.contains('m') => match glob::Pattern::new(&pattern) {
+            let removed: Vec<String> = match (operand.value.clone(), pattern) {
+                (None, _) => return self.progress.state.forget_functions(),
+                (Some(name), false) => vec![name],
+                (Some(text), true) => match glob::Pattern::new(&text) {
                     Ok(pattern) => functions.filter(|name| pattern.matches(name)).collect(),
-                    Err(_) => Vec::new(),
+                    Err(_) => return self.progress.state.forget_functions(),
                 },
-                Some(name) => vec![name],
-                None => Vec::new(),
             };
             for name in removed {
                 self.progress.state.remove_function(&name);
@@ -309,10 +359,10 @@ impl Compiler {
     }
 
     fn shift(&mut self, args: &[Word], effects: &[(Touch, Key)]) {
-        let arrays = args
-            .iter()
-            .any(|arg| !arg.text().bytes().all(|byte| byte.is_ascii_digit()));
-        if !arrays {
+        let count = |value: &String| value.bytes().all(|byte| byte.is_ascii_digit());
+        let values = arguments::constants(args, &self.progress.state);
+        let arrays = values.iter().flatten().any(|value| !count(value));
+        if !arrays || values.contains(&None) {
             self.progress.state.set_positional(None);
         }
         self.apply(effects);
@@ -374,9 +424,18 @@ impl Compiler {
             self.touch(Touch::Define, (Namespace::Var, name.to_string()));
             self.progress.state.forget(name);
         }
-        if flags(args).contains('q') {
+        let arguments = Arguments::read(args, &self.progress.state, true);
+        if arguments.flags().contains('q') && !arguments.unknown {
             return;
         }
+        let quiet = arguments.unknown.then(|| self.progress.state.clone());
+        self.change_hooks(cx);
+        if let Some(quiet) = quiet {
+            self.progress.state.merge(&quiet);
+        }
+    }
+
+    fn change_hooks(&mut self, cx: &Cx) {
         let hooks = match self.progress.state.var("chpwd_functions") {
             Var::Array(hooks) => hooks,
             Var::Scalar(hook) => vec![hook],
@@ -455,24 +514,26 @@ impl Compiler {
     fn emulate(&mut self, args: &[Word], effects: &[(Touch, Key)]) {
         let values = self.values(args);
         self.progress.state.options.command(Known::Emulate, &values);
-        if args
-            .iter()
-            .any(|arg| arg.text().starts_with('-') && arg.text().contains('c'))
-        {
+        if values.iter().any(|value| runs_command(value.as_deref())) {
             self.apply(effects);
         }
     }
 
-    fn declare(&mut self, command: Known, args: &[Word]) {
-        let flags = flags(args);
-        let operands = args
-            .iter()
-            .filter(|arg| !arg.text().starts_with(['-', '+']));
+    fn declare(&mut self, command: Known, args: &[Word], reserved: bool) {
+        let arguments = Arguments::read(args, &self.progress.state, true);
+        if arguments.unknown {
+            self.progress.state.forget_vars();
+            if command != Known::Local {
+                self.progress.state.forget_functions();
+            }
+            return;
+        }
+        let flags = arguments.flags();
         if flags.contains('f') {
             if flags.contains(['u', 'U']) {
-                for operand in operands {
-                    match expand::arg(operand, &self.progress.state) {
-                        Some(name) => self.progress.state.define_opaque(&name),
+                for operand in &arguments.operands {
+                    match &operand.value {
+                        Some(name) => self.progress.state.define_opaque(name),
                         None => self.progress.state.forget_functions(),
                     }
                 }
@@ -486,28 +547,22 @@ impl Compiler {
         let global = flags.contains('g') || command == Known::Export;
         let local = command == Known::Local || (self.progress.state.in_function() && !global);
         let array = flags.contains('a') || flags.contains('A');
-        let attribute = attribute(command, args);
+        let attribute = attribute(command, &arguments);
         let exported = match command {
             Known::Export => Some(true),
-            _ => args
-                .iter()
-                .rev()
-                .find_map(|arg| match arg.text().split_at_checked(1) {
-                    Some(("-", flags)) if flags.contains('x') => Some(true),
-                    Some(("+", flags)) if flags.contains('x') => Some(false),
-                    _ => None,
-                }),
+            _ => arguments.switched('x'),
         };
-        let operands: Vec<&Word> = match flags.contains('T') {
-            true => operands.take(2).collect(),
-            false => operands.collect(),
-        };
+        let tied = if flags.contains('T') { 2 } else { usize::MAX };
         let empty = match array {
             true => Var::Array(Vec::new()),
             false => Var::Scalar(String::new()),
         };
-        for operand in operands {
-            let Some(Declared { name, value }) = self.declared_operand(operand) else {
+        for operand in arguments.words().take(tied) {
+            let declared = match reserved {
+                true => self.declared_operand(operand),
+                false => self.declared_argument(operand),
+            };
+            let Some(Declared { name, value }) = declared else {
                 self.progress.state.forget_vars();
                 continue;
             };
@@ -534,10 +589,14 @@ impl Compiler {
                     self.progress.state.set(name, empty.clone());
                 }
                 None if flags.contains('p') => {}
-                None if self.progress.state.var(name) == Var::Unset => {
-                    self.progress.state.set(name, empty.clone());
-                }
-                None => {}
+                None => match self.progress.state.var(name) {
+                    Var::Unset => self.progress.state.set(name, empty.clone()),
+                    Var::Scalar(_) if array => {
+                        self.record_assign(name, local);
+                        self.progress.state.set(name, empty.clone());
+                    }
+                    _ => {}
+                },
             }
             if let Some(attribute) = attribute {
                 self.progress.state.mark(name, attribute);
@@ -546,6 +605,19 @@ impl Compiler {
                 self.progress.state.export(name, exported);
             }
         }
+    }
+
+    // an operand of the builtin, not the reserved word: an argument like any other, which zsh
+    // splits, globs and expands braces in. Known only where that and the assignment agree.
+    fn declared_argument(&self, operand: &Word) -> Option<Declared> {
+        let argument = expand::arg(operand, &self.progress.state)?;
+        let declared = self.declared_operand(operand)?;
+        let assigned = match &declared.value {
+            Some(Var::Scalar(value)) => format!("{}={value}", declared.name),
+            Some(_) => return None,
+            None => declared.name.clone(),
+        };
+        (assigned == argument).then_some(declared)
     }
 
     fn declared_operand(&self, operand: &Word) -> Option<Declared> {
@@ -670,23 +742,8 @@ struct Declared {
     value: Option<Var>,
 }
 
-fn flags(args: &[Word]) -> String {
-    args.iter()
-        .map(Word::text)
-        .filter(|arg| arg.starts_with(['-', '+']))
-        .flat_map(|arg| arg.chars().skip(1))
-        .collect()
-}
-
-fn attribute(command: Known, args: &[Word]) -> Option<Attribute> {
-    let letters = |sign: char| -> String {
-        args.iter()
-            .map(Word::text)
-            .filter(|arg| arg.starts_with(sign))
-            .flat_map(|arg| arg.chars().skip(1))
-            .collect()
-    };
-    let (added, removed) = (letters('-'), letters('+'));
+fn attribute(command: Known, arguments: &Arguments) -> Option<Attribute> {
+    let (added, removed) = (arguments.letters('-'), arguments.letters('+'));
     match () {
         () if matches!(command, Known::Integer | Known::Float) => Some(Attribute::Transformed),
         () if added.contains(['i', 'E', 'F', 'l', 'u', 'L', 'R', 'Z', 'A', 'T']) => {
@@ -697,6 +754,15 @@ fn attribute(command: Known, args: &[Word]) -> Option<Attribute> {
         () if added.contains('U') => Some(Attribute::Unique),
         () => None,
     }
+}
+
+// `typeset` and its like as zsh's reserved words, which read their operands as assignments
+fn reserved(simple: &Simple) -> bool {
+    simple
+        .words
+        .first()
+        .and_then(|word| Known::parse(word.text()))
+        .is_some_and(Known::declares)
 }
 
 fn append(current: Var, value: Var) -> Var {

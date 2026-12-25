@@ -359,7 +359,11 @@ What the build knows after code runs, for the decisions above:
 | A parameter arithmetic reads (`(( $v ))`, `(( v ))`, `[[ $v -eq 1 ]]`) | When the build knows a value that assigns, what it assigns is unknown. A value it does not know is taken as a number. |
 | Pipelines, `&` jobs, coprocs, `( )` and `$( )` | Only the last stage of a pipeline changes the shell. |
 | A call of a function whose body the build read | What the body does with those arguments. |
-| A loop | What a pass may change is unknown at its start, unless its words are known: then each pass is followed, with `break` and `continue`. |
+| A command name, a precommand modifier, an option of a builtin | The word zsh passes, whatever its quoting: `'builtin' 'local' '-a' 'name'` is `builtin local -a name`, and `$flag` is its value when the build knows it. Options are the words before the first that is not one, or before `-` or `--`. An option word the build cannot expand leaves the builtin's options unknown, and with them what it changes; a word that begins with text other than `-` or `+` is never an option. |
+| A declaration of a name with no value (`typeset -a name`) | An unset name is set empty, and a scalar declared an array is emptied. The builtin form (`'typeset'`, `builtin typeset`, `$cmd`) splits, globs and brace-expands its words as zsh does for any command. |
+| A loop | What a pass may change is unknown at its start, unless its words are known: then each pass is followed. `break` and `continue` end the pass where they are in every loop, also with a count of loops. One in a function or file that leaves a loop of its caller, one that leaves a `{ } always { }` block, or one whose count the build cannot read, is code the build cannot read. |
+| `return` | Ends its file or function there; statements after it on the same line do not run. |
+| `disable -f name`, `enable -f name` | The function is gone, and back with a body the build has not read. |
 | A chain of `&&` and `\|\|` | Each path, with the status the build knows on it. |
 | A parameter built only from the option table (`${(kv)options}`, `${(k)options[(R)on]}`) | `eval` of it, or `setopt` or `unsetopt` of its names, restores those options and changes nothing else. |
 | A `source` path with unknown parts | Each file on disk it can name, read for what it sets. |

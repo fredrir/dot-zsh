@@ -6,6 +6,7 @@ use std::ops::Range;
 
 use crate::syntax::{Command, List, Operation, Param, Part, Simple, Word};
 
+use super::arguments::{Arguments, opening};
 use super::ledger::{ANY, Key, Namespace, Touch};
 use super::rules::Helper;
 use super::text::EVAL_FRAMES;
@@ -33,25 +34,17 @@ const TABLES: &[&str] = &[
 
 impl Compiler {
     pub(super) fn alias_command(&mut self, command: Known, args: &[Word]) {
-        let mut flags = String::new();
-        let mut operands = Vec::new();
-        let mut ended = false;
-        for arg in args {
-            match arg.text() {
-                "--" if !ended => ended = true,
-                flag if !ended && flag.len() > 1 && flag.starts_with(['-', '+']) => {
-                    flags.push_str(&flag[1..]);
-                }
-                _ => {
-                    ended = true;
-                    operands.push(arg);
-                }
-            }
+        let arguments = Arguments::read(args, &self.progress.state, true);
+        if arguments.unknown {
+            return self.progress.state.alias_table.forget_all();
         }
+        let flags = arguments.flags();
+        let operands: Vec<&Word> = arguments.words().collect();
         let suffix = flags.contains('s');
-        let values: Vec<Option<String>> = operands
+        let values: Vec<Option<String>> = arguments
+            .operands
             .iter()
-            .map(|operand| expand::arg(operand, &self.progress.state))
+            .map(|operand| operand.value.clone())
             .collect();
         let names: Vec<Option<String>> = operands
             .iter()
@@ -140,9 +133,7 @@ impl Compiler {
             .iter()
             .map(|arg| expand::arg(arg, &self.progress.state))
             .collect();
-        self.alias_effects(&commands, |raw, state| {
-            positional(raw, &values).or_else(|| expand::arg(raw, state))
-        })
+        self.alias_effects(&commands, &values)
     }
 
     pub(super) fn aliased(&mut self, simple: &Simple, cx: &Cx) -> bool {
@@ -185,18 +176,17 @@ impl Compiler {
 
     pub(super) fn alias_unfollowed(&mut self, lists: &[List]) {
         let commands = alias_commands(lists);
-        if !commands.is_empty()
-            && !self.alias_effects(&commands, |raw, state| expand::arg(raw, state))
-        {
+        if !commands.is_empty() && !self.alias_effects(&commands, &[]) {
             self.progress.state.alias_table.forget_all();
         }
     }
 
-    fn alias_effects(
-        &mut self,
-        commands: &[Vec<Word>],
-        resolve: impl Fn(&Word, &crate::eval::state::State) -> Option<String>,
-    ) -> bool {
+    // the aliases the `alias` and `unalias` commands of a body set and remove, run with `called` as its arguments
+    fn alias_effects(&mut self, commands: &[Vec<Word>], called: &[Option<String>]) -> bool {
+        let resolve = |raw: &Word, state: &crate::eval::state::State| {
+            positional(raw, called).or_else(|| expand::arg(raw, state))
+        };
+        let first = |operand: &Word| opening(operand, &|param| argument(param, called));
         let mut names = Vec::new();
         for words in commands {
             let Some((command, operands)) = words.split_first() else {
@@ -206,11 +196,15 @@ impl Compiler {
             let mut flags = String::new();
             let mut ended = false;
             for operand in operands {
-                let text = operand.text();
-                if !ended && text.len() > 1 && text.starts_with(['-', '+']) {
-                    ended |= text == "--";
-                    flags.push_str(&text[1..]);
-                    continue;
+                match resolve(operand, &self.progress.state) {
+                    _ if ended => {}
+                    Some(flag) if flag.len() > 1 && flag.starts_with(['-', '+']) => {
+                        ended |= flag == "--";
+                        flags.push_str(&flag[1..]);
+                        continue;
+                    }
+                    None if matches!(first(operand), None | Some('-' | '+')) => return false,
+                    _ => {}
                 }
                 ended = true;
                 let raw = match command {
@@ -619,6 +613,20 @@ fn take(name: &mut String, text: &str) -> bool {
             false
         }
     }
+}
+
+// a positional parameter of the call, where the body is run with arguments
+fn argument(param: &Param, called: &[Option<String>]) -> Option<String> {
+    let plain = param.subscript.is_none() && matches!(param.operation, Operation::None);
+    let index: usize = param
+        .name
+        .parse()
+        .ok()
+        .filter(|_| plain && !called.is_empty())?;
+    called
+        .get(index.checked_sub(1)?)
+        .cloned()
+        .unwrap_or(Some(String::new()))
 }
 
 fn positional(raw: &Word, values: &[Option<String>]) -> Option<String> {
