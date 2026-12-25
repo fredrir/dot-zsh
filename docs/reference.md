@@ -206,6 +206,8 @@ The build compiles the wordcode file (`.zwc`) with `$SHELL` if that is zsh, else
 
 A command that exits with an error is kept as a failure, like output. A command that could not start or finish is not kept; `cached_eval` of it is left to run. A command run only to read `ZDOTDIR` from `~/.zshenv` is kept like the rest.
 
+Two kinds of entry the cache does not hold yet are not waited for while a target compiles. zsh's checks of alias expansions are asked together once the target is compiled: a few zsh processes, each running its checks in turn, every check in a subshell of its own whose output is read apart from the others', so none sees what another did or adds to what another printed. A check zsh did not answer this way is asked again on its own. Completion-file jobs run beside the compile. The compile goes on as if zsh read each expansion as the build does and each job wrote its file. When all of that held, each answer is kept as it would be had the build waited for it. When any did not, the build drops that compile, with every question it asked, and compiles the target again, waiting for each answer. Nothing the dropped compile ran is run again, except a job that failed: it runs a second time, on its own, before it is left to runtime, since the failure is kept only when the job fails with nothing running beside it.
+
 ### Unchanged inputs
 
 `inputs.json` holds every question the last build asked outside itself, each with a 64-bit digest of the answer, and the line and notes that build printed for each target. The questions are:
@@ -294,7 +296,7 @@ The compiler walks each target's startup code in execution order and tracks the 
 
 1. When [nothing the last build read has changed](#unchanged-inputs), print what it printed and stop.
 2. Read the config, ambient variables, hostname, `PATH`, and the build cache; find the zsh used for wordcode.
-3. Compute the login block when `system = true`; the `env` files are analyzed so their aliases are known while the global files are analyzed. Then compile the target's `source`.
+3. Compute the login block when `system = true`; the `env` files are analyzed so their aliases are known while the global files are analyzed. Then compile the target's `source`; alias checks and completion-file jobs the cache does not hold are settled once it is compiled (see [Build cache](#build-cache)).
 4. Place completion scripts, record the zsh-autosuggestions binding, and emit the bundle.
 5. Unless `--dry-run`, write the bundle, completion files, wordcode, origins, and guard; refresh completion dumps; write the helpers file; save the cache. A file is written only when its text changes, to a hidden staging file in its directory that is synced to disk and then renamed over it.
 6. Unless `--dry-run`, read each output again and, when nothing is left to change, write `inputs.json`.
@@ -343,7 +345,7 @@ A call the build cannot compile stays as written and is [code the build cannot r
 | `$(command -v name)` | Path on the build search path; kept for functions, aliases, builtins, function bodies, and loops. |
 | `compinit [-i] [-u] [-d FILE]` | `compinit -C` while the dump's stamp holds; see [Completion dump](#completion-dump). |
 | `command rm -f FILE...` | Runs `rm` only when a file is there; `FILE` is plain, or double-quoted with only `$`, `{`, `}` expansions. |
-| Background job writing `"$ZSH_CACHE_DIR/completions/_NAME"` | Run once by the build against a scratch cache, with `NAME` on the search path; its file is written by the build, and a `source` of it compiles the text written; the bundle runs the job only when the file is missing. Kept when it reads a zstyle set before it. |
+| Background job writing `"$ZSH_CACHE_DIR/completions/_NAME"` | Run once by the build against a scratch cache, with `NAME` on the search path, beside the rest of the compile and any other such job; its file is written by the build, and a `source` of it compiles the text written; the bundle runs the job only when the file is missing. A job that fails is run a second time on its own before it is left to runtime (see [Build cache](#build-cache)). Kept when it reads a zstyle set before it. |
 
 ### Build-time decisions
 

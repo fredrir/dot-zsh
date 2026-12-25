@@ -1222,3 +1222,48 @@ fn an_oh_my_zsh_section_not_known_here_is_reported_and_keeps_its_metadata_reads(
         &state(root.path(), false, &[]),
     );
 }
+
+#[test]
+fn a_here_document_before_a_guarded_compinit_keeps_its_text() {
+    let call = "cat <<EOF >/dev/null && compinit -u\ntext\nEOF";
+    let root = with_omz(&plain(COMPLETIONS, call));
+    assert!(build(root.path()).success());
+    let text = bundle(root.path());
+    assert!(text.contains("\ntext\nEOF\n"), "{text}");
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+}
+
+#[test]
+fn a_directory_replaced_by_a_link_takes_the_full_path() {
+    let root = with_omz(&plain(COMPLETIONS, "compinit"));
+    fs::create_dir(root.path().join("other")).unwrap();
+    settle();
+    assert!(build(root.path()).success());
+    startup(root.path(), true);
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+    let completions = root.path().join("completions");
+    fs::rename(&completions, root.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(root.path().join("other"), &completions).unwrap();
+    assert_eq!(startup(root.path(), true), comps(":", FULL));
+}
+
+#[test]
+fn verify_writes_no_stamp_beside_a_dump_compinit_keeps_at_its_default() {
+    let root = with_omz(&plain(COMPLETIONS, "compinit"));
+    let rc = root.path().join("zsh/rc.zsh");
+    let text = fs::read_to_string(&rc)
+        .unwrap()
+        .replace("[[ -z $NO_BUNDLE &&", "[[ -z $NO_BUNDLE$DOT_ZSH_SKIP &&");
+    fs::write(&rc, text).unwrap();
+    fs::write(root.path().join(".zshrc"), "source $HOME/zsh/rc.zsh\n").unwrap();
+    assert!(dot_zsh(root.path(), &[]).success());
+    startup(root.path(), true);
+    let stamp = root.path().join(".zcompdump.fpath");
+    assert!(stamp.is_file());
+    fs::remove_file(&stamp).unwrap();
+    let dump = fs::read(root.path().join(".zcompdump")).unwrap();
+    let verified = dot_zsh(root.path(), &["verify", "--json"]);
+    assert_eq!(verified.stdout, MATCHES, "{verified:?}");
+    assert_eq!(fs::read(root.path().join(".zcompdump")).unwrap(), dump);
+    assert!(!stamp.exists());
+}

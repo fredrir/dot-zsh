@@ -1,7 +1,7 @@
 //! dot-zsh's own syntax tree, built from the parser's tree by `shucked::parse`.
 
 use std::borrow::Cow;
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -285,7 +285,55 @@ pub(crate) enum BraceKind {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Program {
-    pub lists: Vec<List>,
+    pub lists: Lists,
+}
+
+/// The lists of a program, which its clones share until one changes them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Lists(Arc<Vec<List>>);
+
+impl Deref for Lists {
+    type Target = Vec<List>;
+
+    fn deref(&self) -> &Vec<List> {
+        &self.0
+    }
+}
+
+impl DerefMut for Lists {
+    fn deref_mut(&mut self) -> &mut Vec<List> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<Vec<List>> for Lists {
+    fn from(lists: Vec<List>) -> Self {
+        Self(Arc::new(lists))
+    }
+}
+
+impl FromIterator<List> for Lists {
+    fn from_iter<I: IntoIterator<Item = List>>(lists: I) -> Self {
+        Self(Arc::new(lists.into_iter().collect()))
+    }
+}
+
+impl IntoIterator for Lists {
+    type Item = List;
+    type IntoIter = std::vec::IntoIter<List>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::unwrap_or_clone(self.0).into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Lists {
+    type Item = &'a List;
+    type IntoIter = std::slice::Iter<'a, List>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
 }
 
 #[derive(Debug, Clone)]

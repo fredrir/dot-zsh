@@ -165,7 +165,7 @@ impl Lower<'_> {
             Node::Builtin(node) => return Command::Simple(self.builtin(node, redirects)),
             Node::Decl(node) => return Command::Simple(self.declaration(node, redirects)),
             Node::Binary(_) => Command::Group(Program {
-                lists: vec![self.list(stmt)],
+                lists: vec![self.list(stmt)].into(),
             }),
             Node::Compound(node) => self.compound(node),
             Node::Function(node) => Command::Function(Function {
@@ -198,7 +198,7 @@ impl Lower<'_> {
                 self.program(&group.body)
             }
             _ => Program {
-                lists: vec![self.list(stmt)],
+                lists: vec![self.list(stmt)].into(),
             },
         }
     }
@@ -268,7 +268,7 @@ impl Lower<'_> {
             ),
             CompoundCommand::Conditional(node) => Command::Cond(self.cond(&node.expression)),
             CompoundCommand::Coproc(node) => Command::Group(Program {
-                lists: vec![self.list(&node.body)],
+                lists: vec![self.list(&node.body)].into(),
             }),
             CompoundCommand::Always(node) => Command::Try(Try {
                 body: self.program(&node.body),

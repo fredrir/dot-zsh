@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use super::*;
+use crate::eval::options::{Held, TableRead};
 
 fn state() -> State {
     State::new(
@@ -168,4 +169,247 @@ fn positional_parameters_and_zero_follow_the_frame() {
     assert_eq!(state.var("0"), Var::Scalar("f".into()));
     state.pop_frame();
     assert_eq!(state.var("0"), Var::Scalar("/x.zsh".into()));
+}
+
+// `merge` as it was before states shared their maps: every name either side
+// holds, one at a time
+fn merged_one_by_one(mine: &State, other: &State) -> State {
+    let mut state = mine.clone();
+    if state.forgotten != other.forgotten {
+        state.forget_vars();
+    }
+    for (frame, other) in state.frames.iter_mut().zip(&other.frames) {
+        if frame.positional != other.positional {
+            frame.positional = None;
+        }
+    }
+    if state.zero != other.zero {
+        state.zero = None;
+    }
+    let names: BTreeSet<String> = state
+        .vars
+        .keys()
+        .chain(other.vars.keys())
+        .cloned()
+        .collect();
+    for name in names {
+        let (mine, theirs) = (state.var(&name), other.var(&name));
+        if mine == theirs && mine != Var::Unknown {
+            continue;
+        }
+        let roots = |state: &State| match state.var(&name) {
+            Var::Unknown => state.root_causes(&name),
+            _ => BTreeSet::new(),
+        };
+        let mut joined = roots(&state);
+        joined.extend(roots(other));
+        if joined != BTreeSet::from([name.clone()]) {
+            state.causes.insert(name.clone(), joined);
+        }
+        state.vars.insert(name, Var::Unknown);
+    }
+    if state.path != other.path {
+        state.path = None;
+    }
+    let union = |names: &mut Names, other: &Names| {
+        names.names.extend(other.names.iter().cloned());
+        names.any |= other.any;
+    };
+    union(&mut state.exported, &other.exported);
+    for (name, attribute) in &other.attributes {
+        let strongest = strongest(state.attributes.get(name).copied(), *attribute);
+        state.attributes.insert(name.clone(), strongest);
+    }
+    state.options.merge(&other.options);
+    let theirs = |name: &String| other.functions.get(name);
+    let redefined: Vec<String> = state
+        .functions
+        .iter()
+        .filter(|(name, function)| theirs(name).is_some_and(|other| other != *function))
+        .map(|(name, _)| name.clone())
+        .collect();
+    state
+        .functions
+        .retain(|name, function| theirs(name) == Some(function));
+    state.opaque.names.extend(redefined);
+    union(&mut state.opaque, &other.opaque);
+    state.aliases.retain(|name| other.aliases.contains(name));
+    state.alias_table.merge(&other.alias_table);
+    state.omz_alias_styles |= other.omz_alias_styles;
+    union(&mut state.styles, &other.styles);
+    state
+        .shapes
+        .retain(|name, shape| other.shape(name) == Some(shape.as_str()));
+    state
+        .snapshots
+        .retain(|name, snapshot| other.snapshots.get(name) == Some(snapshot));
+    state
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(self.0 >> 33).unwrap() % sides
+    }
+
+    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[self.roll(from.len())]
+    }
+}
+
+const NAMES: &[&str] = &[
+    "A",
+    "B",
+    "C",
+    "x",
+    "y",
+    "PATH",
+    "path",
+    "FPATH",
+    "fpath",
+    "1",
+    "HOMEBREW_PREFIX",
+    "argv",
+];
+
+fn value(dice: &mut Dice) -> Var {
+    match dice.roll(5) {
+        0 => Var::Unknown,
+        1 => Var::Unset,
+        2 => Var::Array(vec!["/a".into(), "/b".into(), "/a".into()]),
+        _ => Var::Scalar(dice.pick(&["1", "2", "/a:/b:/a"]).into()),
+    }
+}
+
+fn change(state: &mut State, dice: &mut Dice) {
+    let name = dice.pick(NAMES);
+    let attribute = [
+        Attribute::Unique,
+        Attribute::Transformed,
+        Attribute::Readonly,
+    ];
+    match dice.roll(24) {
+        0..=5 => state.set(name, value(dice)),
+        6 => state.forget(name),
+        7 => state.mark(name, attribute[dice.roll(3)]),
+        8 => state.export(name, dice.roll(2) == 0),
+        9 => state.set_shape(name, dice.pick(&["/\u{1}", "x\u{1}"]).into()),
+        10 => state.set_causes(name, &[dice.pick(NAMES).to_string()]),
+        11 => state.set_snapshot(
+            name,
+            Snapshot {
+                held: Held::OptionNames(TableRead::OnNames),
+                options: Options::default(),
+                aliases: Some(dice.roll(2) == 0),
+            },
+        ),
+        12 => state.define_function(
+            dice.pick(&["f", "g", "h"]),
+            Function {
+                file: PathBuf::from(dice.pick(&["/one", "/two"])),
+                fingerprint: dice.roll(2) as u64,
+                body: Rc::default(),
+            },
+        ),
+        13 => state.define_opaque(dice.pick(&["f", "g", "h"])),
+        14 => state.remove_function(dice.pick(&["f", "g", "h"])),
+        15 => state.prepend_path(&[PathBuf::from(dice.pick(&["/opt/bin", "/usr/bin"]))]),
+        16 => {
+            state.push_frame();
+            state.declare_local(name);
+            state.set_positional(Some(vec![dice.pick(&["a", "b"]).into()]));
+            state.set(name, value(dice));
+            if dice.roll(2) == 0 {
+                state.pop_frame();
+            }
+        }
+        17 => state.define_style((dice.roll(3) > 0).then(|| dice.pick(&["one", "two"]))),
+        18 => {
+            let alias = dice.pick(&["ll", "la", "gs"]);
+            match dice.roll(3) {
+                0 => state.aliases.remove(alias),
+                _ => state.aliases.insert(alias.to_string()),
+            };
+        }
+        19 => state
+            .options
+            .switch(dice.pick(&["extendedglob", "allexport"]), dice.roll(2) == 0),
+        20 => state.unset_matching(|candidate| candidate == name),
+        21 => {
+            state.set_zero(Some(dice.pick(&["/x.zsh", "f"]).into()));
+        }
+        22 if dice.roll(6) == 0 => state.forget_vars(),
+        23 if dice.roll(6) == 0 => state.forget_functions(),
+        _ => state.omz_alias_styles |= dice.roll(8) == 0,
+    }
+}
+
+#[test]
+fn merging_leaves_what_merging_name_by_name_left() {
+    for seed in 0..3000 {
+        let mut dice = Dice(seed);
+        let mut base = state();
+        for _ in 0..dice.roll(12) {
+            change(&mut base, &mut dice);
+        }
+        let (mut left, mut right) = (base.clone(), base.clone());
+        for _ in 0..dice.roll(6) {
+            change(&mut left, &mut dice);
+        }
+        for _ in 0..dice.roll(6) {
+            change(&mut right, &mut dice);
+        }
+        let expected = merged_one_by_one(&left, &right);
+        let mut merged = left.clone();
+        merged.merge(&right);
+        assert_eq!(merged, expected, "seed {seed}");
+        let mut again = merged.clone();
+        again.merge(&merged);
+        assert_eq!(again, merged_one_by_one(&merged, &merged), "seed {seed}");
+    }
+}
+
+#[test]
+fn a_clone_shares_what_neither_state_has_written_since() {
+    let mut first = state();
+    first.set("A", Var::Scalar("1".into()));
+    first.define_opaque("f");
+    first.set("gone", Var::Unknown);
+    first.set_shape("gone", "/\u{1}".into());
+    let mut second = first.clone();
+    assert!(second.vars.same(&first.vars) && second.functions.same(&first.functions));
+
+    second.set("A", Var::Scalar("1".into()));
+    second.export("B", false);
+    second.remove_function("g");
+    second.merge(&first);
+    assert!(second.vars.same(&first.vars) && second.shapes.same(&first.shapes));
+    assert!(second.exported.names.same(&first.exported.names));
+    assert!(second.opaque.names.same(&first.opaque.names));
+
+    second.set("A", Var::Scalar("2".into()));
+    assert!(!second.vars.same(&first.vars) && second.shapes.same(&first.shapes));
+    assert_eq!(first.var("A"), Var::Scalar("1".into()));
+    second.merge(&first);
+    assert_eq!(second.var("A"), Var::Unknown);
+    assert_eq!(first.var("A"), Var::Scalar("1".into()));
+}
+
+#[test]
+fn a_name_local_on_one_path_only_is_unknown_once_the_frame_ends() {
+    let mut declared = state();
+    declared.set("x", Var::Scalar("outer".into()));
+    declared.push_frame();
+    let mut assigned = declared.clone();
+    assigned.set("x", Var::Scalar("changed".into()));
+    declared.declare_local("x");
+    declared.set("x", Var::Scalar("5".into()));
+    declared.merge(&assigned);
+    declared.pop_frame();
+    assert_eq!(declared.var("x"), Var::Unknown);
 }
