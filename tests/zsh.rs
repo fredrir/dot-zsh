@@ -942,6 +942,67 @@ fn command_tests_decided_at_build_time_leave_only_the_code_that_runs() {
     );
 }
 
+const LISTED: &str = r#"has_cmd plain && plain=1
+(( $+commands[folder] )) && folder=1
+has_cmd behind && behind=1
+has_cmd dotted && dotted=1
+has_cmd Probe && miscased=1
+has_cmd probe && found=1
+look() { (( $+commands[$1] )) }
+look tool
+unhash tool
+has_cmd tool && unhashed=1
+path=("$HOME/bin" /usr/bin /bin)
+commands[made]=/bin/ls
+has_cmd made && made=1
+path=("$HOME/bin" /usr/bin /bin)
+unsetopt hash_list_all
+has_cmd probe && unscanned=1
+"#;
+
+#[test]
+fn a_name_zsh_lists_but_would_not_run_is_left_to_zsh() {
+    let root = fixture();
+    let bin = root.path().join("bin");
+    fs::write(bin.join("plain"), "not a program\n").unwrap();
+    fs::create_dir(bin.join("folder")).unwrap();
+    fs::write(bin.join("behind"), "not a program\n").unwrap();
+    fs::create_dir_all(root.path().join("more")).unwrap();
+    executable(&root.path().join("more/behind"), "#!/bin/sh\n");
+    fs::create_dir_all(root.path().join("other")).unwrap();
+    executable(&root.path().join("other/dotted"), "#!/bin/sh\n");
+    fs::write(
+        root.path().join("zsh/parts/45-path.zsh"),
+        "path+=(\"$HOME/more\" \"$HOME/bin/../other\")\n",
+    )
+    .unwrap();
+    fs::write(root.path().join("zsh/parts/50-listed.zsh"), LISTED).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    for kept in [
+        "has_cmd plain && plain=1\n",
+        "(( $+commands[folder] )) && folder=1\n",
+        "has_cmd behind && behind=1\n",
+        "has_cmd dotted && dotted=1\n",
+        "has_cmd tool && unhashed=1\n",
+        "has_cmd made && made=1\n",
+        "has_cmd probe && unscanned=1\n",
+    ] {
+        assert!(bundle.contains(kept), "{kept}: {bundle}");
+    }
+    assert!(bundle.contains("\nfound=1\n"), "{bundle}");
+    let report = same(
+        root.path(),
+        r#"print -r -- "plain=$plain folder=$folder behind=$behind dotted=${dotted-no} miscased=${miscased-no} found=$found unhashed=${unhashed-no} made=$made unscanned=${unscanned-no}""#,
+    );
+    assert!(
+        report.contains("plain=1 folder=1 behind=1 dotted=no")
+            && report.contains("found=1 unhashed=no made=1 unscanned=no"),
+        "{report}"
+    );
+}
+
 const LOOKUPS: &str = "editor=\"$(command -v probe)\"\nmode=$(emulate)\n";
 
 #[test]

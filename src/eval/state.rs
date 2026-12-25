@@ -2,11 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use glob::Pattern;
+
 use super::expand::{Env, Var};
 use super::options::{Opt, Options, Snapshot};
+use crate::exec::observe;
 use crate::syntax::List;
 
 const SPECIAL: &[&str] = &[
@@ -334,6 +338,9 @@ impl State {
 
     pub(crate) fn forget(&mut self, name: &str) {
         self.set(name, Var::Unknown);
+        if name.split('[').next() == Some("commands") {
+            self.path = None;
+        }
     }
 
     pub(crate) fn shape(&self, name: &str) -> Option<&str> {
@@ -465,6 +472,33 @@ impl State {
                 .map(|dir| dir.join(name))
                 .find(|candidate| is_executable(candidate)),
         )
+    }
+
+    /// What zsh's command table holds for `name` once it has scanned the search
+    /// path: the first directory that lists the name, given only when that entry
+    /// is also the file zsh would run, so the answer is the same however the
+    /// table came to hold it. `None` when the two differ, or when the build does
+    /// not know the search path or that zsh scans all of it.
+    #[allow(clippy::option_option)]
+    pub(crate) fn listed(&self, name: &str) -> Option<Option<String>> {
+        let scans = self.options.get(Opt::HashListAll) == Some(true);
+        if name.is_empty() || name.contains('/') || !scans {
+            return None;
+        }
+        for dir in self.path.as_ref()? {
+            let dir = dir.to_str()?;
+            if !dir.starts_with('/') {
+                continue;
+            }
+            let file = format!("{dir}/{name}");
+            if absent(Path::new(&file))? {
+                continue;
+            }
+            let runs =
+                scanned(dir) && names(Path::new(dir), name) && is_executable(Path::new(&file));
+            return runs.then_some(Some(file));
+        }
+        Some(None)
     }
 
     pub(crate) fn push_frame(&mut self) {
@@ -684,7 +718,27 @@ pub(crate) fn search_path(value: &OsStr) -> Vec<PathBuf> {
 }
 
 fn is_executable(path: &Path) -> bool {
-    crate::exec::observe::is_executable(path)
+    observe::is_executable(path)
+}
+
+fn absent(path: &Path) -> Option<bool> {
+    match observe::symlink_metadata(path) {
+        Ok(_) => Some(false),
+        Err(error) => {
+            matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory).then_some(true)
+        }
+    }
+}
+
+// zsh scans a directory for its table when the name is absolute with no `.` or `..` part
+fn scanned(dir: &str) -> bool {
+    dir.starts_with('/') && !dir.split('/').any(|part| matches!(part, "." | ".."))
+}
+
+// a directory listing gives the name as it is spelled, and never `.` or `..`
+fn names(dir: &Path, name: &str) -> bool {
+    observe::read_dir_matching(dir, &Pattern::escape(name))
+        .is_ok_and(|entries| entries.flatten().any(|entry| entry.file_name() == name))
 }
 
 #[cfg(test)]

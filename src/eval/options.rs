@@ -18,6 +18,7 @@ pub(crate) enum Opt {
     GlobDots,
     GlobStarShort,
     GlobSubst,
+    HashListAll,
     IgnoreBraces,
     KshArrays,
     KshGlob,
@@ -47,6 +48,7 @@ const OPTIONS: &[(&str, Opt, bool)] = &[
     ("globdots", Opt::GlobDots, false),
     ("globstarshort", Opt::GlobStarShort, false),
     ("globsubst", Opt::GlobSubst, false),
+    ("hashlistall", Opt::HashListAll, true),
     ("ignorebraces", Opt::IgnoreBraces, false),
     ("ksharrays", Opt::KshArrays, false),
     ("kshglob", Opt::KshGlob, false),
@@ -69,7 +71,7 @@ const SYNONYMS: &[(&str, Opt, bool)] = &[
 ];
 
 // options `emulate` without `-R` leaves as they are
-const KEPT_BY_EMULATE: &[Opt] = &[Opt::CaseGlob, Opt::MarkDirs];
+const KEPT_BY_EMULATE: &[Opt] = &[Opt::CaseGlob, Opt::HashListAll, Opt::MarkDirs];
 
 const LETTERS: &[(char, &str)] = &[
     ('0', "correct"),

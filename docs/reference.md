@@ -344,6 +344,8 @@ The bundle is the startup code for the machine as the build saw it. What the bui
 | The text of a file | Inlined files. |
 | What a command prints | `[fold].commands` and `cached_eval`; see [Build cache](#build-cache). |
 
+A name is a command on the search path when the first directory of `path` that lists it holds it as a program zsh can run. That is what `$commands[name]` gives in a shell that has run nothing by that name, and what zsh runs. Where the two would differ the lookup is left to zsh: the entry is a directory, a file without an execute bit, or a name spelled in another case; the directory's name is not absolute or has a `.` or `..` part; `unhash`, `hash name=value` or an assignment to `commands` came before; or `hash_list_all` is not known to be on.
+
 A command installed, a directory made, or a file added to a globbed directory after the build is not in the bundle. Run `dot-zsh` again; `dot-zsh verify` warns `<bundle>: stale` for a bundle a build would rewrite.
 
 ### Build state

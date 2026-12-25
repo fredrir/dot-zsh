@@ -62,7 +62,7 @@ impl Compiler {
                             && self.helper_matches(Helper::HasCmd) =>
                     {
                         let name = expand::arg(name, self.env(decide))?;
-                        Some(self.progress.state.command(&name)?.is_some())
+                        Some(self.progress.state.listed(&name)?.is_some())
                     }
                     [test, left, operator, right, close]
                         if test.text() == "["
@@ -195,13 +195,13 @@ impl Compiler {
         }
         if let Some(name) = command_test_expansion(expr) {
             let name = expand::scalar(&script::word(name), self.env(decide))?;
-            return Some(self.progress.state.command(&name)?.is_some());
+            return Some(self.progress.state.listed(&name)?.is_some());
         }
         if let Some(number) = self.number(expr, decide) {
             return Some(number);
         }
         let (name, negated) = walk::command_test(expr)?;
-        Some(self.progress.state.command(name)?.is_some() != negated)
+        Some(self.progress.state.listed(name)?.is_some() != negated)
     }
 
     // one `${...}` expansion whose value is a decimal number: no name to assign, no operator to apply

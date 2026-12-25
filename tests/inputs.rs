@@ -149,6 +149,9 @@ const SOURCES: &[(&str, Change)] = &[
     ("a command that appeared on the path", |home| {
         executable(&home.join("bin/tool"), "#!/bin/sh\n");
     }),
+    ("a file by a command's name that is no program", |home| {
+        fs::write(home.join("bin/tool"), "").unwrap();
+    }),
     ("a directory a test asks about", |home| {
         fs::create_dir(home.join("conf/dir")).unwrap();
     }),
