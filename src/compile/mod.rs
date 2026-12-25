@@ -14,6 +14,7 @@ mod exits;
 mod functions;
 mod inputs;
 mod ledger;
+mod listings;
 mod lookups;
 mod loops;
 mod refusals;
@@ -53,6 +54,7 @@ use scope::{Cx, Mode, Origin};
 use system::AliasChange;
 
 pub(crate) use inputs::Ownership;
+pub(crate) use listings::unlisted;
 pub(crate) use text::eval_statement;
 
 pub(crate) const RESUME: &str = "TRY_BLOCK_ERROR=0";

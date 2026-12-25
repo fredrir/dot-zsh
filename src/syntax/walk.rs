@@ -134,6 +134,67 @@ fn command<'a>(cmd: &'a Command, depth: usize, out: &mut Vec<(usize, &'a Command
     }
 }
 
+/// The words of a simple command: its assignments, arguments and redirections.
+pub(crate) fn parts(simple: &Simple) -> Vec<&Word> {
+    let mut out = Vec::new();
+    simple_words(simple, &mut |word| out.push(word));
+    out
+}
+
+/// Every simple command of the lists, those of function bodies and subshells
+/// too; not those inside a command or process substitution.
+pub(crate) fn simples(lists: &[List]) -> Vec<&Simple> {
+    let mut out = Vec::new();
+    gather_simples(lists, &mut out);
+    out
+}
+
+fn gather_simples<'a>(lists: &'a [List], out: &mut Vec<&'a Simple>) {
+    for pipe in lists.iter().flat_map(pipes) {
+        command_simples(&pipe.command, out);
+    }
+}
+
+fn command_simples<'a>(cmd: &'a Command, out: &mut Vec<&'a Simple>) {
+    match cmd {
+        Command::Simple(simple) => out.push(simple),
+        Command::Subshell(body) | Command::Group(body) => gather_simples(&body.lists, out),
+        Command::For(node) => gather_simples(&node.body.lists, out),
+        Command::Repeat(node) => gather_simples(&node.body.lists, out),
+        Command::Function(node) => gather_simples(&node.body.lists, out),
+        Command::While(node) => {
+            gather_simples(&node.cond.lists, out);
+            gather_simples(&node.body.lists, out);
+        }
+        Command::If(node) => {
+            gather_simples(&node.cond.lists, out);
+            gather_simples(&node.then.lists, out);
+            for (cond, body) in &node.elif {
+                gather_simples(&cond.lists, out);
+                gather_simples(&body.lists, out);
+            }
+            if let Some(body) = &node.else_ {
+                gather_simples(&body.lists, out);
+            }
+        }
+        Command::Case(node) => node
+            .arms
+            .iter()
+            .for_each(|arm| gather_simples(&arm.body.lists, out)),
+        Command::Try(node) => {
+            gather_simples(&node.body.lists, out);
+            gather_simples(&node.always.lists, out);
+        }
+        Command::Redirected(inner, _) => command_simples(inner, out),
+        Command::Time(Some(timed)) => {
+            for pipe in sublist_pipes(timed) {
+                command_simples(&pipe.command, out);
+            }
+        }
+        Command::Time(None) | Command::Cond(_) | Command::Arith(_) => {}
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Return {
     pub depth: Option<usize>,

@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::syntax::{Command, Flow, List, Program, Simple, Try};
 
 use super::ledger::{ANY, Namespace};
-use super::{Compiler, Cx, Mode, RESUME, block, rules};
+use super::{Compiler, Cx, Mode, RESUME, block, listings, rules};
 use crate::diag::Diagnostic;
 use crate::eval::alias;
 use crate::eval::expand;
@@ -128,6 +128,13 @@ impl Compiler {
                 candidates
                     .edits
                     .push((range, replacement, Kind::Native(helper)));
+            } else if let Some(replacement) =
+                listings::listed(layer.lists, layer.range.start, text, substitution)
+                    .filter(|_| !self.read_at_runtime(text, cx))
+            {
+                let range = substitution.range.clone();
+                let helper = Kind::Native(Some(listings::HELPER));
+                candidates.edits.push((range, replacement, helper));
             }
         }
         for (range, answer) in self.lookups.iter().filter(|_| place.current) {

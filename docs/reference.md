@@ -31,6 +31,7 @@ Install with `cargo install --locked --git https://github.com/fredrir/dot-zsh`.
   - [Folded commands](#folded-commands)
   - [Deferred code](#deferred-code)
   - [Native rewrites](#native-rewrites)
+  - [Listings](#listings)
   - [Build-time decisions](#build-time-decisions)
   - [What a build fixes](#what-a-build-fixes)
   - [Build state](#build-state)
@@ -316,9 +317,25 @@ A call the build cannot compile stays as written and is [code the build cannot r
 | `$(locale LC_CTYPE)` | `${langinfo[CODESET]}`; runs `locale` when `zsh/langinfo` fails; kept when `locale` prints more than the codeset. |
 | `$(emulate)` | `zsh` at top level; kept once compiled code may change the emulation. |
 | `$(command -v name)` | Path on the build search path; kept for functions, aliases, builtins, function bodies, and loops. |
+| `$(alias ...)`, `$(bindkey ...)`, `$(zle -l ...)` that only list | The builtin runs in the shell that asks, not in a fork of it; see [Listings](#listings). |
 | `compinit [-i] [-u] [-d FILE]` | `compinit -C` while the dump's stamp holds; see [Completion dump](#completion-dump). |
 | `command rm -f FILE...` | Runs `rm` only when a file is there; `FILE` is plain, or double-quoted with only `$`, `{`, `}` expansions. |
 | Background job writing `"$ZSH_CACHE_DIR/completions/_NAME"` | Run once by the build against a scratch cache, with `NAME` on the search path; its file is written by the build, and a `source` of it compiles the text written; the bundle runs the job only when the file is missing. Kept when it reads a zstyle set before it. |
+
+### Listings
+
+zsh forks a copy of the shell for every `$(...)`, also when the command is a builtin that only prints what the shell holds. For these the bundle runs the builtin in the shell itself, with its output in a temporary file that zsh makes and removes, and reads the file as zsh reads a substitution's output. The build decides nothing about the shell's state: the same text is right whatever the aliases and bindings are.
+
+| Part | Rule |
+| --- | --- |
+| Commands | `alias` with any of `-L -m -g -r -s` and names without `=` (any name after `-m`); `bindkey` with no key or one, with `-M keymap` or `-a`, `-L`, `-p prefix`, and `bindkey -l [-L] [keymap ...]`; `zle -l`, `-la`, `-lL` and widget names. Each with or without `builtin` in front. Not `bindkey -e` or `-v`, which also link the main keymap. |
+| Spelling | Words one space apart, each bare (letters, digits, `_ . , : / @ % + -`) or in single quotes (those and `* ^ = [ ]`, brackets in pairs). A parameter, a double-quoted word, a redirection or a second command leaves the substitution as written. |
+| Place | In a word of a command or an assignment, inside double quotes or as the value of a scalar assignment. The command has no redirection and reads none of `$?`, `$status`, `pipestatus`; an assignment that is a command of its own holds no other substitution. Not in `[[ ]]`, a `for` list, a `case` word, or inside another substitution. A statement zsh has to read when it runs, for an alias known on some paths only, is not edited. |
+| Status | An assignment that is a command of its own ends with the builtin's status, 0 or 1, as with the fork. |
+
+At startup the helper `_dot_zsh_listed` runs the substitution as written, fork and all, when it cannot be sure the words are the builtin or cannot capture its output: `zsh/parameter` is not loaded; a word is a global alias; the command word is an alias or a function, or is not a builtin that is enabled and loaded (so `bindkey` before `zsh/zle` is loaded still loads it in the fork only); zsh cannot make a temporary file under `$TMPPREFIX`. The check for that last case makes and removes a here-document's file first, because a zsh that cannot make the file of `=(...)` aborts; each listing therefore makes two files.
+
+What differs from the sources: the two files appear and disappear under `$TMPPREFIX`; `_dot_zsh_listing` keeps the last listing and `_dot_zsh_listed_failed` its status; the helper's commands show under `xtrace`. A listing costs about a third of the fork it replaces, more for a long one, since printing and reading it back cost the same either way.
 
 ### Build-time decisions
 

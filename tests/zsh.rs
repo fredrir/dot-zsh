@@ -2355,6 +2355,119 @@ fn a_name_that_may_be_a_function_is_reported_with_the_statement_that_left_it_so(
     );
 }
 
+const LISTINGS: &str = r#"alias one='echo 1' two="it's"
+alias -g G='| cat'
+binding=$(bindkey '^I')
+typeset saved="$(builtin alias -Lm '[^+]*')"
+key() {
+  typeset -g REPLY="${${$(builtin bindkey '^I')##* }:-none}"
+}
+tab() {
+  REPLY=$(bindkey '^I')
+}
+names() {
+  REPLY=$(alias -L)
+}
+gone() {
+  REPLY=$(alias gone)
+  REPLY+=$?
+}
+kept() {
+  typeset -g REPLY="$(zle -la)" split=($(alias -L)) left="$(alias $1)" bound="$(bindkey -e)"
+}
+"#;
+
+#[test]
+fn a_substitution_that_only_lists_runs_in_the_shell_that_asks() {
+    let root = fixture();
+    fs::write(root.path().join("zsh/parts/50-listings.zsh"), LISTINGS).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    for made in [
+        "binding=${${:-\"$((_dot_zsh_listed(bindkey '^I')))\"}:+\"${_dot_zsh_listing-$(bindkey '^I')}\"}${_dot_zsh_listed_failed:+$( (( 0 )) )}\n",
+        "typeset saved=\"${${:-$((_dot_zsh_listed(builtin alias -Lm '[^+]*')))}:+${_dot_zsh_listing-$(builtin alias -Lm '[^+]*')}}\"\n",
+        "REPLY=\"${${${${:-$((_dot_zsh_listed(builtin bindkey '^I')))}:+${_dot_zsh_listing-$(builtin bindkey '^I')}}##* }:-none}\"\n",
+        "REPLY=\"${${:-$((_dot_zsh_listed(zle -la)))}:+${_dot_zsh_listing-$(zle -la)}}\" split=($(alias -L)) left=\"$(alias $1)\" bound=\"$(bindkey -e)\"\n",
+    ] {
+        assert!(bundle.contains(made), "{made}\n{bundle}");
+    }
+    let all = "print -r -- \"$binding|$saved\"; for f in key tab names gone 'kept one'; do ${=f}; print -r -- \"$f: $REPLY\"; done; print -r -- \"$#split $left\"";
+    let unloaded = same(
+        root.path(),
+        &format!("{all}; zmodload -e zsh/zle; print zle=$?"),
+    );
+    assert!(
+        unloaded.starts_with("\"^I\" expand-or-complete|alias -g G='| cat'\nalias one='echo 1'\n")
+            && unloaded.contains("\ngone: 1\n")
+            && unloaded.ends_with(" one='echo 1'\nzle=1\n"),
+        "{unloaded}"
+    );
+    let loaded = same(root.path(), &format!("zmodload zsh/zle; {all}"));
+    assert!(loaded.contains("\nkey: expand-or-complete\n"), "{loaded}");
+
+    let asked = |script: &str| shell(root.path(), true, script, &[]).stdout;
+    let where_it_ran = "; print -r -- \"$REPLY ${+_dot_zsh_listing}\"";
+    assert_eq!(asked(&format!("gone{where_it_ran}")), "1 1\n");
+    let options = "setopt ksh_arrays sh_word_split no_unset err_return glob_subst rc_quotes";
+    let listed = same(
+        root.path(),
+        &format!("{options}; names; print -r -- \"$REPLY\""),
+    );
+    assert!(listed.starts_with("alias -g G='| cat'\n"), "{listed}");
+    assert_eq!(
+        asked(&format!("{options}; names; print ${{+_dot_zsh_listing}}")),
+        "1\n"
+    );
+    assert_eq!(
+        asked(&format!("zmodload zsh/zle; tab{where_it_ran}")),
+        "\"^I\" expand-or-complete 1\n"
+    );
+    for (otherwise, printed) in [
+        ("tab", "\"^I\" expand-or-complete 0\n"),
+        (
+            "zmodload zsh/zle; bindkey() { print wrapped; builtin bindkey \"$@\" }; tab",
+            "wrapped\n\"^I\" expand-or-complete 0\n",
+        ),
+        (
+            "alias -g -- -L=-m; names; REPLY=${REPLY%%$'\\n'*}",
+            "-L=-m 0\n",
+        ),
+        ("alias alias='print -r -- aliased;'; names", "aliased 0\n"),
+        ("disable alias; names 2>/dev/null", " 0\n"),
+        (
+            "TMPPREFIX=/nonexistent/zsh; names; REPLY=${REPLY%%$'\\n'*}",
+            "alias -g G='| cat' 0\n",
+        ),
+    ] {
+        assert_eq!(
+            same(root.path(), &format!("{otherwise}{where_it_ran}")),
+            printed
+        );
+    }
+}
+
+#[test]
+fn a_statement_zsh_reads_when_it_runs_keeps_its_listing_as_written() {
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/50-listings.zsh"),
+        "[[ -n $UNKNOWN ]] && alias wc='wc -c'\ncount() {\n  REPLY=\"$(alias -L)\"\n  wc -l <<<\"$REPLY\"\n}\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(
+        bundle.contains("\\builtin eval '{ count() {\n  REPLY=\"$(alias -L)\"\n"),
+        "{bundle}"
+    );
+    for unknown in ["", "1"] {
+        let run = |bundle| shell(root.path(), bundle, "count", &[("UNKNOWN", unknown)]).stdout;
+        assert_eq!(run(true), run(false));
+    }
+}
+
 fn completer(root: &Path, name: &str) {
     let body = format!("#!/bin/sh\nprintf '{name}_completion() {{ print -r -- {name} }}\\n'\n");
     executable(&root.join("tools").join(name), &body);
