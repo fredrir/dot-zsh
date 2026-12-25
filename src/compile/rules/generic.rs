@@ -231,10 +231,7 @@ fn native_substitute(
         }
     };
     state.command(&argv[0]).flatten()?;
-    let matches = matches!(
-        compiler.folder.run(argv, state),
-        Ok(Ok(output)) if (substitute.matches)(&output)
-    );
+    let matches = compiler.folder.prints(argv, state, substitute.matches);
     if !matches {
         compiler
             .progress

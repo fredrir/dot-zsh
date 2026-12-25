@@ -61,3 +61,37 @@ fn a_zero_timeout_never_starts_the_command() {
     let error = output(&mut sh("exit 0"), Duration::ZERO).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::TimedOut);
 }
+
+#[test]
+fn a_command_that_closes_its_pipes_is_waited_for_until_it_exits() {
+    let started = Instant::now();
+    let result = output(
+        &mut sh("exec >&- 2>&-; sleep 0.2; exit 3"),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(result.status.code(), Some(3));
+    assert!(started.elapsed() >= Duration::from_millis(200));
+
+    let started = Instant::now();
+    let error = output(
+        &mut sh("exec >&- 2>&-; sleep 30"),
+        Duration::from_millis(50),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_command_is_reaped_within_a_tick_of_closing_its_pipes() {
+    let fastest = (0..20)
+        .map(|_| {
+            let started = Instant::now();
+            output(&mut Command::new("true"), Duration::from_secs(5)).unwrap();
+            started.elapsed()
+        })
+        .min()
+        .unwrap();
+    assert!(fastest < TICK, "{fastest:?}");
+}

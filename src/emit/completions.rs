@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use crate::compile::completions::Completions;
 use crate::diag::{Action, IoContext, Result};
+use crate::exec::observe;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Written {
@@ -41,7 +42,7 @@ impl Completions {
         let Some(dir) = self.dir() else {
             return Changes::default();
         };
-        let existing: Vec<String> = match fs::read_dir(dir) {
+        let existing: Vec<String> = match observe::read_dir(dir) {
             Ok(entries) => entries
                 .filter_map(Result::ok)
                 .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
@@ -61,7 +62,7 @@ impl Completions {
         };
         for (name, text) in self.files() {
             let path = dir.join(name);
-            let current = fs::read_to_string(&path).ok();
+            let current = observe::read_to_string(&path).ok();
             if current.as_deref() == Some(text.as_str()) {
                 continue;
             }

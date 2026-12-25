@@ -9,8 +9,76 @@ use crate::emit::{self, compdump, completions, wordcode};
 use crate::exec;
 use crate::exec::cache::Cache;
 use crate::exec::env::Inherited;
+use crate::exec::observe;
 
-pub(super) struct Writer {
+/// The writes of a build and, after each, a check that writes nothing. What
+/// the check reads and notes is what the next build would, so a build is
+/// settled when its checks found nothing left to change and noted what its
+/// writes did.
+pub(super) struct Passes {
+    writer: Writer,
+    check: Writer,
+    settled: bool,
+}
+
+impl Passes {
+    pub(super) fn new(dry_run: bool) -> Self {
+        Self {
+            writer: Writer::new(dry_run),
+            check: Writer::new(true),
+            settled: !dry_run,
+        }
+    }
+
+    pub(super) fn settled(&self) -> bool {
+        self.settled
+    }
+
+    pub(super) fn target(
+        &mut self,
+        plan: &Plan,
+        artifacts: &Artifacts,
+        notes: &mut Diagnostics,
+    ) -> Result<Written> {
+        if self.writer.dry_run {
+            return self.writer.target(plan, artifacts, notes);
+        }
+        let mut wrote = Diagnostics::default();
+        let written = observe::aside(|| self.writer.target(plan, artifacts, &mut wrote))?;
+        let (warnings, skipped) = wrote.into_parts();
+        if self.settled {
+            let mut checked = Diagnostics::default();
+            let left = self.check.target(plan, artifacts, &mut checked)?.changed;
+            let (again, skipped_again) = checked.into_parts();
+            let same =
+                texts(&again) == texts(&warnings) && texts(&skipped_again) == texts(&skipped);
+            self.settled = !left && same;
+        }
+        for note in warnings {
+            notes.warn(note);
+        }
+        for note in skipped {
+            notes.skip(note);
+        }
+        Ok(written)
+    }
+
+    pub(super) fn helpers(&mut self, path: Option<&Path>) -> Result<()> {
+        observe::aside(|| self.writer.helpers(path))?;
+        self.settled = self.settled && !self.check.helpers(path)?;
+        Ok(())
+    }
+
+    pub(super) fn cache(&self, cache: &Cache) -> Result<()> {
+        observe::aside(|| self.writer.cache(cache))
+    }
+}
+
+fn texts(notes: &[Diagnostic]) -> Vec<String> {
+    notes.iter().map(ToString::to_string).collect()
+}
+
+struct Writer {
     dry_run: bool,
     refreshed: Vec<PathBuf>,
 }
@@ -21,14 +89,14 @@ pub(super) struct Written {
 }
 
 impl Writer {
-    pub(super) fn new(dry_run: bool) -> Self {
+    fn new(dry_run: bool) -> Self {
         Self {
             dry_run,
             refreshed: Vec::new(),
         }
     }
 
-    pub(super) fn target(
+    fn target(
         &mut self,
         plan: &Plan,
         artifacts: &Artifacts,
@@ -66,7 +134,7 @@ impl Writer {
             changed |= stale;
         }
         let refresh = compdump::stale(
-            plan.zdotdir()?,
+            &artifacts.dumps,
             &plan.host,
             artifacts.omz.as_deref(),
             &rebound,
@@ -83,14 +151,14 @@ impl Writer {
         Ok(Written { changed, refreshed })
     }
 
-    pub(super) fn cache(&self, cache: &Cache) -> Result<()> {
+    fn cache(&self, cache: &Cache) -> Result<()> {
         self.apply(|| cache.save().map(drop))
     }
 
-    pub(super) fn helpers(&self, path: Option<&Path>) -> Result<()> {
+    fn helpers(&self, path: Option<&Path>) -> Result<bool> {
         match path {
-            Some(path) => self.sync(path, compile::HELPERS).map(drop),
-            None => Ok(()),
+            Some(path) => self.sync(path, compile::HELPERS),
+            None => Ok(false),
         }
     }
 
@@ -114,7 +182,7 @@ impl Writer {
     }
 
     fn generated<'a>(&self, file: &'a Generated, rebound: &mut Vec<&'a Path>) -> Result<bool> {
-        let current = std::fs::read_to_string(&file.path).ok();
+        let current = observe::read_to_string(&file.path).ok();
         if current.as_deref() == Some(file.text.as_str()) {
             return Ok(false);
         }
@@ -135,7 +203,7 @@ impl Writer {
     }
 
     fn remove(&self, path: &Path) -> Result<bool> {
-        if path.symlink_metadata().is_err() {
+        if !observe::is_present(path) {
             return Ok(false);
         }
         self.apply(|| std::fs::remove_file(path).context(Action::Remove, path))?;
@@ -168,5 +236,5 @@ impl Writer {
 }
 
 fn differs(path: &Path, text: &str) -> bool {
-    std::fs::read_to_string(path).map_or(true, |current| current != text)
+    observe::read_to_string(path).map_or(true, |current| current != text)
 }

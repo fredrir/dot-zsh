@@ -89,6 +89,7 @@ pub(crate) struct Output {
     pub origins: BTreeMap<String, String>,
     pub generated: Vec<regenerate::Generated>,
     pub completions: Completions,
+    pub dumps: Vec<crate::emit::compdump::Place>,
     pub diagnostics: Diagnostics,
     pub inlined: usize,
     pub folded: usize,
@@ -218,6 +219,7 @@ impl Compiler {
             origins,
             generated,
             completions,
+            dumps: self.sticky.dumps.into_iter().collect(),
             diagnostics,
             inlined,
             folded,
@@ -363,7 +365,7 @@ fn read(path: &Path) -> Result<Script> {
 }
 
 fn read_script(path: &Path) -> Result<Script, Declined> {
-    let text = std::fs::read_to_string(path).map_err(Declined::Read)?;
+    let text = crate::exec::observe::read_to_string(path).map_err(Declined::Read)?;
     Script::parse(text).map_err(Declined::Parse)
 }
 

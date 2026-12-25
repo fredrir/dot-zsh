@@ -106,7 +106,12 @@ impl Ownership {
     pub(crate) fn new(config_dir: Option<&Path>, files: &[PathBuf]) -> Self {
         let files: Vec<PathBuf> = files
             .iter()
-            .flat_map(|file| [Some(file.clone()), std::fs::canonicalize(file).ok()])
+            .flat_map(|file| {
+                [
+                    Some(file.clone()),
+                    crate::exec::observe::canonicalize(file).ok(),
+                ]
+            })
             .flatten()
             .collect();
         Self {

@@ -5,6 +5,7 @@ use crate::syntax::{Command, Cond, List, Logic, Part, Program, Simple, Sublist, 
 use super::Compiler;
 use super::rules::{self, Helper};
 use crate::eval::expand::{self, Env, Opaque, Var};
+use crate::exec::observe;
 use crate::exec::probe;
 use crate::syntax::known::Known;
 use crate::syntax::script;
@@ -119,9 +120,9 @@ impl Compiler {
                 let value = value?;
                 match operator.text() {
                     _ if decide == Decide::Commands || !value.starts_with('/') => None,
-                    "-e" | "-a" => Some(Path::new(&value).exists()),
-                    "-f" => Some(Path::new(&value).is_file()),
-                    "-d" => Some(Path::new(&value).is_dir()),
+                    "-e" | "-a" => Some(observe::exists(Path::new(&value))),
+                    "-f" => Some(observe::is_file(Path::new(&value))),
+                    "-d" => Some(observe::is_dir(Path::new(&value))),
                     "-r" => Some(access(&value, nix::unistd::AccessFlags::R_OK)),
                     "-w" => Some(access(&value, nix::unistd::AccessFlags::W_OK)),
                     "-x" => Some(access(&value, nix::unistd::AccessFlags::X_OK)),
@@ -402,5 +403,5 @@ pub(super) enum Decide {
 }
 
 fn access(path: &str, mode: nix::unistd::AccessFlags) -> bool {
-    nix::unistd::access(path, mode).is_ok()
+    observe::access(Path::new(path), mode)
 }

@@ -203,6 +203,38 @@ fn read(words: &[String]) -> Option<String> {
     Some(args.iter().map(|arg| format!(" {arg}")).collect())
 }
 
+/// The dump a `compinit` call names: its own default, or one of its words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dumped {
+    Default,
+    Word(usize),
+}
+
+/// Which argument names the dump, as `compinit` reads its options: the word
+/// after `-d` unless that is an option too. `None` where an option is not
+/// known.
+pub(crate) fn dumped(args: &[Option<String>]) -> Option<Dumped> {
+    let mut dump = Dumped::Default;
+    let mut at = 0;
+    while let Some(arg) = args.get(at) {
+        at += 1;
+        match arg.as_deref()? {
+            "-d" => {
+                let option = |next: &Option<String>| {
+                    matches!(next.as_deref(), Some("-d" | "-f" | "-Q" | "-C"))
+                };
+                if args.get(at).is_some_and(|next| !option(next)) {
+                    dump = Dumped::Word(at);
+                    at += 1;
+                }
+            }
+            "-D" | "-i" | "-u" | "-C" | "-w" => {}
+            _ => break,
+        }
+    }
+    Some(dump)
+}
+
 fn names_a_file(word: &str) -> bool {
     let inner = word
         .strip_prefix('"')

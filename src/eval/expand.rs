@@ -611,7 +611,7 @@ impl Eval<'_> {
             require_literal_leading_dot: true,
         };
         let mut matches = Vec::new();
-        for path in glob::glob_with(&compile(chars, false)?, options).ok()? {
+        for path in crate::exec::observe::glob_with(&compile(chars, false)?, options).ok()? {
             matches.push(path.ok()?.into_os_string().into_string().ok()?);
         }
         matches.sort();
@@ -1041,7 +1041,7 @@ fn real(value: &str) -> Option<String> {
     let mut prefix = PathBuf::from(&absolute);
     let mut rest = Vec::new();
     loop {
-        if let Ok(mut real) = std::fs::canonicalize(&prefix) {
+        if let Ok(mut real) = crate::exec::observe::canonicalize(&prefix) {
             real.extend(rest.iter().rev());
             return real.into_os_string().into_string().ok();
         }

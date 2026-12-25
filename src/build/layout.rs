@@ -15,7 +15,7 @@ use crate::eval::expand::{Env, Var};
 use crate::eval::state::State;
 use crate::exec::cache::{self, Cache};
 use crate::exec::fold::Folder;
-use crate::exec::{probe, process, shell};
+use crate::exec::{observe, probe, process, shell};
 
 const LOCATIONS: [&str; 3] = ["HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"];
 
@@ -30,6 +30,9 @@ pub(crate) struct Layout {
     pub helpers: Option<PathBuf>,
     pub fallback: BTreeMap<String, Option<String>>,
     pub zdotdir: Option<PathBuf>,
+    /// The build cache as reading `~/.zshenv` left it, so that the build
+    /// keeps what that used.
+    pub cache: Option<Cache>,
 }
 
 pub(crate) struct Target {
@@ -49,25 +52,14 @@ pub(crate) struct System {
 
 impl Layout {
     pub(crate) fn load(named: Option<&Path>, environment: &Environment) -> Result<Self> {
-        let file = match named {
-            Some(file) => Some(file.to_path_buf()),
-            None => environment.config_file().filter(|file| file.exists()),
-        };
-        let (config, dir) = match &file {
-            Some(file) => (Config::load(file)?, directory(file)?),
-            None => (Config::default(), None),
-        };
-        let paths = Paths::new(dir, environment.home());
-        let output = match &config.output {
-            Some(output) => paths.path(output)?,
-            None => environment.cache_dir().ok_or(Error::NoHome)?,
-        };
+        let (config, paths, output) = locate(named, environment)?;
         let mut layout = Self {
             helpers: environment.data_dir().map(|dir| dir.join("helpers.zsh")),
             fallback: environment.ambient(&LOCATIONS.map(String::from)),
             system_dir: paths.path(&config.system.dir)?,
             targets: Vec::new(),
             zdotdir: None,
+            cache: None,
             config,
             paths,
             output,
@@ -82,7 +74,7 @@ impl Layout {
         Ok(layout)
     }
 
-    fn read_zdotdir(&self, environment: &Environment) -> Result<Option<PathBuf>> {
+    fn read_zdotdir(&mut self, environment: &Environment) -> Result<Option<PathBuf>> {
         if let Some(dir) = environment.var_os("ZDOTDIR").filter(|dir| !dir.is_empty()) {
             return Ok(Some(PathBuf::from(dir)));
         }
@@ -90,7 +82,7 @@ impl Layout {
             return Ok(None);
         };
         let zshenv = home.join(".zshenv");
-        if !zshenv.exists() {
+        if !observe::exists(&zshenv) {
             return Ok(Some(home));
         }
         Ok(Some(match self.assigned(&zshenv, environment)? {
@@ -101,7 +93,7 @@ impl Layout {
         }))
     }
 
-    fn assigned(&self, zshenv: &Path, environment: &Environment) -> Result<Var> {
+    fn assigned(&mut self, zshenv: &Path, environment: &Environment) -> Result<Var> {
         let config = &self.config;
         let mut ambient = environment.ambient(&config.ambient);
         ambient.insert("ZDOTDIR".to_string(), None);
@@ -124,11 +116,15 @@ impl Layout {
             fallback: self.fallback.clone(),
         });
         if compiler.analyze(zshenv).is_err() {
+            observe::volatile();
             return Ok(Var::Unknown);
         }
         Ok(compiler
             .finish(String::new())
-            .map_or(Var::Unknown, |output| output.state.var("ZDOTDIR")))
+            .map_or(Var::Unknown, |output| {
+                self.cache = Some(output.cache);
+                output.state.var("ZDOTDIR")
+            }))
     }
 
     fn target(&self, target: &config::Target, environment: &Environment) -> Result<Target> {
@@ -146,7 +142,7 @@ impl Layout {
                 .into_iter()
                 .flatten()
                 .map(|dir| dir.join(".zshenv"))
-                .find(|env| env.exists())
+                .find(|env| observe::exists(env))
                 .into_iter()
                 .collect(),
         };
@@ -186,8 +182,32 @@ pub(crate) fn ownership(paths: &Paths, targets: &[Target]) -> Ownership {
     Ownership::new(paths.dir(), &files)
 }
 
+/// The directory a build with this config writes to.
+pub(crate) fn output(named: Option<&Path>, environment: &Environment) -> Result<PathBuf> {
+    locate(named, environment).map(|(_, _, output)| output)
+}
+
+fn locate(named: Option<&Path>, environment: &Environment) -> Result<(Config, Paths, PathBuf)> {
+    let file = match named {
+        Some(file) => Some(file.to_path_buf()),
+        None => environment
+            .config_file()
+            .filter(|file| observe::exists(file)),
+    };
+    let (config, dir) = match &file {
+        Some(file) => (Config::load(file)?, directory(file)?),
+        None => (Config::default(), None),
+    };
+    let paths = Paths::new(dir, environment.home());
+    let output = match &config.output {
+        Some(output) => paths.path(output)?,
+        None => environment.cache_dir().ok_or(Error::NoHome)?,
+    };
+    Ok((config, paths, output))
+}
+
 fn directory(file: &Path) -> Result<Option<PathBuf>> {
-    let file = std::path::absolute(file).context(Action::Read, file)?;
+    let file = observe::absolute(file).context(Action::Read, file)?;
     Ok(file.parent().map(Path::to_path_buf))
 }
 

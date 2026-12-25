@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::diag::{Error, Result};
+use crate::exec::observe;
 use crate::syntax::quote;
 
 pub(crate) fn guard(
@@ -41,11 +42,11 @@ pub(crate) fn guard(
 
 pub(crate) fn guard_stale(path: &Path, text: &str, sources: &[PathBuf]) -> bool {
     let modified = |path: &Path| {
-        std::fs::metadata(path)
+        observe::metadata(path)
             .and_then(|meta| meta.modified())
             .ok()
     };
-    let current = std::fs::read_to_string(path).ok();
+    let current = observe::read_to_string(path).ok();
     match (current.as_deref(), modified(path)) {
         (Some(current), Some(written)) if current == text => sources
             .iter()

@@ -3,27 +3,30 @@ mod bind;
 mod compile;
 mod environment;
 mod layout;
+mod manifest;
 mod plan;
 mod write;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::diag::{Diagnostic, Result};
+use crate::diag::Result;
 use crate::emit;
+use crate::emit::compdump::Place;
+use crate::exec::observe;
 pub(crate) use environment::Environment;
 pub(crate) use layout::Layout;
 use plan::Plan;
-use write::Writer;
+use write::Passes;
 
 pub struct Options {
     pub config: Option<PathBuf>,
     pub dry_run: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Built {
     pub name: String,
     pub path: PathBuf,
@@ -31,27 +34,70 @@ pub struct Built {
     pub inlined: usize,
     pub folded: usize,
     pub deferred: usize,
-    pub warnings: Vec<Diagnostic>,
-    pub skipped: Vec<Diagnostic>,
+    pub warnings: Vec<String>,
+    pub skipped: Vec<String>,
     pub system: Option<bool>,
     pub refreshed: Vec<PathBuf>,
 }
 
-pub fn build(options: &Options) -> Result<Vec<Built>> {
-    let environment = Environment::capture();
-    let layout = Layout::load(options.config.as_deref(), &environment)?;
-    run(&environment, layout, options.dry_run)
+impl Built {
+    fn unchanged(&self) -> Self {
+        Self {
+            changed: false,
+            refreshed: Vec::new(),
+            ..self.clone()
+        }
+    }
 }
 
-pub(crate) fn run(environment: &Environment, layout: Layout, dry_run: bool) -> Result<Vec<Built>> {
+pub(crate) struct Ran {
+    pub built: Vec<Built>,
+    pub dumps: Vec<Place>,
+    settled: bool,
+}
+
+pub fn build(options: &Options) -> Result<Vec<Built>> {
+    let environment = Environment::capture();
+    let config = options.config.as_deref();
+    let known = layout::output(config, &environment).ok();
+    if let Some(output) = &known {
+        if let Some(ran) = manifest::current(output, config, &environment) {
+            return Ok(ran.built);
+        }
+        if !options.dry_run {
+            manifest::forget(output);
+        }
+    }
+    let (ran, trace) = observe::record(|| {
+        let layout = Layout::load(config, &environment)?;
+        let output = layout.output.clone();
+        run(&environment, layout, options.dry_run).map(|ran| (ran, output))
+    });
+    let (ran, output) = ran?;
+    if ran.settled {
+        manifest::save(&output, config, trace, &ran);
+    }
+    Ok(ran.built)
+}
+
+/// What a build would change, without writing it.
+pub(crate) fn dry(environment: &Environment, config: Option<&Path>, layout: Layout) -> Result<Ran> {
+    match manifest::current(&layout.output, config, environment) {
+        Some(ran) => Ok(ran),
+        None => run(environment, layout, true),
+    }
+}
+
+pub(crate) fn run(environment: &Environment, layout: Layout, dry_run: bool) -> Result<Ran> {
     let (plan, mut cache) = Plan::new(layout, environment)?;
-    let mut writer = Writer::new(dry_run);
+    let mut passes = Passes::new(dry_run);
     let mut built = Vec::new();
+    let mut dumps = BTreeSet::new();
     for target in &plan.targets {
         let mut compiled = compile::compile(&plan, target, cache)?;
         bind::autosuggest(&plan, target, &mut compiled)?;
         let (artifacts, mut report) = artifacts::render(target, compiled)?;
-        let written = writer.target(&plan, &artifacts, &mut report.diagnostics)?;
+        let written = passes.target(&plan, &artifacts, &mut report.diagnostics)?;
         cache = report.cache;
         let (warnings, skipped) = report.diagnostics.into_parts();
         built.push(Built {
@@ -61,22 +107,27 @@ pub(crate) fn run(environment: &Environment, layout: Layout, dry_run: bool) -> R
             inlined: report.inlined,
             folded: report.folded,
             deferred: report.deferred,
-            warnings,
-            skipped,
+            warnings: warnings.iter().map(ToString::to_string).collect(),
+            skipped: skipped.iter().map(ToString::to_string).collect(),
             system: report.system,
             refreshed: written.refreshed,
         });
+        dumps.extend(artifacts.dumps);
     }
-    writer.helpers(plan.helpers.as_deref())?;
-    writer.cache(&cache)?;
-    Ok(built)
+    passes.helpers(plan.helpers.as_deref())?;
+    passes.cache(&cache)?;
+    Ok(Ran {
+        built,
+        dumps: dumps.into_iter().collect(),
+        settled: passes.settled(),
+    })
 }
 
 pub fn origins(config: Option<&Path>) -> Result<BTreeMap<String, String>> {
     let layout = Layout::load(config, &Environment::capture())?;
     let mut origins = BTreeMap::new();
     for target in &layout.targets {
-        if target.origins.is_file() {
+        if observe::is_file(&target.origins) {
             origins.extend(emit::read_origins(&target.origins)?);
         }
     }

@@ -1,6 +1,15 @@
 //! `dot-zsh verify`: a login zsh from the bundle and one from the sources,
 //! on a pty, compared once each has run its deferred queue after the first
 //! prompt. Uses the bundle as built and runs no command line.
+//!
+//! The shells compared start one after the other from one scratch directory,
+//! so that its path is the same in both. Each side starts from a copy of the
+//! user's completion dump, found where the build says the config keeps it. A
+//! side's first start may write its dump and is then started again. The
+//! sources' writes one when there is no dump to copy, or when the dump
+//! copied was written with a `<target>.completions` directory in its search
+//! path, which only the bundle adds; that start runs beside the bundle's
+//! first, in a scratch directory of its own.
 
 pub mod compare;
 
@@ -12,7 +21,8 @@ use crate::build::{self, Environment, Layout};
 use crate::diag::{Action, Error, IoContext, Result, ZshError};
 use crate::emit::{compdump, wordcode};
 use crate::eval::state::State;
-use crate::exec::cache::Cache;
+use crate::exec::cache::{self, Cache};
+use crate::exec::observe;
 use crate::exec::probe;
 use crate::exec::shell::{self, Launch, Startup};
 use compare::{Difference, Dump, Expected};
@@ -27,7 +37,7 @@ pub struct Verified {
 
 pub fn verify(config: Option<&Path>, direct: bool) -> Result<Verified> {
     let environment = Environment::capture();
-    let layout = Layout::load(config, &environment)?;
+    let mut layout = Layout::load(config, &environment)?;
     let bundles: Vec<PathBuf> = layout
         .targets
         .iter()
@@ -45,26 +55,28 @@ pub fn verify(config: Option<&Path>, direct: bool) -> Result<Verified> {
     let zdotdir = layout.zdotdir.clone().ok_or(Error::NoHome)?;
     let system_dir = layout.system_dir.clone();
     let zsh = shell_path(&environment)?;
-    let version = probe::shell_version(&zsh, &mut Cache::default(), &environment.inherited())?;
+    let kept = layout.cache.take();
+    let mut kept = kept.unwrap_or_else(|| Cache::load(layout.output.join(cache::FILE)));
+    let version = probe::shell_version(&zsh, &mut kept, &environment.inherited())?;
+    layout.cache = Some(kept);
     for bundle in &bundles {
         let wordcode = wordcode::path(bundle);
-        if !bundle.is_file() {
+        if !observe::is_file(bundle) {
             return Err(Error::NotBuilt(bundle.clone()));
         }
         if !wordcode::current(bundle, &wordcode, &version) {
             return Err(Error::Stale(wordcode));
         }
     }
-    let stale = build::run(&environment, layout, true)?
+    let ran = build::dry(&environment, config, layout)?;
+    let user_dump = compdump::current(&ran.dumps);
+    let stale = ran
+        .built
         .into_iter()
         .filter(|built| built.changed)
         .map(|built| built.path)
         .collect();
-    let user_dump = compdump::current(&zdotdir);
-    let kept = tempfile::Builder::new()
-        .prefix("dot-zsh-verify-kept.")
-        .tempdir()
-        .map_err(Error::Scratch)?;
+    let kept = observe::scratch("dot-zsh-verify-kept.").map_err(Error::Scratch)?;
     let (bundle_kept, sources_kept) = (kept.path().join("bundle"), kept.path().join("sources"));
     for dir in [&bundle_kept, &sources_kept] {
         std::fs::create_dir(dir).context(Action::Create, dir)?;
@@ -88,10 +100,10 @@ pub fn verify(config: Option<&Path>, direct: bool) -> Result<Verified> {
             &completions,
             bundles.first().filter(|_| direct).map(PathBuf::as_path),
         ),
-        scratch: tempfile::Builder::new()
-            .prefix("dot-zsh-verify.")
-            .tempdir()
-            .map_err(Error::Scratch)?,
+        scratch: observe::scratch("dot-zsh-verify.").map_err(Error::Scratch)?,
+        apart: user_dump
+            .as_deref()
+            .is_some_and(|dump| compdump::searches(dump, &completions)),
     };
     let expected = Expected {
         completions: completions.clone(),
@@ -105,6 +117,7 @@ struct Sides<'a> {
     bundle: Launch<'a>,
     sources: Launch<'a>,
     bundled: Startup<'a>,
+    apart: bool,
     scratch: tempfile::TempDir,
 }
 
@@ -114,7 +127,7 @@ impl Sides<'_> {
         let compare = |bundle_first: bool| -> Result<Vec<Difference>> {
             let (bundle, sources) = match bundle_first {
                 true => (
-                    self.settled(&self.bundle, &self.bundled)?,
+                    self.bundle_beside_warming_sources()?,
                     self.settled(&self.sources, &Startup::Sources)?,
                 ),
                 false => {
@@ -145,6 +158,17 @@ impl Sides<'_> {
         Ok(differences)
     }
 
+    fn bundle_beside_warming_sources(&self) -> Result<Dump> {
+        let unseeded = self.sources.kept.is_some_and(|kept| !holds_files(kept));
+        let writes = self.apart || unseeded;
+        std::thread::scope(|scope| {
+            if writes {
+                scope.spawn(|| warm(&self.sources, &Startup::Sources));
+            }
+            self.settled(&self.bundle, &self.bundled)
+        })
+    }
+
     fn settled(&self, side: &Launch, startup: &Startup) -> Result<Dump> {
         let kept = side.kept.map(written).transpose()?;
         let first = self.dump(side, startup)?;
@@ -163,10 +187,23 @@ impl Sides<'_> {
     }
 }
 
+// what this start dumps is dropped, and so is its failure: the start that is
+// compared fails the same way
+fn warm(side: &Launch, startup: &Startup) {
+    let Ok(scratch) = observe::scratch("dot-zsh-verify.") else {
+        return;
+    };
+    let _ = shell::run(side, scratch.path(), startup, HOOK, shell::TIMEOUT);
+}
+
+fn holds_files(dir: &Path) -> bool {
+    shell::files(dir).is_ok_and(|files| !files.is_empty())
+}
+
 type Stamp = Option<(SystemTime, u64)>;
 
 fn stamp(path: &Path) -> Stamp {
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = observe::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }
 

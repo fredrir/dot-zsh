@@ -266,7 +266,11 @@ impl Compiler {
     fn loop_words(&self, word: &Word) -> Option<Vec<String>> {
         let state = &self.progress.state;
         let values = expand::words(word, state);
-        let Some(helpers) = self.inputs.helpers().filter(|helpers| !helpers.exists()) else {
+        let Some(helpers) = self
+            .inputs
+            .helpers()
+            .filter(|helpers| !crate::exec::observe::exists(helpers))
+        else {
             return values;
         };
         let bare = word.text().strip_suffix("(N)").unwrap_or(word.text());

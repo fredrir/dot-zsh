@@ -1,20 +1,99 @@
 //! Keeps each completion dump that `compinit -C` trusts in step with the
 //! completion functions on disk; a stale dump is removed, so the next shell
 //! rebuilds it with a full `compinit`.
+//!
+//! A dump is looked for where a `compinit` call of the config keeps it, and
+//! is one of these only with its stamp beside it.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+
+use glob::Pattern;
+use serde::{Deserialize, Serialize};
 
 use crate::diag::{Action, IoContext, Result};
 use crate::exec::git;
+use crate::exec::observe;
 
 const STAMP: &str = ".fpath";
 
 const HEAD: usize = 3;
 
 const ABANDONED: Duration = Duration::from_secs(60);
+
+/// Where a `compinit` call keeps its dump: a directory, and a file name the
+/// build may know only in part.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct Place {
+    dir: PathBuf,
+    name: String,
+}
+
+impl Place {
+    /// The place `path` names, where `wild` stands for each part of it the
+    /// build does not know. None when that leaves no directory to look in,
+    /// or nothing of the name.
+    pub(crate) fn of(path: &str, wild: char) -> Option<Self> {
+        let (dir, name) = path.rsplit_once('/')?;
+        let known = path.starts_with('/') && !dir.contains(wild) && name.chars().any(|c| c != wild);
+        known.then(|| Self {
+            dir: PathBuf::from(if dir.is_empty() { "/" } else { dir }),
+            name: name
+                .split(wild)
+                .map(Pattern::escape)
+                .collect::<Vec<_>>()
+                .join("*"),
+        })
+    }
+
+    // the dump, its stamp, its wordcode and compdump's staging files
+    fn beside(&self) -> Vec<PathBuf> {
+        observe::read_dir_matching(&self.dir, &format!("{}*", self.name))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    fn names(&self, dump: &str) -> bool {
+        Pattern::new(&self.name).is_ok_and(|name| name.matches(dump))
+    }
+
+    fn stamped(&self, beside: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+        let mut stamped: Vec<(PathBuf, PathBuf)> = beside
+            .iter()
+            .filter_map(|stamp| {
+                let dump = file_name(stamp)?.strip_suffix(STAMP)?;
+                self.names(dump)
+                    .then(|| (stamp.with_file_name(dump), stamp.clone()))
+            })
+            .collect();
+        stamped.sort();
+        stamped
+    }
+
+    fn is_abandoned(&self, path: &Path, host: &str) -> bool {
+        let staging = file_name(path)
+            .and_then(|name| name.rsplit_once('.'))
+            .filter(|(_, pid)| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|(rest, _)| rest.strip_suffix(host)?.strip_suffix('.'))
+            .is_some_and(|dump| self.names(dump));
+        staging
+            && observe::symlink_metadata(path)
+                .ok()
+                .filter(observe::Meta::is_file)
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|modified| observe::now().duration_since(modified).ok())
+                .is_some_and(|age| age > ABANDONED)
+    }
+}
+
+fn file_name(path: &Path) -> Option<&str> {
+    path.file_name().and_then(|name| name.to_str())
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct Refresh {
@@ -41,90 +120,57 @@ impl Refresh {
     }
 }
 
-pub(crate) fn stale(dir: &Path, host: &str, omz: Option<&Path>, rebound: &[&Path]) -> Refresh {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Refresh::default();
-    };
-    let paths: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .collect();
-    let abandoned = match host.is_empty() {
-        true => Vec::new(),
-        false => paths
+pub(crate) fn stale(
+    places: &[Place],
+    host: &str,
+    omz: Option<&Path>,
+    rebound: &[&Path],
+) -> Refresh {
+    let mut refresh = Refresh::default();
+    let mut seen = BTreeSet::new();
+    for place in places {
+        let beside = place.beside();
+        let abandoned = beside
             .iter()
-            .filter(|path| is_abandoned(path, host))
-            .cloned()
-            .collect(),
-    };
-    let mut refresh = Refresh {
-        abandoned,
-        ..Refresh::default()
-    };
-    for (dump, stamp) in stamped(paths) {
-        let exists = dump.is_file();
-        if exists && !is_stale(&dump, &stamp, omz, rebound) {
-            continue;
+            .filter(|path| !host.is_empty() && place.is_abandoned(path, host))
+            .filter(|path| seen.insert((*path).clone()));
+        refresh.abandoned.extend(abandoned.cloned());
+        for (dump, stamp) in place.stamped(&beside) {
+            if !seen.insert(stamp.clone()) {
+                continue;
+            }
+            let exists = observe::is_file(&dump);
+            if exists && !is_stale(&dump, &stamp, omz, rebound) {
+                continue;
+            }
+            if exists {
+                refresh.dumps.push(dump.clone());
+            }
+            refresh.stale.push((dump, stamp));
         }
-        if exists {
-            refresh.dumps.push(dump.clone());
-        }
-        refresh.stale.push((dump, stamp));
     }
     refresh
 }
 
-pub(crate) fn current(dir: &Path) -> Option<PathBuf> {
-    let paths = fs::read_dir(dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path());
-    stamped(paths)
-        .into_iter()
-        .filter(|(dump, _)| dump.is_file())
-        .filter_map(|(dump, stamp)| Some((fs::metadata(&stamp).ok()?.modified().ok()?, dump)))
+/// The dump whose stamp was written last.
+pub(crate) fn current(places: &[Place]) -> Option<PathBuf> {
+    places
+        .iter()
+        .flat_map(|place| place.stamped(&place.beside()))
+        .filter(|(dump, _)| observe::is_file(dump))
+        .filter_map(|(dump, stamp)| Some((observe::metadata(&stamp).ok()?.modified().ok()?, dump)))
         .max()
         .map(|(_, dump)| dump)
 }
 
+/// Whether `dump` was written with one of `dirs` in its search path.
+pub(crate) fn searches(dump: &Path, dirs: &[String]) -> bool {
+    observe::read_to_string(&stamp(dump))
+        .is_ok_and(|stamp| searched(&stamp).any(|dir| dirs.iter().any(|own| own == dir)))
+}
+
 pub(crate) fn stamp(dump: &Path) -> PathBuf {
     PathBuf::from(format!("{}{STAMP}", dump.display()))
-}
-
-fn stamped(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, PathBuf)> {
-    let mut stamps: Vec<PathBuf> = paths
-        .into_iter()
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(".zcompdump") && name.ends_with(STAMP))
-        })
-        .collect();
-    stamps.sort();
-    stamps
-        .into_iter()
-        .map(|stamp| {
-            let dump = PathBuf::from(stamp.to_string_lossy().trim_end_matches(STAMP).to_string());
-            (dump, stamp)
-        })
-        .collect()
-}
-
-fn is_abandoned(path: &Path, host: &str) -> bool {
-    let staging = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.rsplit_once('.'))
-        .filter(|(_, pid)| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|(rest, _)| rest.strip_suffix(host)?.strip_suffix('.'))
-        .is_some_and(|dump| dump.starts_with(".zcompdump"));
-    staging
-        && fs::symlink_metadata(path)
-            .ok()
-            .filter(fs::Metadata::is_file)
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .is_some_and(|age| age > ABANDONED)
 }
 
 pub(crate) fn wordcode(dump: &Path) -> PathBuf {
@@ -139,7 +185,7 @@ fn remove(path: &Path) -> Result<()> {
 }
 
 fn is_stale(dump: &Path, stamp: &Path, omz: Option<&Path>, rebound: &[&Path]) -> bool {
-    let (Ok(text), Ok(stamp)) = (fs::read(dump), fs::read_to_string(stamp)) else {
+    let (Ok(text), Ok(stamp)) = (observe::read(dump), observe::read_to_string(stamp)) else {
         return true;
     };
     let fpath: Vec<&Path> = searched(&stamp).map(Path::new).collect();
@@ -187,7 +233,7 @@ fn searched(stamp: &str) -> impl Iterator<Item = &str> {
 fn completion_files<'a>(fpath: impl Iterator<Item = &'a Path>) -> Vec<String> {
     let mut files = Vec::new();
     for dir in fpath.filter(|dir| !dir.as_os_str().is_empty()) {
-        let Ok(entries) = fs::read_dir(dir) else {
+        let Ok(entries) = observe::read_dir_named(dir, "_") else {
             continue;
         };
         files.extend(

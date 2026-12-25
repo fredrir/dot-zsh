@@ -2,7 +2,6 @@
 //! ignores a `.zwc` made by another version, or one older than its source.
 
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -10,6 +9,7 @@ use std::time::Duration;
 use crate::diag::{Action, Error, IoContext, Result};
 use crate::exec;
 use crate::exec::env::Vars;
+use crate::exec::observe;
 use crate::exec::probe::TIMEOUT;
 use crate::exec::process::output;
 
@@ -18,12 +18,7 @@ pub(crate) fn path(source: &Path) -> PathBuf {
 }
 
 fn version(wordcode: &Path) -> Option<String> {
-    let mut header = Vec::new();
-    fs::File::open(wordcode)
-        .ok()?
-        .take(64)
-        .read_to_end(&mut header)
-        .ok()?;
+    let header = observe::head(wordcode, 64)?;
     if !(header.starts_with(&[7, 6, 5, 4]) || header.starts_with(&[4, 5, 6, 7])) {
         return None;
     }
@@ -45,6 +40,7 @@ pub(crate) fn compile(zsh: &Path, source: &Path, env: &Vars) -> Result<()> {
     let staging = exec::staging(&wordcode, ".zwc")?.into_temp_path();
     zcompile(zsh, &staging, source, env)?;
     let source_time = modified(source).ok_or_else(|| Error::NoMtime(source.to_path_buf()))?;
+    #[expect(clippy::disallowed_methods, reason = "its own staging file")]
     let file = fs::File::open(&staging).context(Action::Write, &wordcode)?;
     if modified(&staging).is_none_or(|time| time <= source_time) {
         file.set_modified(source_time + Duration::from_secs(1))
@@ -88,7 +84,9 @@ fn zcompile(zsh: &Path, staging: &Path, source: &Path, env: &Vars) -> Result<()>
 }
 
 fn modified(path: &Path) -> Option<std::time::SystemTime> {
-    fs::metadata(path).and_then(|meta| meta.modified()).ok()
+    observe::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
 }
 
 #[cfg(test)]
