@@ -3,7 +3,8 @@
 //! rebuilds it with a full `compinit`.
 //!
 //! A dump is looked for where a `compinit` call of the config keeps it, and
-//! is one of these only with its stamp beside it.
+//! is one of these only with its stamp beside it. What a shell compiled from
+//! a dump goes with it.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -99,6 +100,7 @@ fn file_name(path: &Path) -> Option<&str> {
 pub(crate) struct Refresh {
     abandoned: Vec<PathBuf>,
     stale: Vec<(PathBuf, PathBuf)>,
+    code: Vec<PathBuf>,
     dumps: Vec<PathBuf>,
 }
 
@@ -115,6 +117,9 @@ impl Refresh {
             for path in [dump.clone(), wordcode(dump), stamp.clone()] {
                 remove(&path)?;
             }
+        }
+        for code in &self.code {
+            remove(code)?;
         }
         Ok(())
     }
@@ -146,6 +151,8 @@ pub(crate) fn stale(
             if exists {
                 refresh.dumps.push(dump.clone());
             }
+            let own = beside.iter().filter(|path| is_code_of(path, &stamp));
+            refresh.code.extend(own.cloned());
             refresh.stale.push((dump, stamp));
         }
     }
@@ -175,6 +182,14 @@ pub(crate) fn stamp(dump: &Path) -> PathBuf {
 
 pub(crate) fn wordcode(dump: &Path) -> PathBuf {
     PathBuf::from(format!("{}.zwc", dump.display()))
+}
+
+// the dump's second name and the wordcode a shell compiled from it: the stamp's name and more
+fn is_code_of(path: &Path, stamp: &Path) -> bool {
+    path.to_str()
+        .zip(stamp.to_str())
+        .and_then(|(path, stamp)| path.strip_prefix(stamp))
+        .is_some_and(|rest| rest.starts_with('.'))
 }
 
 fn remove(path: &Path) -> Result<()> {

@@ -7,15 +7,32 @@ fn words(call: &str) -> Vec<String> {
 #[test]
 fn a_call_is_guarded_with_the_options_it_was_given() {
     assert_eq!(
-        guarded(&words("compinit -i -d \"$ZSH_COMPDUMP\"")).unwrap(),
-        "if _dot_zsh_dump_current '' -i -d \"$ZSH_COMPDUMP\"; then\n\
-         compinit -C -i -d \"$ZSH_COMPDUMP\"\n\
+        guarded(&words("compinit -i -d \"$ZSH_COMPDUMP\""), None).unwrap(),
+        "if _dot_zsh_dump_current '' '' -i -d \"$ZSH_COMPDUMP\"; then\n\
+         compinit -C -i -d \"$ZSH_COMPDUMP\" \"${_dot_zsh_dump_code[@]}\"\n\
          _dot_zsh_audited\n\
          else\n\
          compinit -i -d \"$ZSH_COMPDUMP\"\n\
          _dot_zsh_dump_stamp\n\
          fi\n"
     );
+}
+
+#[test]
+fn the_guard_is_told_whether_getent_is_a_command_where_the_build_knows() {
+    let first_line = |getent| {
+        let text = guarded(&words("compinit -u"), getent).unwrap();
+        text.lines().next().unwrap().to_string()
+    };
+    assert_eq!(
+        first_line(Some(true)),
+        "if _dot_zsh_dump_current '' 1 -u; then"
+    );
+    assert_eq!(
+        first_line(Some(false)),
+        "if _dot_zsh_dump_current '' 0 -u; then"
+    );
+    assert_eq!(first_line(None), "if _dot_zsh_dump_current '' '' -u; then");
 }
 
 #[test]
@@ -28,7 +45,7 @@ fn a_dump_name_that_only_expands_parameters_is_read() {
         "compinit -u -d ${ZDOTDIR:-$HOME}/.zcompdump-$HOST",
         "compinit -d \"$XDG_CACHE_HOME/zsh/dump\" -i",
     ] {
-        assert!(guarded(&words(call)).is_some(), "{call}");
+        assert!(guarded(&words(call), None).is_some(), "{call}");
     }
 }
 
@@ -48,7 +65,7 @@ fn a_call_the_build_cannot_read_is_not_guarded() {
         "compinit $options",
         "bashcompinit",
     ] {
-        assert!(guarded(&words(call)).is_none(), "{call}");
+        assert!(guarded(&words(call), Some(true)).is_none(), "{call}");
     }
 }
 
@@ -126,31 +143,34 @@ fn a_known_section_asks_once_and_keeps_its_own_lines_for_the_full_path() {
         panic!("not found");
     };
     assert_eq!(section.lines, 7..=28);
-    let (guard, rest) = section.text.split_once("fi; then\n").unwrap();
+    let text = section.text(None);
+    let (guard, rest) = text.split_once("fi; then\n").unwrap();
     assert_eq!(
         guard,
         "if if [[ \"$ZSH_DISABLE_COMPFIX\" != true ]]; then\n\
-         _dot_zsh_dump_current \"$zcompdump_revision $zcompdump_fpath\" -i -d \"$ZSH_COMPDUMP\"\n\
+         _dot_zsh_dump_current \"$zcompdump_revision\"$'\\n'\"$zcompdump_fpath\" '' -i -d \"$ZSH_COMPDUMP\"\n\
          else\n\
-         _dot_zsh_dump_current \"$zcompdump_revision $zcompdump_fpath\" -u -d \"$ZSH_COMPDUMP\"\n"
+         _dot_zsh_dump_current \"$zcompdump_revision\"$'\\n'\"$zcompdump_fpath\" '' -u -d \"$ZSH_COMPDUMP\"\n"
     );
     let (loaded, full) = rest.split_once("else\nzcompdump_refresh=0\n").unwrap();
     assert!(!loaded.contains("_omz_compdump_has_metadata;"), "{loaded}");
     assert!(
-        loaded.contains("  compinit -C -i -d \"$ZSH_COMPDUMP\"\n  _dot_zsh_audited\n"),
+        loaded.contains(
+            "  compinit -C -i -d \"$ZSH_COMPDUMP\" \"${_dot_zsh_dump_code[@]}\"\n  _dot_zsh_audited\n"
+        ),
         "{loaded}"
     );
     assert!(
-        loaded.contains("  compinit -C -u -d \"$ZSH_COMPDUMP\"\n  _dot_zsh_audited\nfi\n"),
+        loaded.contains(
+            "  compinit -C -u -d \"$ZSH_COMPDUMP\" \"${_dot_zsh_dump_code[@]}\"\n  _dot_zsh_audited\nfi\n"
+        ),
         "{loaded}"
     );
     let own = KNOWN.split_once("zcompdump_refresh=0\n").unwrap().1;
     let (own, unsets) = own.split_once("unset zcompdump_revision").unwrap();
     assert_eq!(
         full,
-        format!(
-            "{own}_omz_compdump_has_metadata\n_dot_zsh_dump_stamp\nunset zcompdump_revision{unsets}fi\n"
-        )
+        format!("{own}_dot_zsh_dump_stamp\nunset zcompdump_revision{unsets}fi\n")
     );
 }
 

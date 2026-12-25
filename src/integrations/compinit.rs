@@ -20,15 +20,18 @@ const STAMP: &str = "_dot_zsh_dump_stamp";
 
 const AUDITED: &str = "_dot_zsh_audited";
 
+const CODE: &str = "_dot_zsh_dump_code";
+
 const METADATA: &str = "_omz_compdump_has_metadata";
 
-const READ: &str = "\"$zcompdump_revision $zcompdump_fpath\"";
+// the lines oh-my-zsh looks for in the dump; the stamp is written only for a dump that holds them
+const READ: &str = "\"$zcompdump_revision\"$'\\n'\"$zcompdump_fpath\"";
 
 // from the metadata function to its `unset -f`, before and since ohmyzsh/ohmyzsh#14328
 const SECTIONS: [u64; 2] = [0x2fbd_9997_223f_7e8a, 0x00e9_1225_5fa1_f6e6];
 
 pub(crate) enum Found {
-    Section(Section),
+    Section(Box<Section>),
     Unrecognized(u64),
 }
 
@@ -36,7 +39,63 @@ pub(crate) struct Section {
     pub segments: Range<usize>,
     pub lists: Range<usize>,
     pub lines: RangeInclusive<usize>,
-    pub text: String,
+    parts: Parts,
+}
+
+// the section's own text, cut where the guard goes in
+struct Parts {
+    test: String,
+    secure: String,
+    all: String,
+    flag: String,
+    fast: String,
+    rest: String,
+    tail: String,
+}
+
+impl Section {
+    /// The section behind its guard. `getent` is whether that name is a
+    /// command where `compinit` runs, when the build knows.
+    pub(crate) fn text(&self, getent: Option<bool>) -> String {
+        let Parts {
+            test,
+            secure,
+            all,
+            flag,
+            fast,
+            rest,
+            tail,
+        } = &self.parts;
+        let known = answer(getent);
+        format!(
+            "if if {test}; then\n\
+             {CURRENT} {READ} {known}{secure}\n\
+             else\n\
+             {CURRENT} {READ} {known}{all}\n\
+             fi; then\n\
+             {flag}{}{fast}{}{tail}{}\
+             else\n\
+             {flag}{}{rest}{}\
+             {STAMP}\n\
+             {tail}{}\
+             fi\n",
+            ended(flag),
+            ended(fast),
+            ended(tail),
+            ended(flag),
+            ended(rest),
+            ended(tail),
+        )
+    }
+}
+
+// what `compaudit` reads of the command table: `1` a command, `0` none, empty for zsh to look
+fn answer(getent: Option<bool>) -> &'static str {
+    match getent {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "''",
+    }
 }
 
 struct Call {
@@ -71,23 +130,23 @@ pub(crate) fn find(script: &Script, lists: &[List], segments: &[Option<Segment>]
     let (definition, owned) = owned.split_first()?;
     let end = owned.last()?;
     let fingerprint = syntax::fingerprint(&lists[definition.lists.start..end.lists.end]);
-    let text = SECTIONS
+    let parts = SECTIONS
         .contains(&fingerprint)
         .then(|| section(script, lists, owned))
         .flatten();
-    Some(match text {
+    Some(match parts {
         None => Found::Unrecognized(fingerprint),
-        Some(text) => Found::Section(Section {
+        Some(parts) => Found::Section(Box::new(Section {
             segments: first..last + 1,
             lists: owned[0].lists.start..end.lists.end,
             lines: *owned[0].lines.start()..=*end.lines.end(),
-            text,
-        }),
+            parts,
+        })),
     })
 }
 
 // the statements are: the refresh flag, the check, compinit, the append, and two that unset
-fn section(script: &Script, lists: &[List], owned: &[&Segment]) -> Option<String> {
+fn section(script: &Script, lists: &[List], owned: &[&Segment]) -> Option<Parts> {
     let [flag, check, init, append, unset, undefine] = owned else {
         return None;
     };
@@ -113,31 +172,17 @@ fn section(script: &Script, lists: &[List], owned: &[&Segment]) -> Option<String
         let range = call.span.start.checked_sub(start)?..call.span.end.checked_sub(start)?;
         fast.replace_range(range, &loaded(&call.args, indent));
     }
-    let flag = script.lines(&flag.lines);
     let rest = script.lines(&(*check.lines.start()..=*append.lines.end()));
     let tail = script.lines(&(*unset.lines.start()..=*undefine.lines.end()));
-    Some(format!(
-        "if if {test}; then\n\
-         {CURRENT} {READ}{}\n\
-         else\n\
-         {CURRENT} {READ}{}\n\
-         fi; then\n\
-         {flag}{}{fast}{}{tail}{}\
-         else\n\
-         {flag}{}{rest}{}\
-         {METADATA}\n\
-         {STAMP}\n\
-         {tail}{}\
-         fi\n",
-        secure.args,
-        all.args,
-        ended(flag),
-        ended(&fast),
-        ended(tail),
-        ended(flag),
-        ended(rest),
-        ended(tail),
-    ))
+    Some(Parts {
+        test: test.to_string(),
+        secure: secure.args,
+        all: all.args,
+        flag: script.lines(&flag.lines).to_string(),
+        fast,
+        rest: rest.to_string(),
+        tail: tail.to_string(),
+    })
 }
 
 fn ended(text: &str) -> &'static str {
@@ -166,21 +211,25 @@ fn call(arm: &Program) -> Option<Call> {
     Some(Call { span, args })
 }
 
-pub(crate) fn guarded(words: &[String]) -> Option<String> {
+/// A `compinit` call behind its guard. `getent` is whether that name is a
+/// command where the call runs, when the build knows.
+pub(crate) fn guarded(words: &[String], getent: Option<bool>) -> Option<String> {
     let args = read(words)?;
     Some(format!(
-        "if {CURRENT} ''{args}; then\n\
+        "if {CURRENT} '' {}{args}; then\n\
          {}\n\
          else\n\
          compinit{args}\n\
          {STAMP}\n\
          fi\n",
+        answer(getent),
         loaded(&args, ""),
     ))
 }
 
+// the guard may name wordcode of the dump to load in its place
 fn loaded(args: &str, indent: &str) -> String {
-    format!("compinit -C{args}\n{indent}{AUDITED}")
+    format!("compinit -C{args} \"${{{CODE}[@]}}\"\n{indent}{AUDITED}")
 }
 
 // `-i`, `-u` and `-d FILE` keep the dump and choose the audit; a call with anything else stays as written
