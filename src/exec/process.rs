@@ -43,7 +43,7 @@ pub(crate) fn output(command: &mut Command, timeout: Duration) -> io::Result<Cap
     let mut stdout = Pipe::new(group.child.stdout.take(), STDOUT_LIMIT)?;
     let mut stderr = Pipe::new(group.child.stderr.take(), STDERR_LIMIT)?;
     let mut status = None;
-    let mut reap = REAP;
+    let mut reap = Reap::default();
     loop {
         let progress = stdout.drain()? | stderr.drain()?;
         if status.is_none() {
@@ -68,8 +68,7 @@ pub(crate) fn output(command: &mut Command, timeout: Duration) -> io::Result<Cap
             return Err(io::Error::new(ErrorKind::TimedOut, "command timed out"));
         }
         if stdout.ended && stderr.ended {
-            std::thread::sleep(reap.min(remaining));
-            reap = (reap * 2).min(TICK);
+            std::thread::sleep(reap.wait().min(remaining));
         } else if !progress {
             let mut ready: Vec<PollFd> = [
                 (!stdout.ended).then(|| stdout.reader.as_fd()),
@@ -85,6 +84,25 @@ pub(crate) fn output(command: &mut Command, timeout: Duration) -> io::Result<Cap
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+}
+
+/// The waits for a command that has closed its pipes and cannot be reaped
+/// yet: short at first, since it ends a moment later, each twice the one
+/// before and none longer than a tick.
+struct Reap(Duration);
+
+impl Default for Reap {
+    fn default() -> Self {
+        Self(REAP)
+    }
+}
+
+impl Reap {
+    fn wait(&mut self) -> Duration {
+        let wait = self.0;
+        self.0 = (wait * 2).min(TICK);
+        wait
     }
 }
 

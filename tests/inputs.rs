@@ -583,3 +583,22 @@ fn a_build_whose_bundle_zsh_cannot_parse_leaves_no_record() {
     build(home.path());
     assert!(record(home.path()).exists());
 }
+
+#[test]
+fn a_completion_job_run_beside_the_compile_still_leaves_a_record() {
+    let home = home();
+    let job = "ZSH_CACHE_DIR=$HOME/cache\n() {\n  print -r -- ran >> $HOME/jobs.log\n  \
+               print -r -- '#compdef env' >| \"$ZSH_CACHE_DIR/completions/_env\"\n} &|\n";
+    fs::write(home.path().join("conf/part.zsh"), job).unwrap();
+    build(home.path());
+    build(home.path());
+    assert!(record(home.path()).is_file());
+    let ran = || fs::read_to_string(home.path().join("jobs.log")).unwrap();
+    assert_eq!(ran(), "ran\n");
+
+    fs::remove_file(output(home.path()).join("commands.json")).unwrap();
+    let again = build(home.path());
+    assert!(again.stdout.contains("  current  "), "{again:?}");
+    assert_eq!(ran(), "ran\nran\n");
+    assert!(record(home.path()).is_file());
+}

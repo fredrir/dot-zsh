@@ -372,3 +372,60 @@ fn an_attempt_that_comes_back_with_nothing_asked_nothing() {
     assert!(trace.volatile && kept == Some(2));
     assert_eq!(attempt(|| Some(1)), Some(1));
 }
+
+#[test]
+fn a_read_on_a_thread_that_did_not_set_it_aside_leaves_the_record_volatile() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("file");
+    let beside = |own: bool| {
+        let file = file.clone();
+        let read = move || match own {
+            true => aside(|| exists(&file)),
+            false => exists(&file),
+        };
+        std::thread::spawn(read).join().unwrap()
+    };
+
+    let (found, trace) = record(|| beside(true));
+    assert!(!found && !trace.volatile && trace.seen.is_empty());
+    let (found, trace) = record(|| beside(false));
+    assert!(!found && trace.volatile && trace.seen.is_empty());
+    let (found, trace) = record(|| exists(&file));
+    assert!(!found && !trace.volatile && trace.seen.len() == 1);
+
+    assert!(!beside(false));
+    let ((), trace) = record(|| ());
+    assert!(!trace.volatile);
+    let ((), trace) = record(|| {
+        let clock = std::thread::spawn(now);
+        clock.join().unwrap();
+    });
+    assert!(trace.volatile);
+}
+
+#[test]
+fn a_file_is_executable_when_this_user_may_run_it_as_zsh_asks() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("tool");
+    fs::write(&file, "#!/bin/sh\n").unwrap();
+    let zsh = |mode: u32| {
+        set_mode(&file, mode);
+        let test =
+            "[[ -x $1 ]] && print -n test; path=(${1:h}); (( $+commands[tool] )) && print -n found";
+        let ran = std::process::Command::new("zsh")
+            .args(["-fc", test, "zsh"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        String::from_utf8(ran.stdout).unwrap()
+    };
+    for mode in [0o755, 0o700, 0o100, 0o644, 0o011, 0o066, 0o411, 0o000] {
+        let runs = zsh(mode) == "testfound";
+        assert_eq!(is_executable(&file), runs, "{mode:o}");
+    }
+    set_mode(&file, 0o755);
+    assert!(!is_executable(root.path()));
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(is_executable(&link));
+}

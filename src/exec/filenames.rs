@@ -246,7 +246,7 @@ fn ask(zsh: &Path, env: &Vars, source: &str, orders: &Orders) -> Result<Outcome>
     let answers: Vec<Result<Outcome>> = thread::scope(|scope| {
         let asked: Vec<_> = locales
             .chunks(most)
-            .map(|some| scope.spawn(|| run("C", "C", some)))
+            .map(|some| scope.spawn(|| observe::aside(|| run("C", "C", some))))
             .collect();
         let joined = asked.into_iter().map(thread::ScopedJoinHandle::join);
         joined

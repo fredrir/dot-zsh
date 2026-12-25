@@ -84,14 +84,20 @@ fn a_command_that_closes_its_pipes_is_waited_for_until_it_exits() {
 }
 
 #[test]
-fn a_command_is_reaped_within_a_tick_of_closing_its_pipes() {
-    let fastest = (0..20)
-        .map(|_| {
-            let started = Instant::now();
-            output(&mut Command::new("true"), Duration::from_secs(5)).unwrap();
-            started.elapsed()
-        })
-        .min()
-        .unwrap();
-    assert!(fastest < TICK, "{fastest:?}");
+fn a_command_that_closed_its_pipes_is_asked_about_many_times_within_a_tick() {
+    let mut reap = Reap::default();
+    let waits: Vec<Duration> = (0..16).map(|_| reap.wait()).collect();
+    assert_eq!(waits[0], REAP);
+    let doubles = |pair: &[Duration]| pair[1] == (pair[0] * 2).min(TICK);
+    assert!(waits.windows(2).all(doubles), "{waits:?}");
+    assert_eq!(waits[15], TICK);
+    let mut waited = Duration::ZERO;
+    let within = waits.iter().take_while(|wait| {
+        waited += **wait;
+        waited < TICK
+    });
+    assert!(within.count() >= 7, "{waits:?}");
+
+    let ended = output(&mut Command::new("true"), Duration::from_secs(5)).unwrap();
+    assert!(ended.status.success() && ended.stdout.is_empty());
 }

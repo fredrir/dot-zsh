@@ -8,13 +8,18 @@
 //!
 //! The functions here stand in for the ones in `std::fs` that read; clippy
 //! turns the direct ones away (`clippy.toml`), so nothing is read unrecorded.
+//!
+//! A record is one thread's. A thread the build starts beside it says that
+//! what it reads is its own (`aside`); a read on a thread that neither
+//! records nor said so, while another records, is one no record holds, and
+//! the record being made is volatile for it.
 
 #![allow(
     clippy::disallowed_methods,
     reason = "the one place that asks the file system"
 )]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
@@ -23,6 +28,7 @@ use std::io::{self, ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use glob::Pattern;
@@ -98,39 +104,61 @@ struct Record {
 
 thread_local! {
     static RECORD: RefCell<Option<Record>> = const { RefCell::new(None) };
+    // how deep a thread that makes no record is in reads it said are its own
+    static APART: Cell<usize> = const { Cell::new(0) };
 }
+
+// the records being made, on any thread
+static RECORDING: AtomicUsize = AtomicUsize::new(0);
+
+// a thread that neither records nor said its reads are its own read
+// something while a record was being made
+static STRAYED: AtomicBool = AtomicBool::new(false);
 
 // a record begun inside another takes its questions from it
 struct Outer(Option<Record>);
 
 impl Drop for Outer {
     fn drop(&mut self) {
+        RECORDING.fetch_sub(1, Ordering::Relaxed);
         RECORD.set(self.0.take());
         volatile();
     }
 }
 
-struct Aside;
+// whether the reads set aside were a record's, or a thread's that makes none
+struct Aside(bool);
 
 impl Drop for Aside {
     fn drop(&mut self) {
-        with(|record| record.aside = record.aside.saturating_sub(1));
+        match self.0 {
+            true => with(|record| record.aside = record.aside.saturating_sub(1)),
+            false => APART.set(APART.get().saturating_sub(1)),
+        }
     }
 }
 
 fn with(change: impl FnOnce(&mut Record)) {
-    RECORD.with_borrow_mut(|record| {
-        if let Some(record) = record {
-            change(record);
-        }
+    RECORD.with_borrow_mut(|record| match record {
+        Some(record) => change(record),
+        None => strayed(),
     });
+}
+
+// what a record would have held was done where none is made
+fn strayed() {
+    if APART.get() == 0 && RECORDING.load(Ordering::Relaxed) > 0 {
+        STRAYED.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Runs `run`, and returns with it every question it asked.
 pub(crate) fn record<T>(run: impl FnOnce() -> T) -> (T, Trace) {
     let _outer = Outer(RECORD.replace(Some(Record::default())));
+    RECORDING.fetch_add(1, Ordering::Relaxed);
     let value = run();
-    let trace = RECORD.take().map(|record| record.trace).unwrap_or_default();
+    let mut trace = RECORD.take().map(|record| record.trace).unwrap_or_default();
+    trace.volatile |= STRAYED.swap(false, Ordering::Relaxed);
     (value, trace)
 }
 
@@ -146,10 +174,20 @@ pub(crate) fn attempt<T>(run: impl FnOnce() -> Option<T>) -> Option<T> {
 }
 
 /// Runs `run` unrecorded: what it reads is its own, as a kept command's
-/// scratch files are, or is about to be written over.
+/// scratch files are, or is about to be written over. A thread started
+/// beside a build runs all it does this way.
 pub(crate) fn aside<T>(run: impl FnOnce() -> T) -> T {
-    with(|record| record.aside += 1);
-    let _aside = Aside;
+    let recorded = RECORD.with_borrow_mut(|record| match record {
+        Some(record) => {
+            record.aside += 1;
+            true
+        }
+        None => {
+            APART.set(APART.get() + 1);
+            false
+        }
+    });
+    let _aside = Aside(recorded);
     run()
 }
 
@@ -245,7 +283,8 @@ fn dir_seen(path: &Path) -> (bool, u64) {
     flag(path.is_dir())
 }
 
-/// Whether `path` is a regular file with an execute bit set.
+/// Whether `path` is a regular file this user may run, as zsh asks it of a
+/// command: an execute bit that is another user's does not count.
 pub(crate) fn is_executable(path: &Path) -> bool {
     let (found, digest) = executable_seen(path);
     note(|| Question::Executable(path.to_path_buf()), digest);
@@ -253,10 +292,8 @@ pub(crate) fn is_executable(path: &Path) -> bool {
 }
 
 fn executable_seen(path: &Path) -> (bool, u64) {
-    flag(
-        fs::metadata(path)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0),
-    )
+    let regular = fs::metadata(path).is_ok_and(|meta| meta.is_file());
+    flag(regular && nix::unistd::access(path, AccessFlags::X_OK).is_ok())
 }
 
 /// Whether `path` opens for reading as a regular file.
