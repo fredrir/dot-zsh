@@ -90,10 +90,7 @@ impl Compiler {
         }
         match command {
             Some(Known::Return) => {
-                let table = self.progress.state.alias_table.clone();
-                if let Some(exits) = self.progress.alias_exits.last_mut() {
-                    exits.push(table);
-                }
+                self.leaves();
                 (None, true)
             }
             Some(Known::Exit) => (None, true),

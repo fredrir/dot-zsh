@@ -10,6 +10,7 @@ pub(crate) mod completions;
 pub(crate) mod constants;
 pub(crate) mod defer;
 mod effects;
+mod exits;
 mod functions;
 mod inputs;
 mod ledger;
@@ -267,12 +268,12 @@ impl Compiler {
                 .set_zero(Some(path.display().to_string()))
         });
         let outer = self.returns.enter();
-        let (ended, exits) = self.without_loop_control(|this| {
-            this.alias_exit_frame(|this| this.compile_lists(script, &mut edits, cx, !whole))
+        let (ended, left) = self.without_loop_control(|this| match whole {
+            true => (this.compile_lists(script, &mut edits, cx, false), true),
+            false => this.body(|this| this.compile_lists(script, &mut edits, cx, true)),
         });
         let hidden = self.returns.leave(outer);
-        self.ended_shell = ended && exits.is_empty();
-        self.join_alias_exits(exits);
+        self.ended_shell = ended && !left;
         if let Some(zero) = zero {
             self.progress.state.set_zero(zero);
         }

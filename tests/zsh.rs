@@ -1183,6 +1183,53 @@ fn an_anonymous_function_in_front_of_a_chain_has_its_lines_compiled() {
     );
 }
 
+fn later_choice(root: &Path, guarded: &str) {
+    for name in ["a", "b"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("x.zsh"), format!("which={name}\n")).unwrap();
+    }
+    fs::write(root.join("zsh/parts/50-guarded.zsh"), guarded).unwrap();
+    fs::write(
+        root.join("zsh/parts/60-later.zsh"),
+        "dir=${dir:-$HOME/b}\nsource $dir/x.zsh\n",
+    )
+    .unwrap();
+}
+
+const EARLY_RETURNS: &[&str] = &[
+    "[[ -n $UNKNOWN ]] && return\ndir=$HOME/a\n",
+    "if [[ -n $UNKNOWN ]]; then\n  return\nfi\ndir=$HOME/a\n",
+    "choose() { [[ -n $UNKNOWN ]] && return; dir=$HOME/a }\nchoose\n",
+    "{\n  [[ -n $UNKNOWN ]] && return\n  dir=$HOME/a\n} always {\n  seen=1\n}\n",
+    "eval '[[ -n $UNKNOWN ]] && return'\ndir=$HOME/a\n",
+    "pick() {\n  for dir in $HOME/a $HOME/b; do\n    [[ -n $UNKNOWN ]] && return\n  done\n}\npick\n",
+];
+
+#[test]
+fn code_after_a_file_or_function_that_may_return_early_starts_from_either_place() {
+    let report = r#"print -r -- "$which""#;
+    for part in EARLY_RETURNS {
+        let root = fixture();
+        later_choice(root.path(), part);
+        assert!(build(root.path(), &[]).success());
+        let bundle = bundle_text(root.path());
+        assert!(bundle.contains("source $dir/x.zsh"), "{part}: {bundle}");
+        let run = |bundle: bool, unknown: &str| {
+            shell(root.path(), bundle, report, &[("UNKNOWN", unknown)]).stdout
+        };
+        assert_eq!(run(true, ""), run(false, ""), "{part}");
+        assert_eq!(run(true, "set"), run(false, "set"), "{part}");
+        assert_ne!(run(false, ""), run(false, "set"), "{part}");
+    }
+    let root = fixture();
+    let decided = "dir=$HOME/a\n[[ -n $UNKNOWN ]] && return\n[[ -n $dir ]] || return\nlate=1\n";
+    later_choice(root.path(), decided);
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    assert!(!bundle_text(root.path()).contains("source $dir/x.zsh"));
+    assert_eq!(same(root.path(), report), "a\n");
+}
+
 const HIDDEN_RETURNS: &[(&str, &str)] = &[
     (
         "k=return\nseen=1\n$k\nmissed=1\n",

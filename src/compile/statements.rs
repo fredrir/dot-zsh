@@ -327,13 +327,14 @@ impl Compiler {
                 (None, false)
             }
             Command::Try(node) => {
-                let ends = self.without_loop_control(|this| {
-                    this.lists(script, &node.body.lists, false, edits, cx)
+                let (ends, left) = self.without_loop_control(|this| {
+                    this.tried(|this| this.lists(script, &node.body.lists, false, edits, cx))
                 });
-                (
-                    None,
-                    self.lists(script, &node.always.lists, false, edits, cx) || ends,
-                )
+                let ends = self.lists(script, &node.always.lists, false, edits, cx) || ends;
+                if left {
+                    self.leaves();
+                }
+                (None, ends)
             }
             Command::Redirected(inner, _) => {
                 self.forget_node(cmd);

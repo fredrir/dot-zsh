@@ -326,22 +326,6 @@ impl Compiler {
         }
     }
 
-    pub(super) fn alias_exit_frame<R>(
-        &mut self,
-        run: impl FnOnce(&mut Self) -> R,
-    ) -> (R, Vec<alias::Table>) {
-        self.progress.alias_exits.push(Vec::new());
-        let result = run(self);
-        let exits = self.progress.alias_exits.pop().unwrap_or_default();
-        (result, exits)
-    }
-
-    pub(super) fn join_alias_exits(&mut self, exits: Vec<alias::Table>) {
-        for table in exits {
-            self.progress.state.alias_table.merge(&table);
-        }
-    }
-
     pub(super) fn alias_segment(
         &mut self,
         script: &Script,
