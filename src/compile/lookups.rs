@@ -74,7 +74,7 @@ impl Compiler {
                 start..start + TABLE.len() + read.name.len() + "]".len()
             }
         };
-        Some((replaced, format!("${{:-{value}}}")))
+        Some((replaced, quote::held(&value)))
     }
 }
 

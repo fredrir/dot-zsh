@@ -468,10 +468,9 @@ fn prompt_replacement(origin: &Path, zero: &ZeroRef) -> Option<String> {
     let origin = origin
         .to_str()
         .filter(|origin| quote::is_plain_path(origin))?;
-    Some(if zero.in_param {
-        format!("${{:-{origin}}}")
-    } else {
-        origin.to_string()
+    Some(match zero.in_param {
+        true => quote::held(origin),
+        false => origin.to_string(),
     })
 }
 

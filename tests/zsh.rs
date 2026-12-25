@@ -1084,15 +1084,15 @@ fn reads_of_the_command_table_a_statement_makes_first_are_answered_by_the_build(
     let (probe, tool) = (root.path().join("bin/probe"), root.path().join("bin/tool"));
     let (probe, tool) = (probe.display(), tool.display());
     let answered = [
-        format!("  local resolved=\"${{${{:-{probe}}}:+${{${{:-{probe}}}:A}}}}\"\n"),
+        format!("  local resolved=\"${{${{:-\"{probe}\"}}:+${{${{:-\"{probe}\"}}:A}}}}\"\n"),
         "[[ -x \"${${:-}:A}\" ]] && compose=old || compose=new\n".to_string(),
-        format!("whole=${{:-{probe}}} counted=${{:-1}}${{:-0}}\n"),
+        format!("whole=${{:-\"{probe}\"}} counted=${{:-1}}${{:-0}}\n"),
         "empty=(a ${:-} \"${:-}\" b)\n".to_string(),
-        format!("\nexport EDITOR=${{:-{probe}}}\n"),
-        format!("or_else=${{${{:-}}:-none}} named=${{${{:-{tool}}}:t}}\n"),
-        format!("  inside=${{${{:-{tool}}}:h:t}}\n"),
+        format!("\nexport EDITOR=${{:-\"{probe}\"}}\n"),
+        format!("or_else=${{${{:-}}:-none}} named=${{${{:-\"{tool}\"}}:t}}\n"),
+        format!("  inside=${{${{:-\"{tool}\"}}:h:t}}\n"),
         "strict=${${:-}:-none}\nstrict_count=${:-0}\n".to_string(),
-        format!(": \"${{:-{tool}}}\"\n"),
+        format!(": \"${{:-\"{tool}\"}}\"\n"),
     ];
     for line in &answered {
         assert!(bundle.contains(line.as_str()), "{line}: {bundle}");
@@ -1160,9 +1160,11 @@ fn an_anonymous_function_in_front_of_a_chain_has_its_lines_compiled() {
     let named = root.path().join("zsh/parts/51-named.zsh");
     let named = named.display();
     let compiled = [
-        format!("  local resolved=\"${{${{:-{probe}}}:+${{${{:-{probe}}}:A}}}}\"\n"),
+        format!("  local resolved=\"${{${{:-\"{probe}\"}}:+${{${{:-\"{probe}\"}}:A}}}}\"\n"),
         format!("}} || behind={tool} || never=1\n"),
-        format!("  typeset -g own=$1 inner=${{:-{tool}}}\n}} \"$commands[tool]\" && argued=1\n"),
+        format!(
+            "  typeset -g own=$1 inner=${{:-\"{tool}\"}}\n}} \"$commands[tool]\" && argued=1\n"
+        ),
         "} && moved=${commands[tool]:-none}\n".to_string(),
         "  typeset -g piped=$commands[tool]\n".to_string(),
         "  typeset -g second=$commands[tool]\n".to_string(),
@@ -2787,6 +2789,68 @@ fn a_test_of_where_a_directory_is_on_the_search_path_keeps_the_path_known() {
     );
 }
 
+// Each printable character but the four a double-quoted word reads otherwise,
+// a few multibyte ones and a space, in a literal the way the build nests one:
+// under every modifier chain and test it leaves around it, in every place a
+// word stands, against a parameter that holds the same text.
+const NESTED: &str = r#"emulate -R zsh
+typeset -a chars ops differ
+for code in {33..126}; do chars+=("${(#)code}"); done
+chars+=(é ø 日 ' ')
+ops=(:A :a :P :h :t :r :e :l :u :A:h :h:A :A:h:h :P:h :a:t :t:r :h:h :A:t:r :-other :+other '')
+for c in $chars; do
+  [[ $c == (\"|\$|\`|\\) ]] && continue
+  v="/tmp/dz${c}x/t${c}l.e${c}t"
+  for op in $ops; do
+    [[ -n $op ]] && { word="\${\${:-\"$v\"}$op}"; held="\${v$op}" } || { word="\${:-\"$v\"}"; held='$v' }
+    for code in 'set -- WORD; out="$#:$*"' 'out="WORD"' 's=WORD; out=$s' 'x=(a WORD b); out="$#x:$x[2]"' \
+      '[[ WORD == /tmp/* ]] && out=yes || out=no; [[ -n WORD ]] && out+=set' 'export DZX=WORD; out=$DZX' \
+      'typeset y=WORD; out=$y'; do
+      out=refused; eval "${code//WORD/$word}" 2>/dev/null; got=$out
+      out=refused; eval "${code//WORD/$held}" 2>/dev/null
+      [[ $got == "$out" && $out != refused ]] || differ+=("$c$op in $code")
+    done
+  done
+done
+print -rl -- $#chars $differ
+"#;
+
+#[test]
+fn a_literal_nested_in_an_expansion_reads_as_the_text_it_holds() {
+    let ran = Bin::new("zsh").args(["-fc", NESTED]).run();
+    assert_eq!(ran.stdout, "98\n", "{ran:?}");
+
+    let root = fixture();
+    let odd = root.path().join("a-b+c@d,e.f_g");
+    fs::create_dir_all(&odd).unwrap();
+    executable(&odd.join("o-d+d@t,o.o_l"), PROBE);
+    fs::write(
+        odd.join("where:it-is.zsh"),
+        "here=${${(%):-%x}:A:h} file=\"${${(%):-%x}:t:r}\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("zsh/parts/50-odd.zsh"),
+        "path=($HOME/a-b+c@d,e.f_g $path)\nreal=${commands[o-d+d@t,o.o_l]:A} home=${commands[o-d+d@t,o.o_l]:A:h:t}\n[[ -x ${commands[o-d+d@t,o.o_l]:P} ]] && runs=yes\nlist=(${commands[o-d+d@t,o.o_l]:t} \"${commands[o-d+d@t,o.o_l]:h:t}\")\nsource $HOME/a-b+c@d,e.f_g/where:it-is.zsh\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(
+        !bundle.contains("$commands[o-d") && !bundle.contains("%x}:A"),
+        "{bundle}"
+    );
+    let report = same(
+        root.path(),
+        r#"print -r -- "${real:t} $home $runs $list ${here:t} $file""#,
+    );
+    assert_eq!(
+        report,
+        "o-d+d@t,o.o_l a-b+c@d,e.f_g yes o-d+d@t,o.o_l a-b+c@d,e.f_g a-b+c@d,e.f_g where:it-is\n"
+    );
+}
+
 #[test]
 fn the_path_of_a_command_is_written_only_from_a_directory_the_config_put_ahead() {
     let root = fixture();
@@ -2802,7 +2866,7 @@ fn the_path_of_a_command_is_written_only_from_a_directory_the_config_put_ahead()
     let probe = root.path().join("bin/probe");
     let bundle = bundle_text(root.path());
     let written = format!(
-        "ahead=${{:-{0}}} started=$commands[ls] counted=${{:-1}}\npath+=($HOME/late)\nlate=$commands[after] early=${{:-{0}}}\n",
+        "ahead=${{:-\"{0}\"}} started=$commands[ls] counted=${{:-1}}\npath+=($HOME/late)\nlate=$commands[after] early=${{:-\"{0}\"}}\n",
         probe.display()
     );
     assert!(bundle.contains(&written), "{bundle}");
