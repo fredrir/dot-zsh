@@ -190,6 +190,8 @@ pub(crate) struct State {
     path: Option<Vec<PathBuf>>,
     pub functions: BTreeMap<String, Function>,
     opaque: Names,
+    // the statement after which any name may be a function
+    any_function_since: Option<String>,
     pub aliases: BTreeSet<String>,
     pub alias_table: super::alias::Table,
     pub omz_alias_styles: bool,
@@ -222,6 +224,7 @@ impl State {
             path: Some(path),
             functions: BTreeMap::new(),
             opaque: Names::default(),
+            any_function_since: None,
             aliases: BTreeSet::new(),
             alias_table: super::alias::Table::default(),
             omz_alias_styles: false,
@@ -452,6 +455,19 @@ impl State {
         self.opaque.contains(name) || (!read && self.opaque.any)
     }
 
+    pub(crate) fn any_function(&self) -> bool {
+        self.opaque.any
+    }
+
+    /// The statement after which any name may be a function, where one is known.
+    pub(crate) fn any_function_since(&self) -> Option<&str> {
+        self.any_function_since.as_deref()
+    }
+
+    pub(crate) fn any_function_from(&mut self, statement: String) {
+        self.any_function_since.get_or_insert(statement);
+    }
+
     pub(crate) fn prepend_path(&mut self, dirs: &[PathBuf]) {
         if let Some(path) = &mut self.path {
             let mut next: Vec<PathBuf> = dirs.to_vec();
@@ -630,6 +646,10 @@ impl State {
             .retain(|name, function| other.functions.get(name) == Some(function));
         self.opaque.extend(redefined);
         self.opaque.merge(&other.opaque);
+        if self.any_function_since.is_none() {
+            self.any_function_since
+                .clone_from(&other.any_function_since);
+        }
         self.aliases.retain(|name| other.aliases.contains(name));
         self.alias_table.merge(&other.alias_table);
         self.omz_alias_styles |= other.omz_alias_styles;

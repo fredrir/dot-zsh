@@ -283,6 +283,8 @@ pub enum Unknowable {
     Parameter(String),
     #[error("function not read")]
     FunctionNotRead,
+    #[error("may be a function since {0}")]
+    MayBeFunction(String),
     #[error("text does not parse")]
     Unparsed,
     #[error("file unreadable")]

@@ -2326,6 +2326,35 @@ fn code_after_which_the_build_knows_nothing_is_named_with_its_reason() {
     );
 }
 
+#[test]
+fn a_name_that_may_be_a_function_is_reported_with_the_statement_that_left_it_so() {
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/50-unknown.zsh"),
+        "helper() {\n  autoload -Uz $NAMES\n}\nhelper\nseen=1\ntrue\nautoload -Uz other\nother\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let place = root.path().join("zsh/parts/50-unknown.zsh");
+    assert_eq!(
+        built.stderr,
+        format!(
+            "dot-zsh: {0}:6: true: may be a function since autoload at {0}:2; nothing known after it\n",
+            place.display()
+        )
+    );
+    fs::write(&place, "autoload -Uz other\nother\n").unwrap();
+    let built = build(root.path(), &[]);
+    assert_eq!(
+        built.stderr,
+        format!(
+            "dot-zsh: {}:2: other: function not read; nothing known after it\n",
+            place.display()
+        )
+    );
+}
+
 fn completer(root: &Path, name: &str) {
     let body = format!("#!/bin/sh\nprintf '{name}_completion() {{ print -r -- {name} }}\\n'\n");
     executable(&root.join("tools").join(name), &body);
