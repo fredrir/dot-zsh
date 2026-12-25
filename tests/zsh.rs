@@ -2842,3 +2842,55 @@ fn a_test_of_what_the_search_path_holds_is_not_decided_by_the_path_the_build_ran
     assert_eq!(sources.stdout, "added=yes late=unset\n", "{sources:?}");
     assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
 }
+
+#[test]
+fn a_function_defined_under_a_quoted_or_computed_name_is_one_the_build_knows() {
+    let report = r#"print -r -- "$which""#;
+    for defined in [
+        "name=choose\n$name() { dir=$HOME/a }\nchoose\n",
+        "'choose'() { dir=$HOME/a }\nchoose\n",
+        "function \"choose\" { dir=$HOME/a }\nchoose\n",
+    ] {
+        let root = fixture();
+        later_choice(root.path(), &format!("dir=$HOME/b\n{defined}"));
+        assert!(build(root.path(), &[]).success());
+        let sources = shell(root.path(), false, report, &[]);
+        let bundle = shell(root.path(), true, report, &[]);
+        assert_eq!(sources.stdout, "a\n", "{defined}: {sources:?}");
+        assert_eq!(bundle.stdout, sources.stdout, "{defined}");
+    }
+}
+
+#[test]
+fn a_file_that_asks_how_it_is_being_run_is_answered_as_a_sourced_file() {
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/50-context.zsh"),
+        "[[ $ZSH_EVAL_CONTEXT == *:file ]] && sourced=yes || sourced=no\n",
+    )
+    .unwrap();
+    assert!(build(root.path(), &[]).success());
+    let report = r#"print -r -- "sourced=$sourced""#;
+    let sources = shell(root.path(), false, report, &[]);
+    let bundle = shell(root.path(), true, report, &[]);
+    assert_eq!(sources.stdout, "sourced=yes\n", "{sources:?}");
+    assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+}
+
+#[test]
+fn a_function_named_source_runs_where_the_sources_run_it() {
+    let root = fixture();
+    fs::create_dir_all(root.path().join("zsh/wrapped")).unwrap();
+    fs::write(root.path().join("zsh/wrapped/inner.zsh"), "inner=1\n").unwrap();
+    fs::write(
+        root.path().join("zsh/parts/50-wrapper.zsh"),
+        "source() { wrapped=1; builtin source \"$@\" }\nsource $CONF/wrapped/inner.zsh\nunfunction source\n",
+    )
+    .unwrap();
+    assert!(build(root.path(), &[]).success());
+    let report = r#"print -r -- "wrapped=${wrapped-unset} inner=${inner-unset}""#;
+    let sources = shell(root.path(), false, report, &[]);
+    let bundle = shell(root.path(), true, report, &[]);
+    assert_eq!(sources.stdout, "wrapped=1 inner=1\n", "{sources:?}");
+    assert_eq!(bundle.stdout, sources.stdout, "{bundle:?}");
+}
