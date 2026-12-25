@@ -174,11 +174,24 @@ impl Compiler {
             .iter()
             .map_while(|word| expand::arg(word, state).filter(|value| walk::modifies(value)))
             .collect();
-        if modifiers.iter().any(|modifier| modifier == "noglob") {
+        let rest = &simple.words[modifiers.len()..];
+        let unglobbed = modifiers.iter().any(|modifier| modifier == "noglob");
+        if unglobbed && !self.takes_a_number(rest) {
             self.forget(&[List::of(Command::Simple(simple.clone()))]);
             return None;
         }
-        Some(&simple.words[modifiers.len()..])
+        Some(rest)
+    }
+
+    // `return`, `exit`, `break` and `continue` take a number and no pattern: `noglob` changes nothing in them
+    fn takes_a_number(&self, words: &[Word]) -> bool {
+        let name = words
+            .first()
+            .and_then(|word| expand::arg(word, &self.progress.state));
+        matches!(
+            name.as_deref().and_then(Known::parse),
+            Some(Known::Return | Known::Exit | Known::Break | Known::Continue)
+        )
     }
 
     // how many loops `break` and `continue` leave: one, or the count they are given
@@ -573,7 +586,7 @@ impl Compiler {
             return;
         }
         // outside every function `local` is `typeset`: there is no scope to be local to
-        let global = flags.contains('g') || command == Known::Export;
+        let global = arguments.switched('g') == Some(true) || command == Known::Export;
         let local = self.progress.state.in_function() && !global;
         if flags.contains('m') {
             self.record_assign(ANY, local);

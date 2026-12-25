@@ -400,6 +400,15 @@ impl Compiler {
                 self.forget_node(cmd);
                 self.command(script, inner, None, edits, cx)
             }
+            Command::Time(Some(timed)) => {
+                let list = List {
+                    sublist: (**timed).clone(),
+                    line: cx.line,
+                    ..List::of(cmd.clone())
+                };
+                let lists = std::slice::from_ref(&list);
+                (None, self.lists(script, lists, false, edits, cx))
+            }
             other => {
                 let list = List::of(other.clone());
                 if let Command::Arith(expression) = other {

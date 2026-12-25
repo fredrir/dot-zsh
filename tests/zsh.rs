@@ -3534,6 +3534,25 @@ fn a_file_that_asks_how_it_is_being_run_is_answered_as_a_sourced_file() {
 }
 
 #[test]
+fn a_return_behind_noglob_or_time_and_a_local_made_with_plus_g_are_followed() {
+    let report = r#"print -r -- "$which""#;
+    for guarded in [
+        "choose() { noglob return; dir=$HOME/a }\nchoose\n",
+        "choose() { time return; dir=$HOME/a }\nchoose\n",
+        "choose() { for pass in 1; do noglob break; dir=$HOME/a; done }\nchoose\n",
+        "choose() { typeset +g dir=$HOME/a }\nchoose\n",
+    ] {
+        let root = fixture();
+        later_choice(root.path(), guarded);
+        assert!(build(root.path(), &[]).success(), "{guarded}");
+        let sources = shell(root.path(), false, report, &[]);
+        let bundle = shell(root.path(), true, report, &[]);
+        assert_eq!(sources.stdout, "b\n", "{guarded}: {sources:?}");
+        assert_eq!(bundle.stdout, sources.stdout, "{guarded}: {bundle:?}");
+    }
+}
+
+#[test]
 fn a_function_named_source_runs_where_the_sources_run_it() {
     let root = fixture();
     fs::create_dir_all(root.path().join("zsh/wrapped")).unwrap();
