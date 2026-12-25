@@ -1116,6 +1116,73 @@ fn reads_of_the_command_table_a_statement_makes_first_are_answered_by_the_build(
     assert_ne!(unlisted.trim(), "0", "{sources:?}");
 }
 
+const LED: &str = r#"() {
+  (( $+functions[probe] )) && return 1
+  local resolved="${commands[probe]:+${commands[probe]:A}}"
+  typeset -g led=$resolved
+  return 1
+} || behind=$(command -v tool) || never=1
+() {
+  typeset -g own=$1 inner=$commands[tool]
+} "$commands[tool]" && argued=1
+() {
+  path=(/nonexistent)
+} && moved=${commands[tool]:-none}
+path=($HOME/bin /usr/bin /bin)
+print -r -- lead | () {
+  typeset -g piped=$commands[tool]
+} || never=2
+[[ -n $unknown ]] || () {
+  typeset -g second=$commands[tool]
+} || never=3
+"#;
+
+const LED_NAMED: &str = r#"() {
+  typeset -g here=$commands[tool] file=${(%):-%x}
+  return 1
+} || after="${(%):-%x}"
+() {
+  typeset -g alone=$commands[tool]
+  typeset -g alone_file=${(%):-%x}
+}
+"#;
+
+#[test]
+fn an_anonymous_function_in_front_of_a_chain_has_its_lines_compiled() {
+    let root = fixture();
+    fs::write(root.path().join("zsh/parts/50-led.zsh"), LED).unwrap();
+    fs::write(root.path().join("zsh/parts/51-named.zsh"), LED_NAMED).unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    let (probe, tool) = (root.path().join("bin/probe"), root.path().join("bin/tool"));
+    let (probe, tool) = (probe.display(), tool.display());
+    let named = root.path().join("zsh/parts/51-named.zsh");
+    let named = named.display();
+    let compiled = [
+        format!("  local resolved=\"${{${{:-{probe}}}:+${{${{:-{probe}}}:A}}}}\"\n"),
+        format!("}} || behind={tool} || never=1\n"),
+        format!("  typeset -g own=$1 inner=${{:-{tool}}}\n}} \"$commands[tool]\" && argued=1\n"),
+        "} && moved=${commands[tool]:-none}\n".to_string(),
+        "  typeset -g piped=$commands[tool]\n".to_string(),
+        "  typeset -g second=$commands[tool]\n".to_string(),
+        format!("  typeset -g here=$commands[tool] file={named}\n"),
+        format!("}} || after=\"{named}\"\n"),
+        format!("  typeset -g alone=$commands[tool]\n  typeset -g alone_file={named}\n"),
+    ];
+    for line in &compiled {
+        assert!(bundle.contains(line.as_str()), "{line}: {bundle}");
+    }
+    let report = r#"print -r -- "${led:t} ${behind:t} ${own:t} ${inner:t} $argued $moved ${piped:t} ${second:t} [$never] ${here:t} ${file:t} ${after:t} ${alone:t} ${alone_file:t}""#;
+    let sources = shell(root.path(), false, report, &[]);
+    let bundle = shell(root.path(), true, report, &[]);
+    assert_eq!(bundle.stdout, sources.stdout);
+    assert_eq!(
+        sources.stdout,
+        "probe tool tool tool 1 none tool tool [] tool 51-named.zsh 51-named.zsh tool 51-named.zsh\n"
+    );
+}
+
 #[test]
 fn the_command_table_is_empty_until_something_left_in_the_bundle_reads_it() {
     let root = fixture();

@@ -16,6 +16,7 @@ use crate::eval::state::Function;
 use crate::integrations::compinit;
 use crate::syntax::edits::Edits;
 use crate::syntax::known::Known;
+use crate::syntax::scan::{self, ZeroForm};
 use crate::syntax::script::{Script, Segment};
 use crate::syntax::walk;
 
@@ -134,6 +135,19 @@ impl Compiler {
         if let Some(lines) = lines {
             edits.functions.push(script.byte_range(lines));
         }
+        let owned = lines.is_some() && !names_file(&node.body.lists);
+        self.anonymous(script, node, owned, edits, cx);
+    }
+
+    /// Runs the body of an anonymous function where it stands; `owned` lets its lines be rewritten.
+    pub(super) fn anonymous(
+        &mut self,
+        script: &Script,
+        node: &Definition,
+        owned: bool,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) {
         let body = Cx {
             mode: Mode::Function,
             origin: None,
@@ -143,7 +157,6 @@ impl Compiler {
         self.progress.state.push_frame();
         self.progress.state.set_zero(Some("(anon)".to_string()));
         let option = self.progress.state.alias_table.option;
-        let owned = lines.is_some();
         let (_, exits) = self.with_exit_traps(&body, |this| {
             this.without_loop_control(|this| {
                 this.alias_exit_frame(|this| {
@@ -278,6 +291,14 @@ impl Compiler {
             }
         }
     }
+}
+
+// A file's name asked of the prompt is rewritten for the function as a whole,
+// which happens only while none of its lines was rewritten alone.
+fn names_file(body: &[List]) -> bool {
+    let refs = scan::within(body, 0).zero_refs;
+    refs.iter()
+        .any(|zero| zero.form == ZeroForm::Prompt { file: true })
 }
 
 fn single_calls(lists: &[List], source: &str) -> Vec<(usize, usize)> {
