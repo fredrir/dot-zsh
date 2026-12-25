@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::Path;
 
-use crate::syntax::{Command, List, Pipe};
+use crate::syntax::{Command, List, Pipe, Simple};
 
 use super::branches::dropped_returns;
 use super::{Compiler, Cx};
@@ -205,7 +205,7 @@ impl Compiler {
                             ended |= self.statement(script, list, None, edits, cx).1;
                             match skipped {
                                 Some(effects) => self.progress.undo_effects(effects),
-                                None => self.guard_in_line(script, list, edits, cx),
+                                None => self.guard_in_line(script, list, whole.start, edits, cx),
                             }
                         }
                         self.text_layer(script, bytes, line, &lists[range.clone()], edits, cx);
@@ -294,14 +294,28 @@ impl Compiler {
     }
 
     // a `compinit` call that shares its lines with other statements is guarded where it stands
-    fn guard_in_line(&mut self, script: &Script, list: &List, edits: &mut Edits, cx: &Cx) {
-        let call =
-            walk::sole_simple(list).and_then(|simple| self.checked_compinit(simple, true, cx));
-        let (Some(call), Some(text)) = (call, script.text.get(list.span.clone())) else {
+    fn guard_in_line(
+        &mut self,
+        script: &Script,
+        list: &List,
+        from: usize,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) {
+        let (Some(simple), Some(before), Some(text)) = (
+            walk::sole_simple(list),
+            script.text.get(from..list.span.start),
+            script.text.get(list.span.clone()),
+        ) else {
             return;
         };
-        let end = list.span.start + text.trim_end_matches([';', ' ', '\t', '\n']).len();
-        edits.replace_bytes(list.span.start..end, call.trim_end().to_string());
+        if !spliced(before, text, simple) {
+            return;
+        }
+        if let Some(call) = self.checked_compinit(simple, true, cx) {
+            let end = list.span.start + text.trim_end_matches(AFTER).len();
+            edits.replace_bytes(list.span.start..end, call.trim_end().to_string());
+        }
     }
 
     fn guarded_tail(&mut self, script: &Script, list: &List, cx: &Cx) -> Option<String> {
@@ -311,6 +325,10 @@ impl Compiler {
             return None;
         };
         let head = script.text.get(list.span.start..rest.start)?;
+        let text = script.text.get(rest.start..list.span.end)?;
+        if !spliced(head, text, simple) {
+            return None;
+        }
         let call = self.checked_compinit(simple, last, cx)?;
         Some(format!("{head}{{\n{call}}}\n"))
     }
@@ -374,6 +392,15 @@ impl Compiler {
             }
         }
     }
+}
+
+const AFTER: [char; 4] = [';', ' ', '\t', '\n'];
+
+// Lines may be put where a call stands only when the call is its words and
+// nothing else, and no here-document opened in front of it waits for its
+// text, which starts at the next line.
+fn spliced(before: &str, call: &str, simple: &Simple) -> bool {
+    call.trim_end_matches(AFTER) == walk::words(simple).join(" ") && !before.contains("<<")
 }
 
 pub(super) fn placeholder(text: String) -> String {

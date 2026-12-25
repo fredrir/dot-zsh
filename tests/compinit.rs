@@ -1176,6 +1176,71 @@ fn a_compinit_call_that_shares_its_line_is_guarded_where_it_stands() {
     }
 }
 
+// zsh's own word on whether the bundle is one it can read
+fn parses(root: &Path) -> bool {
+    let bundle = root.join(".cache/build/zshrc.zsh");
+    Bin::new("zsh").arg("-nf").arg(bundle).run().success()
+}
+
+// the config with `rest` written straight behind `autoload -Uz compinit`, which no build decides
+fn behind_autoload(rest: &str) -> String {
+    plain(COMPLETIONS, "true").replace("compinit\ntrue", &format!("compinit{rest}"))
+}
+
+#[test]
+fn a_call_with_other_text_in_or_before_it_on_its_lines_stays_as_written() {
+    for rest in [
+        " <<EOF >/dev/null && compinit -u\ntext\nEOF",
+        " <<EOF >/dev/null; compinit -u\ntext\nEOF",
+        " <<<text >/dev/null && compinit -u",
+        " <<<text >/dev/null; compinit -u",
+        " && compinit \\\n  -u",
+        "; compinit \\\n  -u",
+        " && compinit  -u",
+        "; compinit  -u",
+    ] {
+        let root = with_omz(&behind_autoload(rest));
+        assert!(build(root.path()).success(), "{rest}");
+        let text = bundle(root.path());
+        let written = format!("\nautoload -Uz compinit{rest}\n");
+        assert!(text.contains(&written), "{rest}: {text}");
+        assert!(!text.contains("_dot_zsh_dump"), "{rest}: {text}");
+        assert!(parses(root.path()), "{rest}: {text}");
+        assert_eq!(startup(root.path(), true).1, FULL, "{rest}");
+        assert_same(
+            &state(root.path(), true, &[]),
+            &state(root.path(), false, &[]),
+        );
+    }
+}
+
+#[test]
+fn a_comment_or_a_continuation_around_a_guarded_call_keeps_the_bundle_readable() {
+    for (rest, kept) in [
+        (" && compinit -u # once", "compinit && {\nif "),
+        (" && \\\ncompinit -u", "compinit && \\\n{\nif "),
+        (" && # why\ncompinit -u", "compinit && # why\n{\nif "),
+        ("; compinit -u # once", "\nfi # once\n"),
+        (
+            "; compinit -u; cat <<EOF >/dev/null\ntext\nEOF",
+            "\nfi; cat <<EOF >/dev/null\ntext\nEOF\n",
+        ),
+    ] {
+        let root = with_omz(&behind_autoload(rest));
+        assert!(build(root.path()).success(), "{rest}");
+        let text = bundle(root.path());
+        assert!(text.contains(kept), "{rest}: {text}");
+        assert!(guards(&text, " -u", "compinit -C -u \"$"), "{rest}: {text}");
+        assert!(parses(root.path()), "{rest}: {text}");
+        assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+        assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+        assert_same(
+            &state(root.path(), true, &[]),
+            &state(root.path(), false, &[]),
+        );
+    }
+}
+
 #[test]
 fn a_compinit_call_with_other_options_stays_as_written() {
     for call in [
