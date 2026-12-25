@@ -43,12 +43,14 @@ impl Compiler {
         match cmd {
             Command::Cond(cond) => self.cond(cond, decide),
             Command::Arith(expr) => self.arithmetic_truth(expr.text(), decide),
+            // a load is known for what follows it and is never a test to cut: it has to run
             Command::Simple(simple)
                 if simple.assigns.is_empty()
                     && simple.redirects.iter().all(rules::discards_stderr)
                     && let Some(module) = zmodload_module(simple) =>
             {
-                self.sticky.modules.get(&module).copied()
+                let loads = self.sticky.modules.get(&module).copied();
+                loads.filter(|_| decide == Decide::State)
             }
             Command::Simple(simple) if simple.assigns.is_empty() && simple.redirects.is_empty() => {
                 let words = &simple.words;
@@ -417,6 +419,11 @@ fn set_test(expr: &str) -> Option<&str> {
         .or_else(|| expr.strip_prefix("$+"))?;
     let plain = !name.is_empty() && name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric());
     plain.then_some(name)
+}
+
+/// Whether the command does something besides giving a status the build knows.
+pub(super) fn acts(command: &Command) -> bool {
+    matches!(command, Command::Simple(simple) if zmodload_module(simple).is_some())
 }
 
 fn zmodload_module(simple: &Simple) -> Option<String> {

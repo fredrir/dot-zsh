@@ -2800,6 +2800,30 @@ fn a_test_of_where_a_directory_is_on_the_search_path_keeps_the_path_known() {
 }
 
 #[test]
+fn a_module_load_stays_in_front_of_the_file_the_build_compiled_behind_it() {
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/loaded.zsh"),
+        "loaded=$modules[zsh/datetime]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("zsh/parts/50-modules.zsh"),
+        "zmodload zsh/datetime && source $CONF/loaded.zsh\nzmodload -e zsh/datetime && tested=1\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(bundle.contains("zmodload zsh/datetime && {\n"), "{bundle}");
+    assert!(!bundle.contains("source $CONF/loaded.zsh"), "{bundle}");
+    assert_eq!(
+        same(root.path(), "print -r -- $loaded $tested"),
+        "loaded 1\n"
+    );
+}
+
+#[test]
 fn code_that_shows_the_command_table_has_every_lookup_left_to_zsh() {
     let report = r#"print -r -- "$seen|$found|${first:t}|${second-unset}""#;
     for (shown, expected) in [

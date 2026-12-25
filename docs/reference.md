@@ -403,7 +403,7 @@ What the build knows after code runs, for the decisions above:
 | A parameter built only from the option table (`${(kv)options}`, `${(k)options[(R)on]}`) | `eval` of it, or `setopt` or `unsetopt` of its names, restores those options and changes nothing else. |
 | A `source` path with unknown parts | Each file on disk it can name, read for what it sets. |
 | `eval` of text, a `source` of a path or file, or a call of a function the build cannot read | Nothing; see [Code the build cannot read](#code-the-build-cannot-read). |
-| `zmodload` of a module, and `$+name` of a parameter zsh/parameter provides | Decided by whether the build's zsh loads it. |
+| `zmodload` of a module, and `$+name` of a parameter zsh/parameter provides | Decided by whether the build's zsh loads it. The `zmodload` itself stays in the bundle wherever it stands, in front of whatever the build made of the command it guards. |
 | `-n` and `-z` of `$ZSH_VERSION`, in `[[ ]]` or `[ ]`, also as `"$ZSH_VERSION"`, `${ZSH_VERSION:-}` and `${ZSH_VERSION-}` | zsh starts with its version there, so the value is taken as not empty until code the build follows assigns, declares or unsets `ZSH_VERSION`, or code it cannot read runs. |
 | `[[ "$(emulate)" = zsh ]]` and other comparisons of `$(emulate)` | `zsh` outside every function, until compiled code may change the emulation or a function or alias may be named `emulate`. |
 | `[ -n word ]`, `[ -z word ]` | Decided when `word` expands to exactly one word; `[` drops a word that expands to nothing and tests the operator instead. |
