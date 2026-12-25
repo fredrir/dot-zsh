@@ -463,6 +463,46 @@ fn a_command_only_the_startup_directory_is_read_through_is_kept_like_any_other()
     );
 }
 
+/// A zsh that leaves current wordcode in place and then says it failed, as
+/// when a shell compiles the bundle while a build's own compile fails.
+const HALF_FAILING_ZSH: &str = "#!/bin/sh
+case $2 in
+zcompile*)
+  /bin/zsh -fc 'zcompile -U -- \"$1\" \"$2\"' zsh \"$5.zwc\" \"$5\"
+  echo 'no wordcode today' >&2
+  exit 1 ;;
+esac
+exec /bin/zsh \"$@\"
+";
+
+#[test]
+fn a_note_the_check_after_the_writes_does_not_repeat_leaves_no_record() {
+    let home = home();
+    let zsh = home.path().join("bin/zsh");
+    executable(&zsh, HALF_FAILING_ZSH);
+    fs::create_dir(home.path().join("bin/.git")).unwrap();
+    let commit = "0123456789abcdef0123456789abcdef01234567\n";
+    fs::write(home.path().join("bin/.git/HEAD"), commit).unwrap();
+    let build = || {
+        let ran = dot_zsh(home.path()).env("SHELL", &zsh).run();
+        assert!(ran.success(), "{ran:?}");
+        ran
+    };
+    build();
+    build();
+    assert!(record(home.path()).is_file());
+
+    fs::write(home.path().join("conf/part.zsh"), "part=two\n").unwrap();
+    let noted = build();
+    assert!(noted.stderr.contains("no wordcode today"), "{noted:?}");
+    assert!(!record(home.path()).exists());
+    let read = build();
+    assert!(read.stdout.contains("  current  "), "{read:?}");
+    assert!(!read.stderr.contains("no wordcode today"), "{read:?}");
+    assert!(record(home.path()).is_file());
+    assert_eq!(shown(&build()), shown(&read));
+}
+
 #[test]
 fn a_config_named_from_another_directory_is_not_the_one_recorded() {
     let home = home();

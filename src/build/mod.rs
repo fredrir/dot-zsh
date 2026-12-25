@@ -19,7 +19,7 @@ use crate::exec::observe;
 pub(crate) use environment::Environment;
 pub(crate) use layout::Layout;
 use plan::Plan;
-use write::Writer;
+use write::Passes;
 
 pub struct Options {
     pub config: Option<PathBuf>,
@@ -88,25 +88,16 @@ pub(crate) fn dry(environment: &Environment, config: Option<&Path>, layout: Layo
     }
 }
 
-// a build that wrote is followed by a check that writes nothing: what that
-// check reads is what the next build would read
 pub(crate) fn run(environment: &Environment, layout: Layout, dry_run: bool) -> Result<Ran> {
     let (plan, mut cache) = Plan::new(layout, environment)?;
-    let mut writer = Writer::new(dry_run);
-    let mut check = Writer::new(true);
-    let mut settled = !dry_run;
+    let mut passes = Passes::new(dry_run);
     let mut built = Vec::new();
     let mut dumps = BTreeSet::new();
     for target in &plan.targets {
         let mut compiled = compile::compile(&plan, target, cache)?;
         bind::autosuggest(&plan, target, &mut compiled)?;
         let (artifacts, mut report) = artifacts::render(target, compiled)?;
-        let notes = &mut report.diagnostics;
-        let written = match dry_run {
-            true => writer.target(&plan, &artifacts, notes)?,
-            false => observe::aside(|| writer.target(&plan, &artifacts, notes))?,
-        };
-        settled = settled && !check.target(&plan, &artifacts, notes)?.changed;
+        let written = passes.target(&plan, &artifacts, &mut report.diagnostics)?;
         cache = report.cache;
         let (warnings, skipped) = report.diagnostics.into_parts();
         built.push(Built {
@@ -123,13 +114,12 @@ pub(crate) fn run(environment: &Environment, layout: Layout, dry_run: bool) -> R
         });
         dumps.extend(artifacts.dumps);
     }
-    observe::aside(|| writer.helpers(plan.helpers.as_deref()))?;
-    settled = settled && !check.helpers(plan.helpers.as_deref())?;
-    observe::aside(|| writer.cache(&cache))?;
+    passes.helpers(plan.helpers.as_deref())?;
+    passes.cache(&cache)?;
     Ok(Ran {
         built,
         dumps: dumps.into_iter().collect(),
-        settled,
+        settled: passes.settled(),
     })
 }
 
