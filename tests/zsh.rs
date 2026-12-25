@@ -3447,6 +3447,12 @@ fn a_file_that_asks_for_its_frames_or_line_stays_a_source() {
             "print -r -- $line $where",
         ),
         ("print x*(\nafter=1\n", "print -r -- ${after-unset}"),
+        ("\nline=${(%):-%i} at=${(%):-%I}\n", "print -r -- $line $at"),
+        (
+            "\nprint -rP -- '%I %N' | read -r at name\nname=${name:t}\n",
+            "print -r -- $at $name",
+        ),
+        ("\nasked='%i'\nline=${(%)asked}\n", "print -r -- $line"),
     ] {
         let root = fixture();
         let part = root.path().join("zsh/parts/50-asks.zsh");
@@ -3481,6 +3487,18 @@ fn a_file_that_asks_for_its_frames_or_line_stays_a_source() {
     let built = build(root.path(), &[]);
     assert!(built.success() && built.stderr.is_empty(), "{built:?}");
     assert!(bundle_text(root.path()).contains("\nasked() { depth=$#funcstack line=$LINENO }\n"));
+
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/50-asks.zsh"),
+        "own=${${(%):-%N}:t} file=${${(%):-%x}:t}\nprintf -v shown '%i' 7\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    assert!(bundle_text(root.path()).contains("\nprintf -v shown '%i' 7\n"));
+    let report = r#"print -r -- "$own $file $shown""#;
+    assert_eq!(same(root.path(), report), "50-asks.zsh 50-asks.zsh 7\n");
 }
 
 #[test]
