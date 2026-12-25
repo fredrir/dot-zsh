@@ -140,7 +140,7 @@ impl Compiler {
             ..*cx
         };
         let options = self.progress.ledger.option_mark();
-        self.progress.state.push_frame();
+        self.enter_function();
         self.progress.state.set_zero(Some("(anon)".to_string()));
         let option = self.progress.state.alias_table.option;
         let owned = lines.is_some();
@@ -161,6 +161,7 @@ impl Compiler {
         if self.progress.state.option(Opt::LocalOptions) == Some(true) {
             self.progress.ledger.undo_options(options);
         }
+        self.leave_scope();
         self.progress.state.pop_frame();
     }
 
@@ -194,7 +195,7 @@ impl Compiler {
         };
         self.sticky.calls.push(name.to_string());
         let options = self.progress.ledger.option_mark();
-        self.progress.state.push_frame();
+        self.enter_function();
         self.progress.state.set_positional(values);
         self.progress.state.set_zero(Some(name.to_string()));
         let option = self.progress.state.alias_table.option;

@@ -118,6 +118,7 @@ impl Compiler {
     }
 
     pub(super) fn unknown_code(&mut self) {
+        self.declare_unknown(true);
         let touches = self.record_unknown();
         self.apply(&touches);
     }

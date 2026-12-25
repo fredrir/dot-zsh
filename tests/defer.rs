@@ -545,10 +545,7 @@ fn code_that_may_end_the_shell_keeps_deferral_as_zsh_would_run_it() {
         built.stderr
     );
     let root = fixture();
-    append(
-        &root.path().join("zsh/after.zsh"),
-        "[[ -n $AFTER_EXIT ]] && exit 3\n",
-    );
+    append(&root.path().join("zsh/after.zsh"), "exit 3\n");
     let built = build(root.path());
     assert!(
         built
@@ -556,6 +553,151 @@ fn code_that_may_end_the_shell_keeps_deferral_as_zsh_would_run_it() {
             .contains("zsh/late.zsh: the shell may end later; not deferred"),
         "{}",
         built.stderr
+    );
+}
+
+#[test]
+fn what_is_queued_runs_before_a_statement_some_paths_reach_that_has_to_follow_it() {
+    let root = fixture();
+    append(
+        &root.path().join("zsh/after.zsh"),
+        "[[ -n $AFTER_EXIT ]] && exit 3\nif [[ -n $AFTER_CD ]]; then\n  late_fn() { print replaced }\n  mark changed\nfi\n",
+    );
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(built.stdout.contains("4 deferred"), "{built:?}");
+    let after = root.path().join("zsh/after.zsh");
+    for line in [5, 7] {
+        let note = format!(
+            "dot-zsh: {}:{line}: runs what is deferred before it when reached",
+            after.display()
+        );
+        assert!(built.stderr.contains(&note), "{}", built.stderr);
+    }
+    let order = |extra: &[(&str, &str)], args: &[&str]| {
+        let _ = fs::remove_file(root.path().join("order.log"));
+        let _ = fs::remove_file(root.path().join("late"));
+        let mut shell = Shell::spawn(root.path(), args, extra);
+        if extra.iter().any(|(name, _)| *name == "AFTER_EXIT") {
+            shell.finish();
+        } else {
+            shell.wait_until(prompt);
+            shell.type_keys("mark typed; print -r -- $functions[late_fn] >| $HOME/late\r");
+            shell.wait_for_file(&root.path().join("late"));
+        }
+        fs::read_to_string(root.path().join("order.log")).unwrap()
+    };
+    assert_eq!(
+        order(&[("AFTER_EXIT", "1")], &["-di"]).replace('\n', " "),
+        "beta main locals after compinit alpha tool late "
+    );
+    assert_eq!(
+        order(&[("AFTER_CD", "1")], &["-di"]).replace('\n', " "),
+        "beta main locals after compinit alpha tool late changed prompt queued typed "
+    );
+    let late = fs::read_to_string(root.path().join("late")).unwrap();
+    assert_eq!(late.trim(), "print replaced");
+    assert_eq!(
+        order(&[], &["-di"]).replace('\n', " "),
+        "beta main locals after prompt compinit alpha tool late queued typed "
+    );
+    let late = fs::read_to_string(root.path().join("late")).unwrap();
+    assert_eq!(late.trim(), "print late");
+}
+
+const RUNS_FIRST: &str = "runs what is deferred before it when reached";
+
+#[test]
+fn the_queue_runs_before_a_statement_in_text_the_bundle_runs_once_as_written() {
+    for line in [
+        "if [[ -n $GO ]]; then late_fn() { : }; fi",
+        "[[ -n $GO ]] && late_fn() { : }",
+        "[[ -z $GO ]] || late_fn() { : }",
+        "[[ -n $GO ]] && ! false && late_fn() { : }",
+        "case $GO in 1) late_fn() { : } ;; esac",
+        "() { [[ -n $GO ]] && late_fn() { : } }",
+        "() { local other=1; [[ -n $GO ]] && late_fn() { : } }",
+        "() { [[ -n $GO ]] && late_fn() { : }; local late_var=2 }",
+        "setopt ksh_arrays\n[[ -n $GO ]] && late_fn() { : }",
+        "[[ -n $STOP ]] && return\nlate_fn() { : }",
+    ] {
+        let root = fixture();
+        let unit = LATE.replace("export LATE_ENV=1\n", "");
+        append(&root.path().join("zsh/late.zsh"), &unit);
+        append(&root.path().join("zsh/after.zsh"), &format!("{line}\n"));
+        let built = build(root.path());
+        assert!(built.success(), "{line}: {built:?}");
+        assert!(built.stdout.contains("4 deferred"), "{line}: {built:?}");
+        assert!(built.stderr.contains(RUNS_FIRST), "{line}: {built:?}");
+    }
+}
+
+#[test]
+fn a_unit_stays_in_place_where_running_the_queue_early_would_not_be_what_the_sources_run() {
+    for line in [
+        "go() { [[ -n $GO ]] && late_fn() { : } }\ngo",
+        "for x in 1; do [[ -n $GO ]] && late_fn() { : }; done",
+        "{ [[ -n $GO ]] && late_fn() { : } } >/dev/null",
+        "print x | { [[ -n $GO ]] && late_fn() { : } }",
+        "() { local late_var=2; [[ -n $GO ]] && late_fn() { : } }",
+        "() { setopt local_options; [[ -n $GO ]] && late_fn() { : } }",
+        "() { emulate -L zsh; [[ -n $GO ]] && late_fn() { : } }",
+        "setopt ksh_arrays\n[[ -n $GO ]] && late_fn() { : }\nunsetopt ksh_arrays",
+        "[[ -n $GO ]] && : $_ && late_fn() { : }",
+        "[[ -n $GO ]] || true && late_fn() { : }",
+    ] {
+        let root = fixture();
+        let unit = LATE.replace("export LATE_ENV=1\n", "");
+        append(&root.path().join("zsh/late.zsh"), &unit);
+        append(&root.path().join("zsh/after.zsh"), &format!("{line}\n"));
+        let notes = notes(root.path());
+        assert!(notes.contains("zsh/late.zsh: "), "{line}: {notes}");
+        assert!(notes.contains("; not deferred"), "{line}: {notes}");
+        assert!(!notes.contains(RUNS_FIRST), "{line}: {notes}");
+    }
+}
+
+#[test]
+fn the_queue_run_early_keeps_the_status_and_what_defer_queued() {
+    let root = fixture();
+    append(
+        &root.path().join("zsh/after.zsh"),
+        "defer 'mark user'\n() {\n  local scratch=1\n  false\n  case $AFTER in\n    1) st=$?; late_fn() { print replaced } ;;\n  esac\n  mark \"status=$st\"\n}\n",
+    );
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(built.stdout.contains("4 deferred"), "{built:?}");
+    assert!(built.stderr.contains(RUNS_FIRST), "{built:?}");
+    let typed = |extra: &[(&str, &str)]| {
+        let file = report(root.path());
+        let _ = fs::remove_file(&file);
+        let _ = fs::remove_file(root.path().join("order.log"));
+        let mut shell = Shell::spawn(root.path(), &["-di"], extra);
+        shell.wait_until(prompt);
+        shell.type_keys(&format!("{REPORT}\r"));
+        shell.wait_for_file(&file)
+    };
+    assert_eq!(
+        typed(&[("AFTER", "1")]).trim(),
+        "order=beta main locals after compinit alpha tool late status=1 prompt queued user alias=1 fns=111 hidden=unset locals=kept comp=_after left=0"
+    );
+    assert_eq!(
+        typed(&[]).trim(),
+        "order=beta main locals after status= prompt compinit alpha tool late queued user alias=1 fns=111 hidden=unset locals=kept comp=_after left=0"
+    );
+    let run = |extra: &[(&str, &str)]| {
+        let file = report(root.path());
+        let _ = fs::remove_file(&file);
+        let _ = fs::remove_file(root.path().join("order.log"));
+        let shell = Shell::spawn(root.path(), &["-di", "-c", REPORT], extra);
+        shell.finish();
+        fs::read_to_string(file).unwrap()
+    };
+    let bundle = run(&[("AFTER", "1")]);
+    assert_eq!(bundle, run(&[("AFTER", "1"), ("NO_BUNDLE", "1")]));
+    assert_eq!(
+        bundle.trim(),
+        "order=compinit alpha beta main tool late locals after status=1 alias=1 fns=111 hidden=unset locals=kept comp=_after left=0"
     );
 }
 

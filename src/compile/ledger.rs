@@ -12,6 +12,7 @@ use crate::syntax::{
 };
 
 use super::arguments::{Arguments, runs_command};
+use super::barrier::Barrier;
 use super::changes::{
     ASKED, asks, builtin_touches, declare_touches, expression_assigned, for_touches, named_reads,
     node_touches, redirect_touches, table_touches, text_touches, unknown,
@@ -93,6 +94,8 @@ pub(super) enum Touch {
     Code(usize),
     Undone,
     Ends,
+    Drain(usize),
+    Rejoin(usize),
 }
 
 pub(super) type Key = (Namespace, String);
@@ -147,6 +150,15 @@ impl Names {
         defined.chain(self.called.iter().map(|key| (Touch::Call, key)))
     }
 
+    // whether the code reads or sets a parameter that may be one of these, local where it would run
+    pub(super) fn shadowed_by(&self, locals: &BTreeSet<String>) -> bool {
+        let named = |key: &Key| {
+            let shadowed = |local: &String| key.1 == ANY || local.eq_ignore_ascii_case(&key.1);
+            key.0 == Namespace::Var && locals.iter().any(shadowed)
+        };
+        self.defined.iter().chain(&self.called).any(named)
+    }
+
     pub(super) fn defines_var(&self, name: &str) -> bool {
         self.defined.contains(&(Namespace::Var, name.to_string()))
     }
@@ -196,6 +208,8 @@ pub(super) struct Ledger {
     pub compinit: Option<usize>,
     pub spoiled: Option<Undeferred>,
     code: Vec<Code>,
+    pub barriers: Vec<Barrier>,
+    pub drains: usize,
 }
 
 // code the startup files queue with `defer`, which runs once startup is over
@@ -209,6 +223,7 @@ enum Code {
 pub(super) struct Mark {
     len: (usize, usize, usize),
     collecting: Option<Names>,
+    barriers: usize,
 }
 
 // what a stretch of code recorded, and where it began
@@ -237,12 +252,14 @@ impl Ledger {
         Mark {
             len: self.len(),
             collecting: self.collecting.clone(),
+            barriers: self.barriers.len(),
         }
     }
 
     pub(super) fn reset(&mut self, mark: Mark) {
         self.truncate(mark.len);
         self.collecting = mark.collecting;
+        self.barriers.truncate(mark.barriers);
     }
 
     pub(super) fn collecting(&self) -> Option<&Names> {
@@ -357,7 +374,10 @@ impl Ledger {
     }
 
     pub(super) fn defined(&self) -> impl Iterator<Item = &Key> {
-        let reads = |touch: &Touch| matches!(touch, Touch::Call | Touch::Asked(_));
+        let reads = |touch: &Touch| {
+            let marks = matches!(touch, Touch::Drain(_) | Touch::Rejoin(_));
+            marks || matches!(touch, Touch::Call | Touch::Asked(_))
+        };
         let events = self.events.iter().filter(move |(touch, _)| !reads(touch));
         events.map(|(_, key)| key)
     }
@@ -404,7 +424,11 @@ impl Ledger {
         let touched = |(touch, key): (Touch, &Key)| match touch {
             Touch::Queued(_) => binds.conflict(Touch::Define, key).is_some(),
             Touch::Define | Touch::Call | Touch::Ends => binds.conflict(touch, key).is_some(),
-            Touch::Asked(_) | Touch::Code(_) | Touch::Undone => false,
+            Touch::Asked(_)
+            | Touch::Code(_)
+            | Touch::Undone
+            | Touch::Drain(_)
+            | Touch::Rejoin(_) => false,
         };
         let since = self.events[unit.after.min(self.events.len())..]
             .iter()

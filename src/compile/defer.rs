@@ -2,13 +2,15 @@
 //! plugins, `cached_eval` output, sourced files and oh-my-zsh's compinit
 //! section, each wrapped in a function and queued at its original place.
 
+use std::collections::BTreeSet;
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 
 use crate::syntax::{Command, List, Word};
 use glob::Pattern;
 
-use super::ledger::{self, ANY, COMPS, Key, Names, Namespace, Touch, Unit};
+use super::barrier::Cover;
+use super::ledger::{self, ANY, COMPS, Names, Namespace, Touch, Unit};
 use super::rollback::Kept;
 use super::rules::{BUNDLED_DEFER, Helper, bundled_queue};
 use super::{Compiler, Cx, Mode};
@@ -24,11 +26,12 @@ use crate::syntax::walk::{self, local_option};
 const PROMPT: &str = "[[ -o zle && ! -v ZSH_EXECUTION_STRING && ! -v ZSH_SCRIPT ]]";
 
 const QUEUE: &str = "typeset -ga __dz_fpath=(\"${fpath[@]}\")\n\
-compdef() { @DEFER@ \"compdef ${(j: :)${(@q)@}}\" }\n";
+compdef() { @DEFER@ \": __dz_defer; compdef ${(j: :)${(@q)@}}\" }\n";
 
 const FPATH: &str = "local -a fpath=(\"${__dz_fpath[@]}\")\nunset __dz_fpath\n";
 
-const UNQUEUE: &str = "[[ $functions[compdef] == *'defer \"compdef '* ]] && unfunction compdef\n";
+const UNQUEUE: &str =
+    "[[ $functions[compdef] == *'defer \": __dz_defer; compdef '* ]] && unfunction compdef\n";
 
 #[derive(Debug, Default)]
 pub(crate) struct Deferral {
@@ -162,13 +165,14 @@ impl Compiler {
         units
     }
 
-    pub(super) fn units_refused(&mut self) -> bool {
+    pub(super) fn units_refused(&mut self, text: &str) -> bool {
         let units = std::mem::take(&mut self.progress.ledger.units);
-        let kept = self.kept(&units);
+        let cover = self.cover(text);
+        let kept = self.kept(&units, &cover);
         for (index, unit) in units.iter().enumerate().filter(|(index, _)| kept[*index]) {
             let mut others = kept.clone();
             others[index] = false;
-            let conflicts = self.conflicts(&units, &others, unit);
+            let conflicts = self.conflicts(&units, &others, unit, &cover);
             let named = conflicts.iter().position(|reason| !unknown_names(reason));
             if let Some(reason) = conflicts.get(named.unwrap_or(0)) {
                 self.refuse(&unit.place, unit.window, reason.clone(), true);
@@ -191,19 +195,28 @@ impl Compiler {
         }
     }
 
-    fn kept(&self, units: &[Unit]) -> Vec<bool> {
+    fn kept(&self, units: &[Unit], cover: &Cover) -> Vec<bool> {
         let mut kept = vec![false; units.len()];
         let mut changed = true;
         while changed {
             changed = false;
             for (index, unit) in units.iter().enumerate() {
-                if !kept[index] && !self.conflicts(units, &kept, unit).is_empty() {
+                if !kept[index] && !self.conflicts(units, &kept, unit, cover).is_empty() {
                     kept[index] = true;
                     changed = true;
                 }
             }
         }
         kept
+    }
+
+    // the barriers that run a queued unit ahead of something it has to come before
+    fn relied(&self, units: &[Unit], kept: &[bool], cover: &Cover) -> BTreeSet<usize> {
+        let deferred = units.iter().zip(kept).filter(|(_, kept)| !**kept);
+        deferred
+            .flat_map(|(unit, _)| self.clashes(units, kept, unit, cover))
+            .filter_map(|(_, drain)| drain)
+            .collect()
     }
 
     pub(super) fn queue_source(
@@ -356,42 +369,74 @@ impl Compiler {
         self.progress.diagnostics.push(diagnostic, own);
     }
 
-    fn conflicts(&self, units: &[Unit], kept: &[bool], unit: &Unit) -> Vec<Undeferred> {
-        let later_units = units
-            .iter()
-            .zip(kept)
-            .filter(|(other, kept)| **kept && other.after > unit.after)
-            .flat_map(|(other, _)| other.names.touches());
-        let later_events = self.progress.ledger.events[unit.after..].iter().filter_map(
-            |(touch, key)| match touch {
-                Touch::Queued(compinit) if !kept[*compinit] => None,
-                Touch::Queued(_) => Some((Touch::Define, key)),
-                Touch::Asked(compinit) if !kept[*compinit] => None,
-                Touch::Asked(_) => Some((Touch::Call, key)),
-                Touch::Undone | Touch::Code(_) => None,
-                touch => Some((*touch, key)),
-            },
-        );
-        let queued_before: Vec<(Touch, Key)> = self.progress.ledger.events[..unit.after]
+    fn conflicts(
+        &self,
+        units: &[Unit],
+        kept: &[bool],
+        unit: &Unit,
+        cover: &Cover,
+    ) -> Vec<Undeferred> {
+        let clashes = self.clashes(units, kept, unit, cover);
+        let open = clashes.into_iter().filter(|(_, drain)| drain.is_none());
+        open.map(|(reason, _)| reason).collect()
+    }
+
+    // what a queued unit would run after where the sources run it before, each with the barrier that runs the unit first
+    fn clashes(
+        &self,
+        units: &[Unit],
+        kept: &[bool],
+        unit: &Unit,
+        cover: &Cover,
+    ) -> Vec<(Undeferred, Option<usize>)> {
+        let queued = unit.after;
+        let drained = |compinit: usize| cover.between(units[compinit].after, queued);
+        let mut clashes = Vec::new();
+        let events = &self.progress.ledger.events;
+        for (at, (touch, key)) in events.iter().enumerate().skip(queued) {
+            let touch = match touch {
+                Touch::Queued(compinit) if !kept[*compinit] && !drained(*compinit) => continue,
+                Touch::Queued(_) => Touch::Define,
+                Touch::Asked(compinit) if !kept[*compinit] && !drained(*compinit) => continue,
+                Touch::Asked(_) => Touch::Call,
+                Touch::Undone | Touch::Code(_) | Touch::Drain(_) | Touch::Rejoin(_) => continue,
+                touch => *touch,
+            };
+            if let Some(reason) = unit.names.conflict(touch, key) {
+                clashes.push((reason, cover.before(queued, at)));
+            }
+        }
+        let later = |(other, kept): &(&Unit, &bool)| **kept && other.after > queued;
+        for (other, _) in units.iter().zip(kept).filter(later) {
+            let reasons = other.names.touches();
+            let reasons = reasons.filter_map(|(touch, key)| unit.names.conflict(touch, key));
+            let drain = cover.before_unit(queued, other.after);
+            clashes.extend(reasons.map(|reason| (reason, drain)));
+        }
+        let queued_before = events[..queued]
             .iter()
             .filter_map(|(touch, _)| match touch {
                 Touch::Code(index) => Some(self.queued_touches(*index)),
                 _ => None,
-            })
-            .flatten()
-            .collect();
-        later_events
-            .chain(later_units)
-            .chain(queued_before.iter().map(|(touch, key)| (*touch, key)))
-            .filter_map(|(touch, key)| unit.names.conflict(touch, key))
-            .collect()
+            });
+        for (touch, key) in queued_before.flatten() {
+            clashes.extend(
+                unit.names
+                    .conflict(touch, &key)
+                    .map(|reason| (reason, None)),
+            );
+        }
+        clashes
     }
 
     pub(super) fn settle_deferral(&mut self, mut text: String) -> (String, usize) {
         let units = std::mem::take(&mut self.progress.ledger.units);
-        let kept = self.kept(&units);
+        let cover = self.cover(&text);
+        let kept = self.kept(&units, &cover);
+        let relied = self.relied(&units, &kept, &cover);
+        text = self.settle_barriers(text, &relied);
         for (unit, _) in units.iter().zip(&kept).filter(|(_, kept)| **kept) {
-            let conflicts = self.conflicts(&units, &kept, unit);
+            let conflicts = self.conflicts(&units, &kept, unit, &cover);
             let named = conflicts.iter().position(|reason| !unknown_names(reason));
             if let Some(reason) = conflicts.get(named.unwrap_or(0)) {
                 self.kept_in_place(&unit.place, reason.clone());

@@ -432,6 +432,7 @@ Aliases set by the global files:
 | `zsh -i -c`, `zsh -i script`, no zle | Runs in place. |
 | Line typed before the queue empties | The queue runs first. |
 | `compdef` before a deferred `compinit` | Queued in order with the deferred code. |
+| A statement some paths reach, that deferred code has to run before | The deferred code queued so far runs first, in order, where the statement is reached. |
 | `defer source FILE` | `FILE` is compiled with the state startup leaves, as a function `defer` queues in its place; left as written when it does not compile. Top level only. |
 | Deferred `compinit` | Sees `fpath` as of its original place, `zshrc.completions/` first. |
 | `cached_eval` of a `#compdef` script | File in `zshrc.completions/`, bound and autoloaded where the deferred `compinit` runs. Inlined without a deferred `compinit`, and when code between the `compinit` section and the `cached_eval` sets, calls, or reads a function the script defines or the completion of a command it names. |
@@ -450,6 +451,12 @@ A unit selected for deferral stays in place when:
 | Any unit | Adds a precmd hook; or `defer` is unrecognized. If `defer` is unrecognized, no `[defer]` code is deferred. |
 
 A unit that stays in place is compiled as code `[defer]` never selected: the bundle is the one a config without that entry builds. What a script in `zshrc.completions/` sets counts as set by the `compinit` section, so startup code that uses one of its functions after the `cached_eval` keeps the section in place, and the script is inlined.
+
+A statement that only some paths reach does not keep a unit in place for what it changes, calls or reads, or because the shell may end there. Where it is reached the bundle first runs every unit queued so far, in the order they were queued, and then the statement: the order the sources have on that path. On every other path the units stay queued. The build notes each such place: `<file>:<line>: runs what is deferred before it when reached`. When the path is taken, all of that code runs before the prompt.
+
+What runs there is deferred code only: each unit, and each `compdef` queued behind a deferred `compinit`. Code queued with `defer` stays queued and runs after the first prompt, as in the sources, and a `defer` a unit calls lands where it would have. A unit runs as it does from the queue, in its own function with the options in force, and the statement sees the `$?` of the code before it. In `zsh -i -c`, `zsh -i script` and without zle, units have already run in place and nothing runs there.
+
+Such a statement is one of a list, or a link of an `&&` or `||` chain: in the arm of an `if` or `case` the build cannot decide, after a link it cannot decide, or after a `return` some paths take in the same file. It stands in text the bundle runs once as written: the top level of a file, an anonymous function, or a file sourced inside a function. A unit stays in place as before when the statement is in the body of a named function, in a loop, in a subshell, a pipeline, a background list or under a redirection; when its text reads `$_` or `$pipestatus`; when a function around it makes local a parameter that a queued unit reads or sets, runs code the build cannot read, or may put options back as it returns; and when the build decides the test around it and removes the test from the bundle.
 
 What counts as later code reading a name:
 

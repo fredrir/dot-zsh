@@ -570,6 +570,7 @@ impl Compiler {
             let Some(Declared { name, value }) = declared else {
                 self.record_assign(ANY, local);
                 self.progress.state.forget_vars();
+                self.declare_unknown(local);
                 continue;
             };
             let value = match value {
@@ -586,12 +587,12 @@ impl Compiler {
                 Some(value) => {
                     self.record_assign(name, local);
                     if local {
-                        self.progress.state.declare_local(name);
+                        self.declare_local(name);
                     }
                     self.progress.state.set(name, value);
                 }
                 None if local => {
-                    self.progress.state.declare_local(name);
+                    self.declare_local(name);
                     self.progress.state.set(name, empty.clone());
                 }
                 None if flags.contains('p') => {}
@@ -723,7 +724,7 @@ impl Compiler {
             (Some(value), true) => append(self.progress.state.var(name), value),
         };
         if local {
-            self.progress.state.declare_local(name);
+            self.declare_local(name);
         }
         let touches = self.record_assignment(assign, local);
         self.apply(&touches);

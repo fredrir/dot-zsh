@@ -415,6 +415,9 @@ pub enum Diagnostic {
         place: PathBuf,
         reason: Undeferred,
     },
+    RunsDeferred {
+        place: String,
+    },
     AliasNotExpanded {
         place: String,
         alias: Option<String>,
@@ -471,6 +474,12 @@ impl fmt::Display for Diagnostic {
             }
             Self::NotDeferred { place, reason } => {
                 write!(formatter, "{}: {reason}; not deferred", place.display())
+            }
+            Self::RunsDeferred { place } => {
+                write!(
+                    formatter,
+                    "{place}: runs what is deferred before it when reached"
+                )
             }
             Self::AliasNotExpanded {
                 place,

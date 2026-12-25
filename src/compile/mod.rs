@@ -3,6 +3,7 @@
 
 mod aliases;
 mod arguments;
+mod barrier;
 mod bindkey;
 mod branches;
 mod changes;
@@ -114,6 +115,8 @@ pub(crate) struct Compiler {
     place: Option<String>,
     dead: bool,
     loops: Vec<loops::Frame>,
+    drains: Vec<Option<usize>>,
+    scopes: Vec<barrier::Scoped>,
 }
 
 impl Compiler {
@@ -135,6 +138,8 @@ impl Compiler {
             place: None,
             dead: false,
             loops: Vec::new(),
+            drains: Vec::new(),
+            scopes: Vec::new(),
         }
     }
 
@@ -173,7 +178,10 @@ impl Compiler {
             let text = self
                 .compile(&script, &cx.in_file(&file), false)
                 .map(|text| self.compile_queued(text, &cx));
-            let again = text.is_ok() && (self.overlay_regenerated() | self.units_refused());
+            let again = match &text {
+                Ok(text) => self.overlay_regenerated() | self.units_refused(text),
+                Err(_) => false,
+            };
             if !again {
                 self.note_refused();
                 return text.map_err(|reason| Error::Script {
@@ -259,9 +267,11 @@ impl Compiler {
                 .state
                 .set_zero(Some(path.display().to_string()))
         });
+        let barriers = self.progress.ledger.barriers.len();
         let (ended, exits) = self.without_loop_control(|this| {
             this.exit_frame(|this| this.compile_lists(script, &mut edits, cx, !whole))
         });
+        self.place_barriers(script, barriers, &mut edits);
         self.ended_shell = ended && exits.is_empty();
         self.join_exits(exits);
         if let Some(zero) = zero {

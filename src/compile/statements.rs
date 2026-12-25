@@ -85,7 +85,24 @@ impl Compiler {
         }
     }
 
+    // one barrier may stand in a list, and what it runs ahead of ends where the list does
     fn walk_lists(
+        &mut self,
+        script: &Script,
+        lists: &[List],
+        segments: Vec<Option<Segment>>,
+        events: bool,
+        edits: &mut Edits,
+        cx: &Cx,
+    ) -> bool {
+        self.drains.push(None);
+        let ended = self.walk_segments(script, lists, segments, events, edits, cx);
+        let drain = self.drains.pop().flatten();
+        self.rejoin(drain);
+        ended
+    }
+
+    fn walk_segments(
         &mut self,
         script: &Script,
         lists: &[List],
@@ -208,9 +225,16 @@ impl Compiler {
         let place = std::mem::replace(&mut self.place, cx.location());
         let dead = self.dead;
         self.dead |= cx.scope.dead;
+        let free = self.drains.last().is_some_and(Option::is_none);
+        let opened = free.then(|| self.open_barrier(script, list, None, cx));
         let watch = self.watch(list);
         let result = self.watched(script, list, lines, edits, cx);
         self.noticed(watch);
+        if let (Some(drain), Some(slot)) =
+            (self.close_barrier(opened.flatten()), self.drains.last_mut())
+        {
+            *slot = Some(drain);
+        }
         self.place = place;
         self.dead = dead;
         result
@@ -245,7 +269,7 @@ impl Compiler {
             return (None, false);
         }
         if list.sublist.pipe.next.is_some() {
-            return self.command(script, &stage.command, None, edits, cx);
+            return self.command(script, &stage.command, None, edits, &cx.redirected());
         }
         self.command(script, &list.sublist.pipe.command, lines, edits, cx)
     }
@@ -320,7 +344,7 @@ impl Compiler {
             }
             Command::Redirected(inner, _) => {
                 self.forget_node(cmd);
-                self.command(script, inner, None, edits, cx)
+                self.command(script, inner, None, edits, &cx.redirected())
             }
             other => {
                 let list = List::of(other.clone());

@@ -26,7 +26,7 @@ impl Compiler {
             });
         let Some((operator, rest)) = sublist.next.as_ref().filter(|_| simple_chain) else {
             self.probe_modules(std::slice::from_ref(list));
-            return (None, self.follow_chain(script, sublist, edits, cx));
+            return (None, self.follow_chain(script, list, edits, cx));
         };
         self.probe_modules(std::slice::from_ref(list));
         let truth = self
@@ -73,7 +73,11 @@ impl Compiler {
             },
             None => {
                 let saved = self.progress.state.clone();
+                let cx = &cx.on_some_paths();
+                let opened = self.open_barrier(script, list, Some((*operator, rest.start)), cx);
                 let ends = self.command(script, &rest.pipe.command, None, edits, cx).1;
+                let drain = self.close_barrier(opened);
+                self.rejoin(drain);
                 if ends {
                     self.progress.state = saved;
                 } else {
@@ -84,31 +88,36 @@ impl Compiler {
         }
     }
 
-    fn follow_chain(
-        &mut self,
-        script: &Script,
-        first: &Sublist,
-        edits: &mut Edits,
-        cx: &Cx,
-    ) -> bool {
+    fn follow_chain(&mut self, script: &Script, list: &List, edits: &mut Edits, cx: &Cx) -> bool {
+        let first = &list.sublist;
         let saved = self.progress.state.clone();
         let mut paths: Vec<(State, Option<bool>)> = Vec::new();
         if let Step::Exits(status) = self.chain_step(script, first, edits, cx) {
             paths.push((self.progress.state.clone(), status));
         }
         let mut node = first;
+        let unsure = cx.on_some_paths();
         while let Some((operator, next)) = &node.next {
             node = next;
             let mut taken = Vec::new();
+            let runs =
+                |status: Option<bool>| status.map(|status| status == (*operator == Logic::And));
+            let skips = paths.iter().any(|(_, status)| runs(*status) != Some(true));
+            let cx = if skips { &unsure } else { cx };
             for (state, status) in paths {
-                let runs = status.map(|status| status == (*operator == Logic::And));
+                let runs = runs(status);
                 if runs != Some(true) {
                     let skipped = status.or(Some(*operator == Logic::Or));
                     taken.push((state.clone(), skipped));
                 }
                 if runs != Some(false) {
                     self.progress.state = state;
-                    if let Step::Exits(status) = self.chain_step(script, next, edits, cx) {
+                    let link = Some((*operator, next.start));
+                    let opened = self.open_barrier(script, list, link, cx);
+                    let step = self.chain_step(script, next, edits, cx);
+                    let drain = self.close_barrier(opened);
+                    self.rejoin(drain);
+                    if let Step::Exits(status) = step {
                         taken.push((self.progress.state.clone(), status));
                     }
                 }
@@ -137,6 +146,8 @@ impl Compiler {
             self.record_test(&stage.command);
             return Step::Exits(None);
         }
+        let piped = cx.redirected();
+        let cx = if node.pipe.next.is_some() { &piped } else { cx };
         match self.command(script, &stage.command, None, edits, cx) {
             (_, true) => Step::EndsShell,
             (_, false) => Step::Exits(None),
@@ -169,12 +180,17 @@ impl Compiler {
         let mut exits = Vec::new();
         let mut decided = false;
         let mut tested = saved.clone();
+        let mut unsure = false;
+        let some_paths = cx.on_some_paths();
         for (cond, body) in &arms {
             self.progress.state = tested.clone();
             let taken = match cond {
                 None => Some(true),
                 Some(cond) => self.program_truth(cond, Decide::State),
             };
+            let reached = if unsure { &some_paths } else { cx };
+            unsure |= taken.is_none();
+            let within = if unsure { &some_paths } else { cx };
             if let Some(cond) = cond.filter(|_| !decided && taken.is_some() && kept.is_none()) {
                 self.record_reads(&cond.lists);
             }
@@ -185,10 +201,10 @@ impl Compiler {
                 continue;
             }
             if let Some(cond) = cond.filter(|_| taken.is_none()) {
-                self.lists(script, &cond.lists, false, edits, cx);
+                self.lists(script, &cond.lists, false, edits, reached);
                 tested = self.progress.state.clone();
             }
-            if !self.lists(script, &body.lists, owned, edits, cx) {
+            if !self.lists(script, &body.lists, owned, edits, within) {
                 exits.push(self.progress.state.clone());
             }
             decided |= taken == Some(true);
@@ -242,7 +258,7 @@ impl Compiler {
                 entry.merge(carried);
             }
             self.progress.state = entry;
-            if self.lists(script, &arm.body.lists, false, edits, cx) {
+            if self.lists(script, &arm.body.lists, false, edits, &cx.on_some_paths()) {
                 continue;
             }
             let end = self.progress.state.clone();
