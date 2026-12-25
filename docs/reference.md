@@ -542,7 +542,7 @@ A unit selected for deferral stays in place when:
 | Aliases | A statement in it uses an alias whose value the build does not know on every path. |
 | Any unit | Adds a precmd hook; or `defer` is unrecognized. If `defer` is unrecognized, no `[defer]` code is deferred. |
 
-The compinit section is cut short before it is kept in place. When what keeps it there is in its first statements, the ones before its `compinit`, those statements stay in place and the section is queued from the first statement after them: `<file>: <reason>; deferred from line <n>`. The shorter section is a unit like any other, and stays in place whole when later code still keeps it there.
+The compinit section is cut short before it is kept in place. When what keeps it there is in its first statements, the ones before its `compinit`, those statements stay in place and the section is queued from the first statement after them: `<file>: <reason>; deferred from line <n>`. The shorter section is a unit like any other, and stays in place whole when later code still keeps it there. It does not begin inside the statements a [dump guard](#completion-dump) is written around, which are compiled as one.
 
 A unit that stays in place is compiled as code `[defer]` never selected: the bundle is the one a config without that entry builds. What a script in `zshrc.completions/` sets counts as set by the `compinit` section, so startup code that uses one of its functions after the `cached_eval` keeps the section in place, and the script is inlined.
 
