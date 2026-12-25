@@ -429,3 +429,57 @@ fn a_file_is_executable_when_this_user_may_run_it_as_zsh_asks() {
     std::os::unix::fs::symlink(&file, &link).unwrap();
     assert!(is_executable(&link));
 }
+
+#[test]
+fn a_directory_is_read_once_for_all_a_compile_asks_of_it_until_something_may_change_it() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().to_path_buf();
+    for name in ["one", "two.zsh", "Three"] {
+        fs::write(dir.join(name), "").unwrap();
+    }
+    let names = |pattern: &str| -> Vec<String> {
+        let found = read_dir_matching(&dir, pattern).unwrap();
+        let mut names: Vec<String> = found
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let ((), trace) = record(|| {
+        assert_eq!(names("one"), ["one"]);
+        assert_eq!(names("three"), Vec::<String>::new());
+        assert_eq!(names("*.zsh"), ["two.zsh"]);
+        assert_eq!(names("*"), ["Three", "one", "two.zsh"]);
+        fs::write(dir.join("late.zsh"), "").unwrap();
+        assert_eq!(names("*.zsh"), ["two.zsh"]);
+        assert_eq!(names("late.zsh"), Vec::<String>::new());
+
+        aside(|| assert_eq!(names("*.zsh"), ["late.zsh", "two.zsh"]));
+        assert_eq!(names("late.zsh"), ["late.zsh"]);
+        fs::write(dir.join("last.zsh"), "").unwrap();
+        assert_eq!(names("last.zsh"), Vec::<String>::new());
+        crate::exec::process::output(
+            &mut std::process::Command::new("true"),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(names("last.zsh"), ["last.zsh"]);
+        fs::remove_file(dir.join("last.zsh")).unwrap();
+        wrote(&dir.join("one"), b"");
+        assert_eq!(names("last.zsh"), Vec::<String>::new());
+        assert!(read_dir_matching(&dir.join("none"), "x").is_err());
+    });
+    assert!(trace.volatile);
+
+    let kept: Vec<(Question, u64)> = record(|| drop(names("one"))).1.seen.into_iter().collect();
+    let again = record(|| {
+        drop(names("one"));
+        drop(names("two.zsh"));
+    });
+    let asked = |question: &Question| again.1.seen.get(question).copied();
+    assert_eq!(asked(&kept[0].0), Some(kept[0].1));
+    assert_eq!(first_changed(&kept), None);
+    fs::remove_file(dir.join("one")).unwrap();
+    assert_eq!(first_changed(&kept), Some(kept[0].0.clone()));
+    assert_eq!(names("one"), Vec::<String>::new());
+}

@@ -56,6 +56,7 @@ pub(crate) fn output(command: &mut Command, timeout: Duration) -> io::Result<Cap
             && stdout.ended
             && stderr.ended
         {
+            observe::disturbed();
             return Ok(Captured {
                 status,
                 stdout: stdout.bytes,

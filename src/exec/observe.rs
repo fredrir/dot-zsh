@@ -20,14 +20,15 @@
 )]
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
@@ -106,6 +107,15 @@ thread_local! {
     static RECORD: RefCell<Option<Record>> = const { RefCell::new(None) };
     // how deep a thread that makes no record is in reads it said are its own
     static APART: Cell<usize> = const { Cell::new(0) };
+    // the names in each directory a record has listed since anything could
+    // last change one: a compile asks for one name of a directory many times
+    static LISTED: RefCell<BTreeMap<PathBuf, Rc<Listing>>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+// a directory's names as the file system lists them, and for finding one
+struct Listing {
+    names: Vec<OsString>,
+    named: BTreeSet<OsString>,
 }
 
 // the records being made, on any thread
@@ -135,7 +145,14 @@ impl Drop for Aside {
             true => with(|record| record.aside = record.aside.saturating_sub(1)),
             false => APART.set(APART.get().saturating_sub(1)),
         }
+        disturbed();
     }
+}
+
+/// What was read of directories may no longer hold: the build wrote, or a
+/// command it started has run.
+pub(crate) fn disturbed() {
+    LISTED.with_borrow_mut(BTreeMap::clear);
 }
 
 fn with(change: impl FnOnce(&mut Record)) {
@@ -156,7 +173,9 @@ fn strayed() {
 pub(crate) fn record<T>(run: impl FnOnce() -> T) -> (T, Trace) {
     let _outer = Outer(RECORD.replace(Some(Record::default())));
     RECORDING.fetch_add(1, Ordering::Relaxed);
+    disturbed();
     let value = run();
+    disturbed();
     let mut trace = RECORD.take().map(|record| record.trace).unwrap_or_default();
     trace.volatile |= STRAYED.swap(false, Ordering::Relaxed);
     (value, trace)
@@ -202,6 +221,7 @@ pub(crate) fn told(question: Question, digest: u64) {
 
 /// `path` now holds `bytes`, written by the build that asked for its content.
 pub(crate) fn wrote(path: &Path, bytes: &[u8]) {
+    disturbed();
     let digest = content_digest(&Ok(bytes));
     with(|record| {
         record
@@ -533,12 +553,59 @@ pub(crate) fn read_dir_named(dir: &Path, prefix: &str) -> io::Result<Entries> {
 /// The entries of `dir` whose names `pattern` matches, in the order the file
 /// system lists them; the others are no part of the answer.
 pub(crate) fn read_dir_matching(dir: &Path, pattern: &str) -> io::Result<Entries> {
-    let (entries, digest) = names_seen(dir, pattern);
+    let (entries, digest) = names_listed(dir, pattern);
     note(
         || Question::Names(dir.to_path_buf(), pattern.to_string()),
         digest,
     );
     entries.map(Vec::into_iter)
+}
+
+// `names_seen` for a record being made: from the listing it has of `dir`,
+// or from one read whole now and kept
+fn names_listed(dir: &Path, pattern: &str) -> (io::Result<Vec<io::Result<Entry>>>, u64) {
+    let recorded =
+        RECORD.with_borrow(|record| record.as_ref().is_some_and(|record| record.aside == 0));
+    let kept = || LISTED.with_borrow(|listed| listed.get(dir).cloned());
+    let Some(listing) = recorded.then(|| kept().or_else(|| listing(dir))).flatten() else {
+        return names_seen(dir, pattern);
+    };
+    let entry = |name: &OsString| Entry {
+        dir: dir.to_path_buf(),
+        name: name.clone(),
+    };
+    let found: Vec<Entry> = match pattern.contains(['*', '?', '[', ']']) {
+        false => listing
+            .named
+            .get(OsStr::new(pattern))
+            .map(entry)
+            .into_iter()
+            .collect(),
+        true => {
+            let pattern = Pattern::new(pattern).ok();
+            let wanted = |name: &&OsString| {
+                let matches = |pattern: &Pattern| pattern.matches(&name.to_string_lossy());
+                pattern.as_ref().is_none_or(matches)
+            };
+            listing.names.iter().filter(wanted).map(entry).collect()
+        }
+    };
+    let digest = found.iter().fold(Digest::new(b'n'), |digest, entry| {
+        digest.bytes(entry.name.as_bytes())
+    });
+    (Ok(found.into_iter().map(Ok).collect()), digest.finish())
+}
+
+// every name in `dir`, kept for the record being made; none when any of it could not be read
+fn listing(dir: &Path) -> Option<Rc<Listing>> {
+    let names = fs::read_dir(dir)
+        .ok()?
+        .map(|entry| entry.map(|entry| entry.file_name()));
+    let names = names.collect::<io::Result<Vec<OsString>>>().ok()?;
+    let named = names.iter().cloned().collect();
+    let listing = Rc::new(Listing { names, named });
+    LISTED.with_borrow_mut(|listed| listed.insert(dir.to_path_buf(), Rc::clone(&listing)));
+    Some(listing)
 }
 
 fn names_seen(dir: &Path, pattern: &str) -> (io::Result<Vec<io::Result<Entry>>>, u64) {
