@@ -5,9 +5,11 @@ use std::process::Command;
 use super::*;
 use crate::exec::observe::Question;
 
-const SAMPLE: [&str; 9] = [
+const SAMPLE: [&str; 11] = [
     "C",
     "en_US.UTF-8",
+    "en_US.utf8",
+    "C.utf8",
     "et_EE.UTF-8",
     "lt_LT.UTF-8",
     "nb_NO.UTF-8",

@@ -76,7 +76,7 @@ pub(crate) enum Piece {
 }
 
 /// The locale the shell matches and sorts under, where the build knows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Locale {
     pub collate: String,
     pub ctype: String,
@@ -89,7 +89,12 @@ struct Asking {
     search: Vec<PathBuf>,
     cache: Cache,
     left: Rc<RefCell<BTreeSet<String>>>,
+    // what each pattern gave when it was first met: a compile reads one
+    // answer however often it meets the pattern
+    answered: Rc<RefCell<Answered>>,
 }
+
+type Answered = BTreeMap<(String, Option<Locale>), Option<Vec<String>>>;
 
 thread_local! {
     static ASKING: RefCell<Option<Asking>> = const { RefCell::new(None) };
@@ -126,6 +131,7 @@ pub(crate) fn asking(zsh: &Path, env: Vars, search: &[PathBuf], cache: &Cache) -
         search: search.to_vec(),
         cache: cache.clone(),
         left: Rc::clone(&left),
+        answered: Rc::default(),
     };
     let before = ASKING.replace(Some(asking));
     Asked { before, left }
@@ -146,6 +152,7 @@ fn unasked() -> Option<Asking> {
         search: environment.path(),
         cache: Cache::default(),
         left: Rc::default(),
+        answered: Rc::default(),
     })
 }
 
@@ -155,7 +162,21 @@ fn unasked() -> Option<Asking> {
 /// answer, or the answer is not the same in every locale the shell may
 /// start in.
 pub(crate) fn generated(parts: &[Vec<Piece>], locale: Option<&Locale>) -> Option<Vec<String>> {
-    let mut asking = ASKING.with_borrow(Clone::clone).or_else(unasked)?;
+    let asking = ASKING.with_borrow(Clone::clone).or_else(unasked)?;
+    let asked = (source(parts), locale.cloned());
+    if let Some(answer) = asking.answered.borrow().get(&asked) {
+        return answer.clone();
+    }
+    let answer = answer(asking.clone(), parts, locale);
+    asking.answered.borrow_mut().insert(asked, answer.clone());
+    answer
+}
+
+fn answer(
+    mut asking: Asking,
+    parts: &[Vec<Piece>],
+    locale: Option<&Locale>,
+) -> Option<Vec<String>> {
     let listed = Listed::of(parts)?;
     let orders = match locale {
         Some(locale) => Orders::One(locale.clone()),

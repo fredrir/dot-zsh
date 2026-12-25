@@ -821,29 +821,48 @@ impl State {
             && self.opaque.names.same(&other.opaque.names)
             && self.perhaps.same(&other.perhaps);
         if !same {
-            let defined = |state: &State, name: &str| {
-                state.functions.contains_key(name) || state.opaque.contains(name)
-            };
-            let names = |state: &State| -> Vec<String> {
-                let read = state.functions.keys();
-                read.chain(state.opaque.iter())
-                    .chain(state.perhaps.iter())
-                    .cloned()
-                    .collect()
-            };
-            for name in names(self).into_iter().chain(names(other)) {
-                let alike = || {
-                    let mine = self.functions.get(&name);
-                    mine.is_some() && mine == other.functions.get(&name)
-                };
-                match defined(self, &name) && defined(other, &name) {
-                    true if alike() => {}
+            for name in self.unlike_functions(other) {
+                match self.is_function(&name) && other.is_function(&name) {
                     true => self.define_opaque(&name),
                     false => self.define_perhaps(&name),
                 }
             }
         }
         self.opaque.any |= other.opaque.any;
+    }
+
+    fn is_function(&self, name: &str) -> bool {
+        self.functions.contains_key(name) || self.opaque.contains(name)
+    }
+
+    // the names the two states do not hold as one function read alike, or
+    // alike as one not read, or alike as one that may be
+    fn unlike_functions(&self, other: &State) -> Vec<String> {
+        let read = |mine: &State, theirs: &State| -> Vec<String> {
+            let unlike = mine
+                .functions
+                .iter()
+                .filter(|(name, function)| theirs.functions.get(*name) != Some(*function));
+            unlike.map(|(name, _)| name.clone()).collect()
+        };
+        let rest = |mine: &State, theirs: &State| -> Vec<String> {
+            let unread = mine
+                .opaque
+                .iter()
+                .filter(|name| !theirs.opaque.contains(name));
+            let may_be = mine
+                .perhaps
+                .iter()
+                .filter(|name| !theirs.perhaps.contains(*name));
+            unread.chain(may_be).cloned().collect()
+        };
+        let mut names = match self.functions.same(&other.functions) {
+            true => Vec::new(),
+            false => [read(self, other), read(other, self)].concat(),
+        };
+        names.extend(rest(self, other));
+        names.extend(rest(other, self));
+        names
     }
 }
 
