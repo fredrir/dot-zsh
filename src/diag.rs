@@ -237,6 +237,8 @@ pub enum Undeferred {
     LoopControl,
     #[error("precmd hook")]
     PrecmdHook,
+    #[error("aliases: {0}")]
+    Aliases(Unexpanded),
     #[error("fpath set with compinit")]
     FpathWithCompinit,
     #[error("$0 reference")]

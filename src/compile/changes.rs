@@ -3,8 +3,8 @@
 use crate::syntax::{Command, Cond, For, ForList, Plain, Redirect, Word};
 
 use super::ledger::{
-    ANY, Key, Namespace, Touch, assigned, expansion_assigned, loop_assigned, option_arguments,
-    options, static_name,
+    ANY, Key, Namespace, Touch, assigned, expansion_assigned, loop_assigned, matching,
+    option_arguments, options, static_name,
 };
 use crate::eval::options::letter_option;
 use crate::syntax::known::Known;
@@ -17,12 +17,18 @@ pub(super) fn table_touches(command: Known, values: &[String], flags: &str) -> V
         .iter()
         .map(String::as_str)
         .filter(|value| !value.starts_with(['-', '+']));
+    let matched = |kind: Namespace, pattern: &str| (Touch::Define, (kind, matching(pattern)));
     match command {
-        Known::Unfunction if flags.contains('m') => vec![define(Namespace::Function, ANY)],
-        Known::Unset if flags.contains('m') => match flags.contains('f') {
-            true => vec![define(Namespace::Function, ANY)],
-            false => vec![define(Namespace::Var, ANY)],
-        },
+        Known::Unfunction if flags.contains('m') => operands
+            .map(|pattern| matched(Namespace::Function, pattern))
+            .collect(),
+        Known::Unset if flags.contains('m') => {
+            let kind = match flags.contains('f') {
+                true => Namespace::Function,
+                false => Namespace::Var,
+            };
+            operands.map(|pattern| matched(kind, pattern)).collect()
+        }
         Known::Unfunction => operands
             .map(|name| define(Namespace::Function, name))
             .collect(),
@@ -51,7 +57,10 @@ pub(super) fn table_touches(command: Known, values: &[String], flags: &str) -> V
                 () if flags.contains(['p', 'r']) => return vec![define(Namespace::Option, ANY)],
                 () => return Vec::new(),
             };
-            operands.map(|name| define(kind, name)).collect()
+            match flags.contains('m') {
+                true => operands.map(|pattern| matched(kind, pattern)).collect(),
+                false => operands.map(|name| define(kind, name)).collect(),
+            }
         }
         Known::Compinit => compinit_touches(),
         _ => Vec::new(),
@@ -314,6 +323,7 @@ pub(super) fn unknown() -> Vec<(Touch, Key)> {
         any(Namespace::Alias),
         (Touch::Define, (Namespace::Bindkey, format!("{ANY} {ANY}"))),
         any(Namespace::Completion),
+        any(Namespace::Exported),
         any(Namespace::Function),
         any(Namespace::Option),
         any(Namespace::Var),
@@ -326,9 +336,97 @@ pub(super) fn unknown() -> Vec<(Touch, Key)> {
 
 pub(super) fn unknown_calls() -> Vec<(Touch, Key)> {
     vec![
+        (Touch::Call, (Namespace::Exported, ANY.to_string())),
         (Touch::Call, (Namespace::Function, ANY.to_string())),
         (Touch::Call, (Namespace::Var, ANY.to_string())),
     ]
+}
+
+// `command -v` and `command -V` ask what a name is
+pub(super) fn asks(values: &[String]) -> bool {
+    values
+        .first()
+        .is_some_and(|flag| flag.starts_with('-') && flag.contains(['v', 'V']))
+}
+
+// builtins that print or test what a name stands for read it
+pub(super) fn named_reads(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
+    let flags: String = values
+        .iter()
+        .filter(|value| value.starts_with(['-', '+']))
+        .flat_map(|value| value.chars().skip(1))
+        .collect();
+    let operands: Vec<&str> = values
+        .iter()
+        .map(String::as_str)
+        .filter(|value| !value.starts_with(['-', '+']))
+        .collect();
+    let read = |name: String| (Touch::Call, (Namespace::Var, name));
+    let listed = |table: &str, names: &[&str]| -> Vec<(Touch, Key)> {
+        match names.is_empty() || flags.contains('m') {
+            true => vec![read(table.to_string())],
+            false => names
+                .iter()
+                .map(|name| read(format!("{table}[{name}]")))
+                .collect(),
+        }
+    };
+    let whole = |names: &[&str]| -> Vec<(Touch, Key)> {
+        match names.is_empty() || flags.contains('m') {
+            true => vec![read(ANY.to_string())],
+            false => names.iter().map(|name| read(static_name(name))).collect(),
+        }
+    };
+    let plain: Vec<&str> = operands
+        .iter()
+        .copied()
+        .filter(|operand| !operand.contains('='))
+        .collect();
+    let numeric = matches!(name, "integer" | "float") || flags.contains(['i', 'E', 'F']);
+    match name {
+        "whence" | "type" | "which" | "where" => named(&listed, &operands),
+        "command" if asks(values) => named(&listed, &operands),
+        "functions" if !flags.contains(['c', 'u', 'U']) => listed("functions", &operands),
+        "alias" => match plain.is_empty() && !operands.is_empty() {
+            true => Vec::new(),
+            false => listed("aliases", &plain),
+        },
+        "zle" if flags.contains('l') => listed("widgets", &operands),
+        "set" if values.is_empty() => whole(&[]),
+        "setopt" | "unsetopt" if values.is_empty() => vec![read("options".to_string())],
+        "set" if operands.is_empty() && flags == "o" => vec![read("options".to_string())],
+        "pwd" => vec![read("PWD".to_string())],
+        "typeset" | "declare" | "local" | "export" | "readonly" | "integer" | "float"
+        | "private" => {
+            let mut out = match () {
+                () if flags.contains('f') && !flags.contains(['u', 'U']) => {
+                    listed("functions", &operands)
+                }
+                () if flags.contains('f') => Vec::new(),
+                () if flags.contains('p') || operands.is_empty() => whole(&plain),
+                () => Vec::new(),
+            };
+            let values = operands
+                .iter()
+                .filter_map(|operand| operand.split_once('='));
+            out.extend(
+                values
+                    .filter(|_| numeric)
+                    .flat_map(|(_, value)| parameter_reads(value, true)),
+            );
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+type Listed<'a> = &'a dyn Fn(&str, &[&str]) -> Vec<(Touch, Key)>;
+
+fn named(listed: Listed, names: &[&str]) -> Vec<(Touch, Key)> {
+    let mut out = listed("functions", names);
+    out.extend(listed("aliases", names));
+    out.push((Touch::Call, (Namespace::Var, "path".to_string())));
+    out
 }
 
 pub(super) fn redirect_touches(redirects: &[Redirect]) -> Vec<(Touch, Key)> {
@@ -377,22 +475,35 @@ pub(super) fn parameter_reads(text: &str, arithmetic: bool) -> Vec<(Touch, Key)>
                 if flags.contains('P') {
                     names.push(ANY.to_string());
                 }
-                inner.trim_start_matches(['#', '+', '=', '~', '^', '!'])
+                inner
             }
             None => rest,
         };
-        let name = &rest[..name_end(rest)];
+        let marked = rest.trim_start_matches(['#', '+', '=', '~', '^', '!']);
+        let asked = if rest[..rest.len() - marked.len()].contains('+') {
+            ASKED
+        } else {
+            ""
+        };
+        let name = &marked[..name_end(marked)];
         if name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) {
-            names.push(name.to_string());
+            let entry = subscript(&marked[name.len()..]).filter(|_| TABLES.contains(&name));
+            names.push(entry.map_or_else(
+                || name.to_string(),
+                |entry| format!("{asked}{name}[{entry}]"),
+            ));
         }
     }
     if arithmetic {
         let mut rest = text;
         while let Some(start) = rest.find(|c: char| c == '_' || c.is_ascii_alphabetic()) {
             let previous = rest[..start].chars().next_back();
+            let expanded = rest[..start]
+                .trim_end_matches(['{', '+', '#', '=', '~', '^', '!'])
+                .ends_with('$');
             let tail = &rest[start..];
             let end = name_end(tail);
-            if !previous.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            if !expanded && !previous.is_some_and(|c| c.is_ascii_alphanumeric()) {
                 names.push(tail[..end].to_string());
             }
             rest = &tail[end..];
@@ -404,6 +515,38 @@ pub(super) fn parameter_reads(text: &str, arithmetic: bool) -> Vec<(Touch, Key)>
         .into_iter()
         .map(|name| (Touch::Call, (Namespace::Var, name)))
         .collect()
+}
+
+// marks a read that only asks whether a table has the entry
+pub(super) const ASKED: &str = "+";
+
+// the tables of the zsh/parameter module, whose entries are other things than variables
+const TABLES: &[&str] = &[
+    "aliases",
+    "dis_aliases",
+    "dis_functions",
+    "dis_galiases",
+    "dis_saliases",
+    "functions",
+    "galiases",
+    "options",
+    "parameters",
+    "saliases",
+    "widgets",
+];
+
+fn subscript(rest: &str) -> Option<&str> {
+    let inner = rest.strip_prefix('[')?;
+    let mut depth = 1usize;
+    for (at, c) in inner.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' if depth == 1 => return Some(&inner[..at]),
+            ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 // zsh reads a value in arithmetic as an expression, which may assign
@@ -634,7 +777,16 @@ fn cond_touches(cond: &Cond) -> Vec<(Touch, Key)> {
             out.extend(cond_touches(right));
             out
         }
-        Cond::Unary(_, operand) => text_touches(operand),
+        Cond::Unary(operator, operand) => {
+            let mut out = text_touches(operand);
+            let name = static_name(operand.text());
+            match operator.text() {
+                "-v" => out.push((Touch::Call, (Namespace::Var, name))),
+                "-o" => out.push((Touch::Call, (Namespace::Var, format!("options[{name}]")))),
+                _ => {}
+            }
+            out
+        }
         Cond::Binary(left, operator, right)
             if ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"].contains(&operator.text()) =>
         {

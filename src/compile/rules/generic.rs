@@ -1,6 +1,6 @@
 use crate::syntax::{Redirect, RedirectKind, Simple, Word};
 
-use crate::compile::ledger::{ANY, Namespace};
+use crate::compile::ledger::{Namespace, may_be};
 use crate::compile::{Compiler, Cx, Mode};
 use crate::diag::{Declined, Diagnostic, Unknowable};
 use crate::eval::expand::{self, Opaque};
@@ -280,12 +280,11 @@ impl Compiler {
         let defined = names
             .chain(self.progress.ledger.collecting())
             .flat_map(|names| names.defined.iter())
-            .chain(self.progress.ledger.events.iter().map(|(_, key)| key));
+            .chain(self.progress.ledger.defined());
         self.progress.state.functions.contains_key(name)
             || self.progress.state.aliases.contains(name)
             || defined.into_iter().any(|(kind, defined)| {
-                matches!(kind, Namespace::Function | Namespace::Alias)
-                    && (defined == name || defined == ANY)
+                matches!(kind, Namespace::Function | Namespace::Alias) && may_be(defined, name)
             })
     }
 

@@ -2,7 +2,6 @@ use std::ops::{Range, RangeInclusive};
 
 use crate::syntax::{ArmEnd, Case, If, List, Logic, Program, Sublist};
 
-use super::statements::last_stage;
 use super::truth::Decide;
 use super::{Compiler, Cx};
 use crate::eval::state::State;
@@ -44,8 +43,12 @@ impl Compiler {
             (Logic::Or, Some(truth)) => Some(!truth),
             _ => None,
         };
-        if truth.is_none() {
-            self.command(script, &sublist.pipe.command, None, edits, cx);
+        let gone = fixed
+            .is_some_and(|lines| runs == Some(false) || chained(script, list, lines).is_some());
+        match truth {
+            Some(_) if gone => {}
+            Some(_) => self.record_test(&sublist.pipe.command),
+            None => drop(self.command(script, &sublist.pipe.command, None, edits, cx)),
         }
         match runs {
             Some(true) => {
@@ -126,12 +129,14 @@ impl Compiler {
 
     fn chain_step(&mut self, script: &Script, node: &Sublist, edits: &mut Edits, cx: &Cx) -> Step {
         if let Some(truth) = self.pipe_truth(node, Decide::State) {
+            self.record_test(&node.pipe.command);
             return Step::Exits(Some(truth));
         }
+        let stage = self.last_stage(&node.pipe);
         if node.coproc {
+            self.record_test(&stage.command);
             return Step::Exits(None);
         }
-        let stage = last_stage(&node.pipe);
         match self.command(script, &stage.command, None, edits, cx) {
             (_, true) => Step::EndsShell,
             (_, false) => Step::Exits(None),
@@ -170,6 +175,9 @@ impl Compiler {
                 None => Some(true),
                 Some(cond) => self.program_truth(cond, Decide::State),
             };
+            if let Some(cond) = cond.filter(|_| !decided && taken.is_some() && kept.is_none()) {
+                self.record_reads(&cond.lists);
+            }
             if decided || taken == Some(false) {
                 if kept.is_none() {
                     self.dead_arm(script, body, owned, edits, cx);
@@ -324,36 +332,36 @@ impl Compiler {
         edits: &mut Edits,
         cx: &Cx,
     ) {
-        let Some((_, rest)) = &list.sublist.next else {
+        let Some(command) = chained(script, list, lines) else {
             return;
         };
         let range = script.byte_range(lines);
-        let text = &script.text[range.clone()];
-        let Some(split) = rest
-            .start
-            .checked_sub(range.start)
-            .filter(|split| *split <= text.len())
-        else {
-            return;
-        };
-        let line = *lines.start() + text[..split].matches('\n').count();
-        let command = List {
-            sublist: (**rest).clone(),
-            background: list.background,
-            disown: list.disown,
-            span: rest.start..list.span.end,
-            line,
-        };
-        if walk::reads_status(&command) {
-            return;
-        }
-        let start = range.start + split;
+        let start = command.span.start;
         if edits.len() == before {
             let commands = std::slice::from_ref(&command);
-            self.text_layer(script, start..range.end, line, commands, edits, cx);
+            self.text_layer(script, start..range.end, command.line, commands, edits, cx);
         }
         edits.replace_bytes(range.start..start, String::new());
     }
+}
+
+// the command a test guards, when the test can be cut from in front of it
+fn chained(script: &Script, list: &List, lines: &RangeInclusive<usize>) -> Option<List> {
+    let (_, rest) = list.sublist.next.as_ref()?;
+    let range = script.byte_range(lines);
+    let text = &script.text[range.clone()];
+    let split = rest
+        .start
+        .checked_sub(range.start)
+        .filter(|split| *split <= text.len())?;
+    let command = List {
+        sublist: (**rest).clone(),
+        background: list.background,
+        disown: list.disown,
+        span: rest.start..list.span.end,
+        line: *lines.start() + text[..split].matches('\n').count(),
+    };
+    (!walk::reads_status(&command)).then_some(command)
 }
 
 struct Kept {

@@ -6,7 +6,7 @@ use crate::syntax::{Command, List, Operation, Part, Word};
 
 use super::Compiler;
 use super::changes::runs_code;
-use super::ledger::{ANY, Key, Namespace, Touch};
+use super::ledger::{Key, Namespace, Touch, wild};
 use crate::diag::{Diagnostic, Unknowable};
 use crate::eval::expand::{Env, Var};
 use crate::syntax::edits::Edits;
@@ -127,7 +127,7 @@ impl Compiler {
             if *touch == Touch::Call {
                 continue;
             }
-            let any = name == ANY;
+            let any = wild(name);
             let state = &mut self.progress.state;
             match kind {
                 Namespace::Var if any => {

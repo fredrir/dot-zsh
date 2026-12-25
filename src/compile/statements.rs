@@ -198,20 +198,35 @@ impl Compiler {
         cx: &Cx,
     ) -> (Option<String>, bool) {
         if list.background {
+            self.record_reads(std::slice::from_ref(&List {
+                background: false,
+                ..list.clone()
+            }));
             let text = lines.and_then(|lines| self.regenerated(script, list, lines, cx));
             return (text, false);
         }
         if list.sublist.next.is_some() || list.sublist.negated {
             return self.chain(script, list, lines, edits, cx);
         }
+        let stage = self.last_stage(&list.sublist.pipe);
         if list.sublist.coproc {
+            self.record_test(&stage.command);
             return (None, false);
         }
         if list.sublist.pipe.next.is_some() {
-            let stage = last_stage(&list.sublist.pipe);
             return self.command(script, &stage.command, None, edits, cx);
         }
         self.command(script, &list.sublist.pipe.command, lines, edits, cx)
+    }
+
+    // zsh runs every stage of a pipeline but the last in a subshell
+    pub(super) fn last_stage<'a>(&mut self, pipe: &'a Pipe) -> &'a Pipe {
+        let mut stage = pipe;
+        while let Some(next) = stage.next.as_deref() {
+            self.record_test(&stage.command);
+            stage = next;
+        }
+        stage
     }
 
     pub(super) fn command(
@@ -234,7 +249,10 @@ impl Compiler {
                 self.function(script, node, lines, edits, cx);
                 (None, false)
             }
-            Command::Subshell(_) => (None, false),
+            Command::Subshell(_) => {
+                self.record_test(cmd);
+                (None, false)
+            }
             Command::Case(node) => {
                 self.forget_node(cmd);
                 self.case(script, node, edits, cx);
@@ -280,13 +298,4 @@ pub(super) fn placeholder(text: String) -> String {
 pub(super) fn omitted(script: &Script, segment: &Segment) -> bool {
     let start = *segment.lines.start();
     start > 1 && script.lines(&(start - 1..=start - 1)).trim() == OMIT
-}
-
-// zsh runs every stage of a pipeline but the last in a subshell
-pub(super) fn last_stage(pipe: &Pipe) -> &Pipe {
-    let mut stage = pipe;
-    while let Some(next) = stage.next.as_deref() {
-        stage = next;
-    }
-    stage
 }

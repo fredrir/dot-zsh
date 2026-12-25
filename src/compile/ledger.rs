@@ -1,5 +1,6 @@
 //! What startup code defines and calls, in execution order, for deferral and for code the build does not follow.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -11,19 +12,23 @@ use crate::syntax::{
 };
 
 use super::changes::{
-    builtin_touches, declare_touches, expression_assigned, for_touches, node_touches,
-    redirect_touches, table_touches, text_touches, unknown,
+    ASKED, asks, builtin_touches, declare_touches, expression_assigned, for_touches, named_reads,
+    node_touches, redirect_touches, table_touches, text_touches, unknown,
 };
 use super::rules::Helper;
 use super::{Compiler, Cx, bindkey};
 use crate::diag::Undeferred;
 use crate::eval::expand::{self, Env, Opaque, Var};
+use crate::eval::options::Opt;
 use crate::eval::state::Function;
+use crate::exec::env;
 use crate::syntax::known::Known;
 use crate::syntax::script;
 use crate::syntax::walk::{self, option_name};
 
 pub(super) const ANY: &str = "*";
+
+const MATCHING: char = '\u{2}';
 
 pub(super) const COMPS: &str = "_comps";
 
@@ -32,6 +37,7 @@ pub(super) enum Namespace {
     Alias,
     Bindkey,
     Completion,
+    Exported,
     Function,
     Option,
     Var,
@@ -45,6 +51,7 @@ impl Namespace {
             Namespace::Alias => "alias",
             Namespace::Bindkey => "bindkey",
             Namespace::Completion => "completion",
+            Namespace::Exported => "exported variable",
             Namespace::Function => "function",
             Namespace::Option => "option",
             Namespace::Var => "var",
@@ -77,6 +84,8 @@ pub(super) enum Touch {
     Define,
     Call,
     Queued(usize),
+    Asked(usize),
+    Undone,
     Ends,
 }
 
@@ -97,7 +106,7 @@ impl Names {
             set.iter()
                 .find(|own| own.0 == *kind && covers(&own.1))
                 .map(|own| {
-                    let (kind, name) = (kind.name(), name.clone());
+                    let (kind, name) = (kind.name(), shown(name));
                     match own.1 == ANY {
                         true => Undeferred::SetAtRuntime { kind, name },
                         false => Undeferred::ChangedLater { kind, name },
@@ -120,6 +129,13 @@ impl Names {
         })
     }
 
+    fn insert(&mut self, touch: Touch, key: Key) {
+        match touch {
+            Touch::Call => self.called.insert(key),
+            _ => self.defined.insert(key),
+        };
+    }
+
     pub(super) fn touches(&self) -> impl Iterator<Item = (Touch, &Key)> {
         let defined = self.defined.iter().map(|key| (Touch::Define, key));
         defined.chain(self.called.iter().map(|key| (Touch::Call, key)))
@@ -128,6 +144,18 @@ impl Names {
     pub(super) fn defines_var(&self, name: &str) -> bool {
         self.defined.contains(&(Namespace::Var, name.to_string()))
     }
+
+    pub(super) fn forget_read(&mut self, name: &str) {
+        self.called.remove(&(Namespace::Var, name.to_string()));
+    }
+}
+
+// whose parameters code reads: the statement's own, a subshell's copy of them, or a called function's
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Here,
+    Forked,
+    Called,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -135,6 +163,7 @@ struct Body {
     names: Names,
     locals: BTreeSet<String>,
     anonymous: Vec<Body>,
+    subshells: Vec<Body>,
     functions: BTreeMap<String, Body>,
     lists: Rc<[List]>,
 }
@@ -144,6 +173,7 @@ pub(super) struct Unit {
     pub head: String,
     pub tail: String,
     pub place: PathBuf,
+    pub window: bool,
     pub names: Names,
     pub after: usize,
 }
@@ -151,16 +181,40 @@ pub(super) struct Unit {
 #[derive(Debug, Default)]
 pub(super) struct Ledger {
     collecting: Option<Names>,
+    collected: usize,
     pub events: Vec<(Touch, Key)>,
     pub units: Vec<Unit>,
     bodies: BTreeMap<String, Body>,
     replaced: Vec<(String, Option<Body>)>,
+    snapshots: BTreeMap<String, OptionMark>,
     pub compinit: Option<usize>,
+    pub spoiled: Option<Undeferred>,
 }
 
 pub(super) struct Mark {
     len: (usize, usize, usize),
     collecting: Option<Names>,
+}
+
+// what a stretch of code recorded, and where it began
+#[derive(Debug)]
+pub(super) struct Recorded {
+    events: Vec<(Touch, Key)>,
+    names: Names,
+}
+
+pub(super) struct Began {
+    events: usize,
+    names: Option<Names>,
+}
+
+// where option changes began that a function's local options or a snapshot may undo
+#[derive(Debug, Clone)]
+pub(super) struct OptionMark {
+    events: usize,
+    units: usize,
+    collected: usize,
+    defined: BTreeSet<Key>,
 }
 
 impl Ledger {
@@ -184,9 +238,89 @@ impl Ledger {
         (self.events.len(), self.units.len(), self.replaced.len())
     }
 
+    pub(super) fn begin(&self) -> Began {
+        Began {
+            events: self.events.len(),
+            names: self.collecting.clone(),
+        }
+    }
+
+    pub(super) fn recorded_since(&self, began: &Began) -> Recorded {
+        let before = began.names.as_ref();
+        let added = |now: &BTreeSet<Key>, before: Option<&BTreeSet<Key>>| {
+            now.iter()
+                .filter(|key| !before.is_some_and(|before| before.contains(*key)))
+                .cloned()
+                .collect()
+        };
+        let names = self.collecting.as_ref().map(|names| Names {
+            defined: added(&names.defined, before.map(|names| &names.defined)),
+            called: added(&names.called, before.map(|names| &names.called)),
+        });
+        Recorded {
+            events: self.events[began.events.min(self.events.len())..].to_vec(),
+            names: names.unwrap_or_default(),
+        }
+    }
+
+    // what ran since `began` is known more closely than it was recorded
+    pub(super) fn record_instead(&mut self, began: Began, recorded: Recorded) {
+        self.events.truncate(began.events);
+        self.events.extend(recorded.events);
+        self.snapshots.retain(|_, mark| mark.events <= began.events);
+        if let (Some(names), Some(before)) = (&mut self.collecting, began.names) {
+            *names = before;
+            names.defined.extend(recorded.names.defined);
+            names.called.extend(recorded.names.called);
+        }
+    }
+
+    pub(super) fn option_mark(&self) -> OptionMark {
+        let defined = self.collecting.iter().flat_map(|names| &names.defined);
+        OptionMark {
+            events: self.events.len(),
+            units: self.units.len(),
+            collected: self.collected,
+            defined: defined
+                .filter(|key| key.0 == Namespace::Option)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    pub(super) fn mark_snapshot(&mut self, name: &str) {
+        self.snapshots.insert(name.to_string(), self.option_mark());
+    }
+
+    pub(super) fn undo_snapshot(&mut self, name: &str) -> bool {
+        match self.snapshots.get(name).cloned() {
+            Some(mark) => self.undo_options(&mark),
+            None => false,
+        }
+    }
+
+    // no unit began since the mark, so none runs with the options changed since
+    pub(super) fn undo_options(&mut self, mark: &OptionMark) -> bool {
+        if mark.units != self.units.len() || mark.collected != self.collected {
+            return false;
+        }
+        for (touch, key) in self.events.iter_mut().skip(mark.events) {
+            if *touch == Touch::Define && key.0 == Namespace::Option {
+                *touch = Touch::Undone;
+            }
+        }
+        if let Some(names) = &mut self.collecting {
+            names
+                .defined
+                .retain(|key| key.0 != Namespace::Option || mark.defined.contains(key));
+        }
+        true
+    }
+
     pub(super) fn truncate(&mut self, (events, units, replaced): (usize, usize, usize)) {
         self.events.truncate(events);
         self.units.truncate(units);
+        self.snapshots.retain(|_, mark| mark.events <= events);
         self.compinit = self.compinit.filter(|unit| *unit < units);
         while self.replaced.len() > replaced {
             let Some((name, body)) = self.replaced.pop() else {
@@ -207,6 +341,12 @@ impl Ledger {
         self.replaced.push((name.to_string(), previous));
     }
 
+    pub(super) fn defined(&self) -> impl Iterator<Item = &Key> {
+        let reads = |touch: &Touch| matches!(touch, Touch::Call | Touch::Asked(_));
+        let events = self.events.iter().filter(move |(touch, _)| !reads(touch));
+        events.map(|(_, key)| key)
+    }
+
     pub(super) fn has_body(&self, name: &str) -> bool {
         self.bodies.contains_key(name)
     }
@@ -215,6 +355,21 @@ impl Ledger {
         let names: Vec<String> = self.bodies.keys().cloned().collect();
         for name in names {
             self.set_body(&name, None);
+        }
+    }
+
+    // a deferred completion setup leaves a compdef that queues in its place, so the name is defined either way
+    fn stands_in(&mut self, key: &Key) -> bool {
+        let stand_in = *key == (Namespace::Function, "compdef".to_string());
+        match self
+            .compinit
+            .filter(|_| stand_in && self.collecting.is_none())
+        {
+            Some(unit) => {
+                self.events.push((Touch::Asked(unit), key.clone()));
+                true
+            }
+            None => false,
         }
     }
 
@@ -229,20 +384,34 @@ impl Ledger {
     fn running(
         &self,
         body: &Body,
+        scope: Scope,
         opaque: &dyn Fn(&str, bool) -> bool,
     ) -> (Vec<(Touch, Key)>, BTreeMap<String, Body>) {
+        let (own, forked) = (scope != Scope::Called, scope == Scope::Forked);
         let mut seen = BTreeSet::new();
         let mut defined: BTreeMap<&str, &Body> = BTreeMap::new();
-        let mut pending = vec![(body, BTreeSet::new())];
+        let mut kept: BTreeSet<&str> = BTreeSet::new();
+        let mut pending = vec![(body, BTreeSet::new(), forked, own)];
         let mut out = Vec::new();
-        while let Some((body, locals)) = pending.pop() {
-            defined.extend(
-                body.functions
-                    .iter()
-                    .map(|(name, body)| (name.as_str(), body)),
-            );
+        while let Some((body, locals, forked, own)) = pending.pop() {
+            for (name, body) in &body.functions {
+                defined.insert(name.as_str(), body);
+                if !forked {
+                    kept.insert(name.as_str());
+                }
+            }
             let inner: BTreeSet<String> = locals.union(&body.locals).cloned().collect();
-            pending.extend(body.anonymous.iter().map(|body| (body, inner.clone())));
+            pending.extend(
+                body.anonymous
+                    .iter()
+                    .map(|body| (body, inner.clone(), forked, false)),
+            );
+            pending.extend(
+                body.subshells
+                    .iter()
+                    .map(|body| (body, inner.clone(), true, own)),
+            );
+            let mut touches = Vec::new();
             for (touch, key) in body.names.touches() {
                 match (touch, key) {
                     (_, (Namespace::Var, var)) if locals.contains(var) => continue,
@@ -250,20 +419,32 @@ impl Ledger {
                         let nested = defined.get(callee.as_str()).copied();
                         let called = nested.or_else(|| self.bodies.get(callee));
                         if nested.is_none() && (callee == ANY || opaque(callee, called.is_some())) {
-                            out.extend(unknown());
-                        } else if let Some(called) = called
-                            && seen.insert((callee, inner.clone()))
-                        {
-                            pending.push((called, inner.clone()));
+                            touches.extend(unknown());
+                        } else if let Some(called) = called {
+                            if seen.insert((callee, inner.clone(), forked)) {
+                                pending.push((called, inner.clone(), forked, false));
+                            }
+                        } else {
+                            touches.extend(started(callee));
                         }
                     }
                     _ => {}
                 }
-                out.push((touch, key.clone()));
+                touches.push((touch, key.clone()));
+            }
+            if !own {
+                for (_, key) in &mut touches {
+                    unscope(key);
+                }
+            }
+            match forked {
+                true => out.extend(reads(touches)),
+                false => out.extend(touches),
             }
         }
         let defined = defined
             .into_iter()
+            .filter(|(name, _)| kept.contains(name))
             .map(|(name, body)| (name.to_string(), body.clone()))
             .collect();
         (out, defined)
@@ -277,9 +458,12 @@ impl Compiler {
         run: impl FnOnce(&mut Self, &Cx) -> R,
     ) -> (R, Names) {
         let outer = self.progress.ledger.collecting.replace(Names::default());
+        self.progress.ledger.spoiled = None;
+        self.progress.ledger.collected += 1;
         let result = run(self, &cx.suspend_deferral());
         let names =
             std::mem::replace(&mut self.progress.ledger.collecting, outer).unwrap_or_default();
+        self.progress.ledger.collected += 1;
         (result, names)
     }
 
@@ -301,10 +485,10 @@ impl Compiler {
                 match self.progress.ledger.bodies.get(name) {
                     _ if name == ANY => (unknown(), BTreeMap::new()),
                     Some(body) if !opaque(name, true) => {
-                        self.progress.ledger.running(body, &opaque)
+                        self.progress.ledger.running(body, Scope::Called, &opaque)
                     }
                     called if opaque(name, called.is_some()) => (unknown(), BTreeMap::new()),
-                    _ => (Vec::new(), BTreeMap::new()),
+                    _ => (started(name), BTreeMap::new()),
                 }
             }
             _ => (Vec::new(), BTreeMap::new()),
@@ -383,21 +567,66 @@ impl Compiler {
             if key.0 == Namespace::Var && self.progress.state.is_local(&key.1) {
                 continue;
             }
+            if key.0 == Namespace::Var && key.1 == "0" && self.zero_is_scoped() {
+                continue;
+            }
+            let asked = touch == Touch::Call && key.0 == Namespace::Var && key.1.starts_with(ASKED);
+            let key = match (touch, key.0) {
+                (Touch::Call, Namespace::Var) => {
+                    read(key.1.trim_start_matches(ASKED), &self.progress.state)
+                }
+                (_, Namespace::Var) => (Namespace::Var, tied(&key.1).unwrap_or(&key.1).to_string()),
+                _ => key,
+            };
+            if asked && self.progress.ledger.stands_in(&key) {
+                continue;
+            }
             if (touch, key.0) == (Touch::Define, Namespace::Function)
                 && self.progress.ledger.bodies.contains_key(&key.1)
             {
                 self.progress.ledger.set_body(&key.1, None);
             }
-            match &mut self.progress.ledger.collecting {
-                Some(names) if touch == Touch::Call => {
-                    names.called.insert(key);
-                }
-                Some(names) => {
-                    names.defined.insert(key);
-                }
-                None => self.progress.ledger.event(touch, key),
+            if (touch, key.0) == (Touch::Define, Namespace::Var) && self.may_export(&key.1) {
+                self.note(touch, (Namespace::Exported, key.1.clone()));
             }
+            self.note(touch, key);
         }
+    }
+
+    fn note(&mut self, touch: Touch, key: Key) {
+        match &mut self.progress.ledger.collecting {
+            Some(names) if touch == Touch::Call => {
+                names.called.insert(key);
+            }
+            Some(names) => {
+                names.defined.insert(key);
+            }
+            None => self.progress.ledger.event(touch, key),
+        }
+    }
+
+    // commands see what the compiled code exported and what a login passes down, as when the build runs one
+    fn may_export(&self, name: &str) -> bool {
+        let state = &self.progress.state;
+        wild(name)
+            || name == "path"
+            || env::login(name)
+            || env::terminal(name)
+            || env::session(name)
+            || !state.exports_known()
+            || state.option(Opt::AllExport) != Some(false)
+            || state.exported().any(|exported| exported == name)
+    }
+
+    pub(super) fn record_export(&mut self, name: &str) {
+        self.touch(Touch::Define, (Namespace::Exported, name.to_string()));
+    }
+
+    // with `function_argzero`, `$0` belongs to the file or function that is running
+    fn zero_is_scoped(&self) -> bool {
+        let state = &self.progress.state;
+        state.option(Opt::FunctionArgZero) == Some(true)
+            && (state.in_function() || state.var("0") != Var::Unknown)
     }
 
     pub(super) fn record_function(&mut self, name: &str, body: &[List]) {
@@ -425,7 +654,27 @@ impl Compiler {
 
     pub(super) fn record_unfollowed(&mut self, lists: &[List]) -> Vec<(Touch, Key)> {
         let body = read_body(lists, self.progress.state.in_function());
-        self.record_body(&body)
+        self.record_body(&body, Scope::Here)
+    }
+
+    // a test the build decides, like code a subshell runs, changes nothing but reads all it names
+    pub(super) fn record_reads(&mut self, lists: &[List]) {
+        let body = read_body(lists, self.progress.state.in_function());
+        let state = &self.progress.state;
+        let opaque = |name: &str, read: bool| state.opaque(name, read);
+        let (reads, _) = self.progress.ledger.running(&body, Scope::Forked, &opaque);
+        self.record(reads);
+    }
+
+    fn record_forked(&mut self, lists: &[List]) {
+        for forked in walk::forked(lists) {
+            self.record_reads(forked);
+        }
+    }
+
+    pub(super) fn record_test(&mut self, command: &Command) {
+        let list = List::of(command.clone());
+        self.record_reads(std::slice::from_ref(&list));
     }
 
     pub(super) fn record_end(&mut self) {
@@ -442,6 +691,7 @@ impl Compiler {
     }
 
     pub(super) fn record_node(&mut self, command: &Command) -> Vec<(Touch, Key)> {
+        self.record_forked(std::slice::from_ref(&List::of(command.clone())));
         let touches = self.resolve_arithmetic_values(node_touches(command));
         self.alias_touches(&touches, false);
         self.record(touches.clone());
@@ -459,15 +709,33 @@ impl Compiler {
         for name in loop_assigned(node) {
             self.record_assign(&name, false);
         }
+        for word in walk::for_words(&node.list).into_iter().flatten() {
+            self.record_substituted(word);
+        }
         let touches = self.resolve_arithmetic_values(for_touches(node));
         self.alias_touches(&touches, false);
         self.record(touches.clone());
         touches
     }
 
+    fn record_substituted(&mut self, word: &Word) {
+        let expansions = word.expansions();
+        let substituted = expansions.substitutions.iter().map(|found| &found.body);
+        for program in substituted.chain(&expansions.processes) {
+            self.record_reads(&program.lists);
+        }
+    }
+
     pub(super) fn record_expansions(&mut self, simple: &Simple) -> Vec<(Touch, Key)> {
+        let state = &self.progress.state;
+        let alone = simple.assigns.len() <= 1;
+        let read = |word: &Word, scalar: bool| alone.then(|| read_by(word, scalar, state))?;
+        let touches = expansion_touches(simple, &read);
+        for (word, _) in expanded(simple) {
+            self.record_substituted(word);
+        }
         let mut out = Vec::new();
-        for (touch, key) in self.resolve_arithmetic_values(expansion_touches(simple)) {
+        for (touch, key) in self.resolve_arithmetic_values(touches) {
             out.extend(self.touch_with(touch, key, false));
         }
         out
@@ -485,14 +753,24 @@ impl Compiler {
             }
             return Vec::new();
         }
+        let aliased = Known::parse(name) == Some(Known::Alias);
         let values: Vec<String> = args
             .iter()
-            .map(|arg| {
-                expand::arg(arg, &self.progress.state).unwrap_or_else(|| arg.text().to_string())
+            .flat_map(|arg| {
+                expand::words(arg, &self.progress.state)
+                    .or_else(|| {
+                        self.alias_named(arg)
+                            .filter(|_| aliased)
+                            .map(|name| vec![name])
+                    })
+                    .unwrap_or_else(|| vec![arg.text().to_string()])
             })
             .collect();
         let code = match Known::parse(name) {
-            Some(command) if command.declares() => return Vec::new(),
+            Some(command) if command.declares() => {
+                self.record(named_reads(name, &values));
+                return Vec::new();
+            }
             Some(Known::Trap) if self.exit_trap(args) => return Vec::new(),
             Some(Known::Trap | Known::Emulate) => {
                 let in_function = self.progress.state.in_function();
@@ -507,7 +785,7 @@ impl Compiler {
             _ => None,
         };
         match code {
-            Some(ShellCode::Read(body)) => self.record_body(&body),
+            Some(ShellCode::Read(body)) => self.record_body(&body, Scope::Called),
             Some(ShellCode::Unknown) => self.record_unknown(),
             None => {
                 let mut out = Vec::new();
@@ -519,10 +797,17 @@ impl Compiler {
         }
     }
 
-    fn record_body(&mut self, body: &Body) -> Vec<(Touch, Key)> {
+    // `alias NAME=VALUE` sets NAME whatever VALUE turns out to be
+    fn alias_named(&self, operand: &Word) -> Option<String> {
+        let (name, _) = operand.split_at_equals()?;
+        let name = expand::arg(&name, &self.progress.state)?;
+        Some(format!("{name}="))
+    }
+
+    fn record_body(&mut self, body: &Body, scope: Scope) -> Vec<(Touch, Key)> {
         let state = &self.progress.state;
         let opaque = |name: &str, read: bool| state.opaque(name, read);
-        let (touches, functions) = self.progress.ledger.running(body, &opaque);
+        let (touches, functions) = self.progress.ledger.running(body, scope, &opaque);
         let touches = self.resolve_arithmetic_values(touches);
         self.alias_touches(&touches, false);
         let defined = self.defined(&functions);
@@ -597,11 +882,32 @@ fn style_reads(lists: &[List], state: &crate::eval::state::State) -> Vec<String>
 }
 
 fn command_touches(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
-    if walk::modifier(name) {
-        return values
-            .split_first()
-            .map(|(name, rest)| command_touches(name, rest))
-            .unwrap_or_default();
+    let mut touches = named_reads(name, values);
+    touches.extend(changes(name, values));
+    touches
+}
+
+// `command` and `exec` start a command or ask about one; the other prefixes run what follows them
+fn prefixed(name: &str, values: &[String]) -> Option<Vec<(Touch, Key)>> {
+    match name {
+        "command" if asks(values) => Some(Vec::new()),
+        "command" | "exec" => {
+            let run = values.iter().find(|value| !value.starts_with('-'));
+            Some(run.map(|name| external(name)).unwrap_or_default())
+        }
+        name if walk::modifier(name) => Some(
+            values
+                .split_first()
+                .map(|(name, rest)| command_touches(name, rest))
+                .unwrap_or_default(),
+        ),
+        _ => None,
+    }
+}
+
+fn changes(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
+    if let Some(touches) = prefixed(name, values) {
+        return touches;
     }
     let flags: String = values
         .iter()
@@ -618,6 +924,10 @@ fn command_touches(name: &str, values: &[String]) -> Vec<(Touch, Key)> {
         Some(Known::Alias) => operands
             .filter_map(|operand| operand.split_once('=').map(|(name, _)| name))
             .map(|alias| define(Namespace::Alias, alias))
+            .collect(),
+        Some(Known::Unalias) if flags.contains('a') => vec![define(Namespace::Alias, ANY)],
+        Some(Known::Unalias) if flags.contains('m') => operands
+            .map(|pattern| (Touch::Define, (Namespace::Alias, matching(pattern))))
             .collect(),
         Some(Known::Unalias) => operands
             .map(|alias| define(Namespace::Alias, alias))
@@ -869,13 +1179,39 @@ pub(super) fn expansion_assigned(word: &Word) -> Vec<String> {
 }
 
 fn covers(kind: Namespace, own: &str, name: &str) -> bool {
-    own == name
-        || own == ANY
-        || name == ANY
+    may_be(own, name)
+        || may_be(name, own)
         || (kind == Namespace::Bindkey && bindkey::covers(own, name))
 }
 
-pub(super) fn expansion_touches(simple: &Simple) -> Vec<(Touch, Key)> {
+pub(super) fn may_be(own: &str, name: &str) -> bool {
+    let matches = |pattern: &str| {
+        name.starts_with(MATCHING)
+            || glob::Pattern::new(pattern).is_ok_and(|pattern| pattern.matches(name))
+    };
+    own == name || own == ANY || own.strip_prefix(MATCHING).is_some_and(matches)
+}
+
+// the names an `unset -m` or `unfunction -m` pattern covers
+pub(super) fn matching(pattern: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-.:*?".contains(c);
+    match !pattern.is_empty() && pattern.chars().all(plain) {
+        true => format!("{MATCHING}{pattern}"),
+        false => ANY.to_string(),
+    }
+}
+
+pub(super) fn wild(name: &str) -> bool {
+    name == ANY || name.starts_with(MATCHING)
+}
+
+fn shown(name: &str) -> String {
+    name.trim_start_matches(MATCHING).to_string()
+}
+
+type Read<'a> = &'a dyn Fn(&Word, bool) -> Option<BTreeSet<String>>;
+
+pub(super) fn expansion_touches(simple: &Simple, read: Read) -> Vec<(Touch, Key)> {
     let mut touches: Vec<(Touch, Key)> = substitution_reads(simple)
         .into_iter()
         .map(|key| (Touch::Call, key))
@@ -883,26 +1219,68 @@ pub(super) fn expansion_touches(simple: &Simple) -> Vec<(Touch, Key)> {
     if walk::mentions(simple, COMPS) {
         touches.push((Touch::Call, (Namespace::Var, COMPS.to_string())));
     }
-    for word in expanded(simple) {
-        touches.extend(text_touches(word));
+    for (word, scalar) in expanded(simple) {
+        let read = read(word, scalar);
+        let unread = |(touch, key): &(Touch, Key)| {
+            (*touch, key.0) == (Touch::Call, Namespace::Var)
+                && key.1 != ANY
+                && read.as_ref().is_some_and(|read| !read.contains(&key.1))
+        };
+        touches.extend(
+            text_touches(word)
+                .into_iter()
+                .filter(|touch| !unread(touch)),
+        );
     }
     touches.extend(redirect_touches(&simple.redirects));
     touches
 }
 
-fn expanded(simple: &Simple) -> impl Iterator<Item = &Word> {
+fn expanded(simple: &Simple) -> impl Iterator<Item = (&Word, bool)> {
     let assigns = simple.assigns.iter().flat_map(|assign| {
-        let values = match &assign.value {
-            Value::Scalar(value) => std::slice::from_ref(value),
-            Value::Array(values) => values.as_slice(),
+        let (values, scalar) = match &assign.value {
+            Value::Scalar(value) => (std::slice::from_ref(value), true),
+            Value::Array(values) => (values.as_slice(), false),
         };
-        std::iter::once(&assign.name).chain(values)
+        let values = values.iter().map(move |value| (value, scalar));
+        std::iter::once((&assign.name, false)).chain(values)
     });
     let redirected = simple.redirects.iter().flat_map(|redirect| {
         let body = redirect.heredoc.as_ref().map(|heredoc| &heredoc.body);
         std::iter::once(&redirect.target).chain(body)
     });
-    simple.words.iter().chain(assigns).chain(redirected)
+    let plain = simple.words.iter().chain(redirected);
+    plain.map(|word| (word, false)).chain(assigns)
+}
+
+// records which parameters an expansion asked for
+struct Reading<'a> {
+    env: &'a dyn Env,
+    read: RefCell<BTreeSet<String>>,
+}
+
+impl Env for Reading<'_> {
+    fn var(&self, name: &str) -> Var {
+        self.read.borrow_mut().insert(name.to_string());
+        self.env.var(name)
+    }
+
+    fn option(&self, option: Opt) -> Option<bool> {
+        self.env.option(option)
+    }
+}
+
+// a word the build can work out depends on no parameter but the ones it asked for
+fn read_by(word: &Word, scalar: bool, env: &dyn Env) -> Option<BTreeSet<String>> {
+    let reading = Reading {
+        env,
+        read: RefCell::default(),
+    };
+    match scalar {
+        true => expand::assigned(word, &reading).map(drop)?,
+        false => expand::words(word, &reading).map(drop)?,
+    }
+    Some(reading.read.into_inner())
 }
 
 enum ShellCode {
@@ -987,7 +1365,7 @@ fn file_body(path: &Path, in_function: bool, open: &mut Vec<PathBuf>) -> Option<
 
 fn substitution_reads(simple: &Simple) -> Vec<Key> {
     let mut out = Vec::new();
-    let substitutions = expanded(simple).flat_map(|word| &word.expansions().substitutions);
+    let substitutions = expanded(simple).flat_map(|(word, _)| &word.expansions().substitutions);
     for substitution in substitutions {
         for (_, command) in walk::commands(&substitution.body.lists) {
             let Command::Simple(command) = command else {
@@ -1009,6 +1387,22 @@ fn substitution_reads(simple: &Simple) -> Vec<Key> {
         }
     }
     out
+}
+
+// an entry named by a function's own parameters is any entry to the statement that calls it
+fn unscope((kind, name): &mut Key) {
+    let entry = name.split_once('[').filter(|_| *kind == Namespace::Var);
+    if let Some((base, _)) = entry.filter(|(_, entry)| entry.contains('$')) {
+        *name = format!("{base}[{ANY}]");
+    }
+}
+
+// what code in a subshell reads; what it sets stays there, and what it may set it may read
+fn reads(touches: Vec<(Touch, Key)>) -> impl Iterator<Item = (Touch, Key)> {
+    touches
+        .into_iter()
+        .filter(|(touch, (_, name))| *touch == Touch::Call || wild(name))
+        .map(|(_, key)| (Touch::Call, key))
 }
 
 pub(super) fn static_name(name: &str) -> String {
@@ -1043,9 +1437,199 @@ fn assigned_in(name: &str, env: &dyn Env) -> Key {
         },
         "aliases" | "galiases" | "saliases" => entry(Namespace::Alias),
         COMPS => entry(Namespace::Completion),
-        "PATH" => (Namespace::Var, "path".to_string()),
-        "FPATH" => (Namespace::Var, "fpath".to_string()),
-        base => (Namespace::Var, base.to_string()),
+        base => (Namespace::Var, tied(base).unwrap_or(base).to_string()),
+    }
+}
+
+// reading one of zsh's tables reads what it lists
+fn read(name: &str, env: &dyn Env) -> Key {
+    let (base, subscript) = match name.split_once('[') {
+        Some((base, rest)) => (base, Some(rest.strip_suffix(']').unwrap_or(rest))),
+        None => (name, None),
+    };
+    let entry = |kind| {
+        let entry = subscript.and_then(|subscript| expand::scalar(&script::word(subscript), env));
+        (
+            kind,
+            entry.map_or_else(|| ANY.to_string(), |entry| static_name(&entry)),
+        )
+    };
+    match base {
+        "functions" | "dis_functions" | "functions_source" | "dis_functions_source" => {
+            entry(Namespace::Function)
+        }
+        "aliases" | "galiases" | "saliases" | "dis_aliases" | "dis_galiases" | "dis_saliases" => {
+            entry(Namespace::Alias)
+        }
+        "widgets" => entry(Namespace::Widget),
+        "parameters" => entry(Namespace::Var),
+        "options" => match entry(Namespace::Option) {
+            (kind, name) if name == ANY => (kind, name),
+            (kind, name) => (kind, option_name(&name)),
+        },
+        "keymaps" => (Namespace::Bindkey, format!("{ANY} {ANY}")),
+        "commands" => (Namespace::Var, "path".to_string()),
+        base => (Namespace::Var, tied(base).unwrap_or(base).to_string()),
+    }
+}
+
+// a command zsh has to start is looked up on the path and handed the exported variables
+fn started(name: &str) -> Vec<(Touch, Key)> {
+    if BUILTINS.contains(&name) {
+        return Vec::new();
+    }
+    external(name)
+}
+
+fn external(name: &str) -> Vec<(Touch, Key)> {
+    if FILE_UTILITIES.contains(&name) {
+        return Vec::new();
+    }
+    vec![
+        (Touch::Call, (Namespace::Var, "path".to_string())),
+        (Touch::Call, (Namespace::Exported, ANY.to_string())),
+    ]
+}
+
+// what these do to files is the same wherever they are found and whatever is exported
+const FILE_UTILITIES: &[&str] = &[
+    "cat", "chmod", "cp", "ln", "mkdir", "mv", "rm", "rmdir", "tee", "touch",
+];
+
+const BUILTINS: &[&str] = &[
+    "-",
+    ".",
+    ":",
+    "[",
+    "alias",
+    "autoload",
+    "bg",
+    "bindkey",
+    "break",
+    "builtin",
+    "bye",
+    "cd",
+    "chdir",
+    "command",
+    "compadd",
+    "comparguments",
+    "compcall",
+    "compctl",
+    "compdef",
+    "compdescribe",
+    "compfiles",
+    "compgroups",
+    "compquote",
+    "compset",
+    "comptags",
+    "comptry",
+    "compvalues",
+    "continue",
+    "declare",
+    "dirs",
+    "disable",
+    "disown",
+    "echo",
+    "echotc",
+    "echoti",
+    "emulate",
+    "enable",
+    "eval",
+    "exec",
+    "exit",
+    "export",
+    "false",
+    "fc",
+    "fg",
+    "float",
+    "functions",
+    "getln",
+    "getopts",
+    "hash",
+    "history",
+    "integer",
+    "jobs",
+    "kill",
+    "let",
+    "limit",
+    "local",
+    "log",
+    "logout",
+    "noglob",
+    "nocorrect",
+    "popd",
+    "print",
+    "printf",
+    "private",
+    "pushd",
+    "pushln",
+    "pwd",
+    "r",
+    "read",
+    "readonly",
+    "rehash",
+    "return",
+    "sched",
+    "set",
+    "setopt",
+    "shift",
+    "source",
+    "stat",
+    "strftime",
+    "suspend",
+    "syserror",
+    "sysopen",
+    "sysread",
+    "sysseek",
+    "syswrite",
+    "test",
+    "times",
+    "trap",
+    "true",
+    "ttyctl",
+    "type",
+    "typeset",
+    "ulimit",
+    "umask",
+    "unalias",
+    "unfunction",
+    "unhash",
+    "unlimit",
+    "unset",
+    "unsetopt",
+    "vared",
+    "wait",
+    "whence",
+    "where",
+    "which",
+    "zcompile",
+    "zcurses",
+    "zformat",
+    "zftp",
+    "zgetattr",
+    "zle",
+    "zlistattr",
+    "zmodload",
+    "zparseopts",
+    "zprof",
+    "zpty",
+    "zregexparse",
+    "zselect",
+    "zsetattr",
+    "zsocket",
+    "zstat",
+    "zstyle",
+    "zsystem",
+    "ztcp",
+    "ztie",
+    "zuntie",
+];
+
+fn tied(name: &str) -> Option<&'static str> {
+    match name {
+        "PATH" => Some("path"),
+        "FPATH" => Some("fpath"),
+        _ => None,
     }
 }
 
@@ -1072,6 +1656,16 @@ fn read_body(lists: &[List], in_function: bool) -> Body {
     read_body_in(lists, in_function, &mut Vec::new())
 }
 
+fn declared_locals(commands: &[Vec<String>], in_function: bool) -> BTreeSet<String> {
+    commands
+        .iter()
+        .filter(|words| in_function && declares_local(words))
+        .flat_map(|words| words.iter().skip(1))
+        .filter(|word| !word.starts_with(['-', '+']))
+        .map(|word| word.split(['=', '[']).next().unwrap_or(word).to_string())
+        .collect()
+}
+
 fn read_body_in(lists: &[List], in_function: bool, open: &mut Vec<PathBuf>) -> Body {
     let commands = walk::commands(lists);
     let simples: Vec<&Simple> = commands
@@ -1085,21 +1679,21 @@ fn read_body_in(lists: &[List], in_function: bool, open: &mut Vec<PathBuf>) -> B
         .iter()
         .map(|simple| walk::invoked(&walk::words(simple)).to_vec())
         .collect();
-    let locals: BTreeSet<String> = words
-        .iter()
-        .filter(|words| in_function && declares_local(words))
-        .flat_map(|words| words.iter().skip(1))
-        .filter(|word| !word.starts_with(['-', '+']))
-        .map(|word| word.split(['=', '[']).next().unwrap_or(word).to_string())
-        .collect();
-    let mut locals = locals;
+    let mut locals = declared_locals(&words, in_function);
     let local_options = in_function && walk::sets_local_options(lists);
     let mut names = Names::default();
     let mut anonymous = Vec::new();
     let mut functions = BTreeMap::new();
     let mut touches: Vec<(Touch, Key)> = Vec::new();
+    let mut subshells: Vec<Body> = walk::forked(lists)
+        .into_iter()
+        .map(|forked| read_body_in(forked, in_function, open))
+        .collect();
     for (_, command) in &commands {
         match command {
+            Command::Subshell(body) => {
+                subshells.push(read_body_in(&body.lists, in_function, open));
+            }
             Command::Function(node) if node.is_anonymous() => {
                 anonymous.push(read_body_in(&node.body.lists, true, open));
             }
@@ -1127,7 +1721,7 @@ fn read_body_in(lists: &[List], in_function: bool, open: &mut Vec<PathBuf>) -> B
                 .flatten()
                 .map(|assign| (Touch::Define, assigned(assign.name.text()))),
         );
-        touches.extend(expansion_touches(simple));
+        touches.extend(expansion_touches(simple, &|_, _| None));
         let code = match (values.first(), invoked.get(1..)) {
             (Some(name), Some(args)) => code_run_in_shell(name, args, &Opaque, in_function, open),
             _ => None,
@@ -1143,6 +1737,7 @@ fn read_body_in(lists: &[List], in_function: bool, open: &mut Vec<PathBuf>) -> B
                 locals.extend(child.locals);
                 functions.extend(child.functions);
                 anonymous.extend(child.anonymous);
+                subshells.extend(child.subshells);
             }
             Some(ShellCode::Unknown) => touches.extend(unknown()),
             None => {
@@ -1156,18 +1751,14 @@ fn read_body_in(lists: &[List], in_function: bool, open: &mut Vec<PathBuf>) -> B
         match (touch, key) {
             (_, (Namespace::Var, name)) if locals.contains(&name) => {}
             (_, (Namespace::Option, _)) if local_options => {}
-            (Touch::Call, key) => {
-                names.called.insert(key);
-            }
-            (_, key) => {
-                names.defined.insert(key);
-            }
+            (touch, key) => names.insert(touch, key),
         }
     }
     Body {
         names,
         locals,
         anonymous,
+        subshells,
         functions,
         lists: Rc::default(),
     }

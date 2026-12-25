@@ -3,6 +3,7 @@ use std::ops::RangeInclusive;
 use crate::syntax::{For, List, Simple, Word};
 
 use super::effects::unknown_parameters;
+use super::ledger::Recorded;
 use super::{Compiler, Cx, rules};
 use crate::eval::expand::{self, Var};
 use crate::eval::state::State;
@@ -59,6 +60,7 @@ impl Compiler {
             }
         };
         let effects = self.progress.effects();
+        let began = self.progress.ledger.begin();
         let body = if never { body.in_dead_code() } else { body };
         self.without_loop_control(|this| {
             this.lists(script, &node.body.lists, lines.is_some(), edits, &body)
@@ -67,7 +69,12 @@ impl Compiler {
             self.progress.undo_effects(effects);
         }
         match end {
-            Some(end) => self.progress.state = end,
+            Some((end, passes)) => {
+                self.progress.state = end;
+                if !never {
+                    self.progress.ledger.record_instead(began, passes);
+                }
+            }
             None => {
                 self.progress.state.merge(&saved);
                 self.forget_vars(node);
@@ -82,13 +89,14 @@ impl Compiler {
         node: &For,
         values: &[String],
         cx: &Cx,
-    ) -> State {
+    ) -> (State, Recorded) {
         let start = self.progress.state.clone();
         let mut head: Option<State> = None;
         let mut ends: Vec<State> = Vec::new();
         let mut reached = true;
         let reported = self.progress.diagnostics.unknown_after();
         let mark = self.progress.mark();
+        let began = self.progress.ledger.begin();
         for chunk in values.chunks(node.vars.len().max(1)) {
             for (index, var) in node.vars.iter().enumerate() {
                 let value = chunk.get(index).cloned().unwrap_or_default();
@@ -125,12 +133,13 @@ impl Compiler {
         });
         let end = end.unwrap_or_else(|| self.progress.state.clone());
         let lost = self.progress.diagnostics.unknown_after_since(reported);
+        let passes = self.progress.ledger.recorded_since(&began);
         self.progress.rewind(mark);
         for diagnostic in lost {
             self.progress.diagnostics.warn(diagnostic);
         }
         self.progress.state = head.unwrap_or(start);
-        end
+        (end, passes)
     }
 
     pub(super) fn without_loop_control<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {

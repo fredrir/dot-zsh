@@ -6,7 +6,7 @@ use super::constants::Constants;
 use super::defer::Queued;
 use super::ledger::{self, Ledger};
 use super::regenerate::Generated;
-use crate::diag::{self, Declined, Diagnostics, Redefinition, Unexpanded};
+use crate::diag::{self, Declined, Diagnostics, Redefinition, Undeferred, Unexpanded};
 use crate::eval::alias;
 use crate::eval::state::State;
 use crate::syntax::Word;
@@ -197,4 +197,12 @@ pub(super) struct Sticky {
     pub exit_traps: Vec<Vec<String>>,
     pub alias_seen: alias::Seen,
     pub regenerated: BTreeMap<PathBuf, String>,
+    pub in_place: BTreeMap<(PathBuf, bool), Kept>,
+    pub recompile: bool,
+}
+
+// a unit an earlier pass over the target found it could not defer
+pub(super) struct Kept {
+    pub reason: Undeferred,
+    pub settled: bool,
 }

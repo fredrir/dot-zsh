@@ -29,24 +29,33 @@ impl Compiler {
             aliases: state.alias_table.option,
         };
         state.set_snapshot(name, snapshot);
+        self.progress.ledger.mark_snapshot(name);
     }
 
     pub(super) fn restored(&mut self, args: &[Word], wanted: impl Fn(Held) -> bool) -> bool {
         let state = &self.progress.state;
-        let snapshots: Option<Vec<Snapshot>> = args
+        let snapshots: Option<Vec<(String, Snapshot)>> = args
             .iter()
             .map(|arg| {
                 let name = referenced(arg)?;
-                state
+                let snapshot = state
                     .snapshot(&name)
                     .filter(|snapshot| wanted(snapshot.held))
-                    .cloned()
+                    .cloned()?;
+                Some((name, snapshot))
             })
             .collect();
         let Some(snapshots) = snapshots.filter(|snapshots| !snapshots.is_empty()) else {
             return false;
         };
-        for snapshot in snapshots {
+        let whole = match snapshots.as_slice() {
+            [(name, snapshot)] => {
+                let (Held::RestoringCode(table) | Held::OptionNames(table)) = snapshot.held;
+                (table == TableRead::AllStates).then(|| name.clone())
+            }
+            _ => None,
+        };
+        for (_, snapshot) in snapshots {
             let (Held::RestoringCode(table) | Held::OptionNames(table)) = snapshot.held;
             let state = &mut self.progress.state;
             state.options.restore(&snapshot.options, table);
@@ -59,7 +68,9 @@ impl Compiler {
                 (TableRead::OnNames | TableRead::OffNames, Some(_)) => *option,
             };
         }
-        self.touch(Touch::Define, (Namespace::Option, ANY.to_string()));
+        if !whole.is_some_and(|name| self.progress.ledger.undo_snapshot(&name)) {
+            self.touch(Touch::Define, (Namespace::Option, ANY.to_string()));
+        }
         true
     }
 }

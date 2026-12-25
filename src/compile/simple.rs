@@ -456,12 +456,13 @@ impl Compiler {
             }
             return;
         }
+        let global = flags.contains('g') || command == Known::Export;
+        let local = command == Known::Local || (self.progress.state.in_function() && !global);
         if flags.contains('m') {
+            self.record_assign(ANY, local);
             self.progress.state.forget_vars();
             return;
         }
-        let global = flags.contains('g') || command == Known::Export;
-        let local = command == Known::Local || (self.progress.state.in_function() && !global);
         let array = flags.contains('a') || flags.contains('A');
         let attribute = attribute(command, args);
         let exported = match command {
@@ -485,6 +486,7 @@ impl Compiler {
         };
         for operand in operands {
             let Some(Declared { name, value }) = self.declared_operand(operand) else {
+                self.record_assign(ANY, local);
                 self.progress.state.forget_vars();
                 continue;
             };
@@ -508,15 +510,19 @@ impl Compiler {
                 }
                 None if flags.contains('p') => {}
                 None if self.progress.state.var(name) == Var::Unset => {
+                    self.record_assign(name, local);
                     self.progress.state.set(name, empty.clone());
                 }
-                None => {}
+                None => self.record_assign(name, local),
             }
             if let Some(attribute) = attribute {
                 self.progress.state.mark(name, attribute);
             }
             if let Some(exported) = exported {
                 self.progress.state.export(name, exported);
+                if !local {
+                    self.record_export(name);
+                }
             }
         }
     }

@@ -6,11 +6,11 @@ use std::ops::Range;
 
 use crate::syntax::{Command, List, Operation, Param, Part, Simple, Word};
 
-use super::ledger::{ANY, Key, Namespace, Touch};
+use super::ledger::{ANY, Key, Namespace, Touch, wild};
 use super::rules::Helper;
 use super::text::EVAL_FRAMES;
 use super::{Compiler, Cx, Origin, RAISE, STOPPED};
-use crate::diag::{Diagnostic, Unexpanded, Unknowable};
+use crate::diag::{Diagnostic, Undeferred, Unexpanded, Unknowable};
 use crate::eval::alias::{self, Kind, Left};
 use crate::eval::expand::{self, Env, Var};
 use crate::exec::probe::{self, Expansion};
@@ -317,7 +317,7 @@ impl Compiler {
             let table = &mut self.progress.state.alias_table;
             match *kind {
                 Namespace::Alias if applied => {}
-                Namespace::Alias if name == ANY => table.forget_all(),
+                Namespace::Alias if wild(name) => table.forget_all(),
                 Namespace::Alias => table.forget(name),
                 Namespace::Option if name == ANY || name == "aliases" => table.option = None,
                 Namespace::Var if TABLES.contains(&name.as_str()) => table.forget_all(),
@@ -381,10 +381,18 @@ impl Compiler {
             Ok(found) => edits
                 .aliases
                 .extend(found.iter().map(|edit| edit.shifted(range.start))),
-            Err(left) if event && !replaced && runtime_parse_fits(text, &left, cx) => {
+            Err(left)
+                if event
+                    && !replaced
+                    && !cx.scope.deferral_suspended
+                    && runtime_parse_fits(text, &left, cx) =>
+            {
                 self.runtime_parse(text, range, edits);
             }
             Err(left) => {
+                if event && !replaced && runtime_parse_fits(text, &left, cx) {
+                    self.progress.ledger.spoiled = Some(Undeferred::Aliases(left.reason));
+                }
                 let line = script.text[..range.start].matches('\n').count() + 1;
                 self.alias_left(cx, line, text, &left);
             }
@@ -543,7 +551,7 @@ impl Compiler {
 }
 
 fn runtime_parse_fits(text: &str, left: &Left, cx: &Cx) -> bool {
-    if !left.reason.varies() || cx.scope.deferral_suspended || cx.scope.loops > 0 {
+    if !left.reason.varies() || cx.scope.loops > 0 {
         return false;
     }
     let (Ok(program), Some(_)) = (script::parse(text), lexer::words(text)) else {
