@@ -1593,6 +1593,66 @@ fn a_unit_before_a_deferred_compinit_does_not_meet_the_compdef_that_queues() {
 }
 
 #[test]
+fn code_queued_before_a_compinit_that_binds_a_completion_keeps_the_compinit_in_place() {
+    let root = fixture();
+    let rc = root.path().join("zsh/rc.zsh");
+    let text = fs::read_to_string(&rc).unwrap().replace(
+        "source \"$ZSH/oh-my-zsh.sh\"\n",
+        "defer 'compdef _files early-cmd'\nsource \"$ZSH/oh-my-zsh.sh\"\n",
+    );
+    fs::write(&rc, text).unwrap();
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    let note = "omz/oh-my-zsh.sh: function compdef changed later; not deferred\n";
+    assert!(built.stderr.contains(note), "{built:?}");
+    let check = "print -r -- comp=${_comps[early-cmd]-unset}";
+    let sources = typed(root.path(), &[("NO_BUNDLE", "1")], check);
+    assert_eq!(sources.as_deref(), Some("comp=_files\n"));
+    assert_eq!(typed(root.path(), &[], check), sources);
+}
+
+#[test]
+fn a_compdef_that_queues_met_from_the_queue_goes_behind_the_compinit_and_ends() {
+    let root = fixture();
+    early(root.path(), "early_bind\n");
+    let rc = root.path().join("zsh/rc.zsh");
+    let text = fs::read_to_string(&rc).unwrap().replace(
+        "source \"$CONF/early.zsh\"\n",
+        "early_bind() { : }\n_swap() {\n  early_bind() { compdef -e 'mark bound' early-cmd }\n  precmd_functions=(${precmd_functions:#_swap})\n}\nprecmd_functions+=(_swap)\nsource \"$CONF/early.zsh\"\n",
+    );
+    fs::write(&rc, text).unwrap();
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(built.stdout.contains("5 deferred"), "{built:?}");
+    let check = "print -r -- comp=${_comps[early-cmd]-unset} left=${#_defer_queue}";
+    let bundle = typed(root.path(), &[], check);
+    assert_eq!(bundle.as_deref(), Some("comp=mark bound left=0\n"));
+}
+
+#[test]
+fn an_entry_that_returns_or_fails_leaves_the_queue_like_any_other() {
+    let root = fixture();
+    append(&root.path().join("zsh/late.zsh"), "false\n");
+    append(
+        &root.path().join("zsh/after.zsh"),
+        "defer 'return 3'\ndefer 'mark returned'\nsetopt err_return\n",
+    );
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(built.stdout.contains("4 deferred"), "{built:?}");
+    let check = "print -r -- ${${(f)\"$(<$HOME/order.log)\"}[-2,-1]} left=${#_defer_queue}";
+    for extra in [&[][..], &[("NO_BUNDLE", "1")][..]] {
+        let _ = fs::remove_file(root.path().join("order.log"));
+        let ran = typed(root.path(), extra, check);
+        assert_eq!(
+            ran.as_deref(),
+            Some("queued returned left=0\n"),
+            "{extra:?}"
+        );
+    }
+}
+
+#[test]
 fn a_unit_that_adds_to_fpath_before_compinit_runs_is_seen_by_it() {
     let mut missed = Vec::new();
     for compinit in ["compinit = true", "compinit = false"] {

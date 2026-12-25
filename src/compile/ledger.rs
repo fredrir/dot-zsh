@@ -35,6 +35,7 @@ const MATCHING: char = '\u{2}';
 const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 pub(super) const COMPS: &str = "_comps";
+pub(super) const COMPDEF: &str = "compdef";
 // a statement that names the table compinit fills, whatever it does with it
 const NAMED: &str = "_comps[]";
 
@@ -52,7 +53,7 @@ pub(super) enum Namespace {
 }
 
 impl Namespace {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Namespace::Alias => "alias",
             Namespace::Bindkey => "bindkey",
@@ -203,6 +204,8 @@ pub(super) struct Unit {
     pub names: Names,
     pub after: usize,
     pub parts: Vec<(usize, Names)>,
+    pub compinit: bool,
+    pub compdefs: bool,
 }
 
 #[derive(Debug, Default)]
@@ -405,9 +408,17 @@ impl Ledger {
         }
     }
 
+    // where a deferred compinit stood, the bundle reads `fpath` for it and defines a `compdef`
+    // that queues: code queued before that place would meet both where the sources have neither
+    pub(super) fn stand_in(&mut self) {
+        let read = (Touch::Call, (Namespace::Var, "fpath".to_string()));
+        let stub = (Touch::Define, (Namespace::Function, COMPDEF.to_string()));
+        self.events.extend([read, stub]);
+    }
+
     // a deferred completion setup leaves a compdef that queues in its place, so the name is defined either way
     fn stands_in(&mut self, key: &Key) -> bool {
-        let stand_in = *key == (Namespace::Function, "compdef".to_string());
+        let stand_in = *key == (Namespace::Function, COMPDEF.to_string());
         match self
             .compinit
             .filter(|_| stand_in && self.collecting.is_none())

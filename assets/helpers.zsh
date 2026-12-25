@@ -107,9 +107,9 @@ _defer_next() {
   local -i _defer_at=2
   if [[ -o monitor ]]; then
     unsetopt monitor
-    { eval "$_defer_queue[1]"; } always { setopt monitor; }
+    { () { eval "$_defer_queue[1]" } || : } always { setopt monitor }
   else
-    eval "$_defer_queue[1]"
+    () { eval "$_defer_queue[1]" } || :
   fi
   shift _defer_queue
 }

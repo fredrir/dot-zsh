@@ -11,7 +11,7 @@ use crate::syntax::{Command, List, Word};
 use glob::Pattern;
 
 use super::barrier::Cover;
-use super::ledger::{self, ANY, COMPS, Names, Namespace, Touch, Unit};
+use super::ledger::{self, ANY, COMPDEF, COMPS, Key, Names, Namespace, Touch, Unit};
 use super::rollback::{Kept, Trim};
 use super::rules::{BUNDLED_DEFER, Helper, bundled_queue};
 use super::{Compiler, Cx, Mode};
@@ -26,13 +26,18 @@ use crate::syntax::walk::{self, local_option};
 
 const PROMPT: &str = "[[ -o zle && ! -v ZSH_EXECUTION_STRING && ! -v ZSH_SCRIPT ]]";
 
-const QUEUE: &str = "typeset -ga __dz_fpath=(\"${fpath[@]}\")\n\
-compdef() { @DEFER@ \": __dz_defer; compdef ${(j: :)${(@q)@}}\" }\n";
+// Where a deferred compinit stood: `fpath` is kept for it, and `compdef` queues. The call it
+// queues goes to the end of the queue, behind the compinit, wherever it is made from, and the
+// compinit takes the `compdef` that queues away however it ends: a queued call finds the real
+// `compdef` or none, so it queues nothing more.
+const QUEUE: &str = "typeset -ga @FPATH@=(\"${fpath[@]}\")\n\
+compdef() {\n  local _defer_at _dot_zsh_defer_at\n  unset _defer_at _dot_zsh_defer_at\n  \
+@DEFER@ \": __dz_defer; compdef ${(j: :)${(@q)@}}\"\n}\n";
 
-const FPATH: &str = "local -a fpath=(\"${__dz_fpath[@]}\")\nunset __dz_fpath\n";
+const FPATH: &str = "local -a fpath=(\"${@FPATH@[@]}\")\nunset @FPATH@\n{\n";
 
-const UNQUEUE: &str =
-    "[[ $functions[compdef] == *'defer \": __dz_defer; compdef '* ]] && unfunction compdef\n";
+const UNQUEUE: &str = "} always {\n\
+[[ $functions[compdef] == *'defer \": __dz_defer; compdef '* ]] && unfunction compdef\n}\n";
 
 #[derive(Debug, Default)]
 pub(crate) struct Deferral {
@@ -269,6 +274,8 @@ impl Compiler {
                 names: unit.names.since(before),
                 after: unit.after,
                 parts: Vec::new(),
+                compinit: unit.compinit,
+                compdefs: unit.compdefs,
             };
             let free = self.conflicts(units, kept, &rest, cover).is_empty();
             free.then_some(*lists)
@@ -366,11 +373,11 @@ impl Compiler {
             let mut touches = other.names.touches();
             touches.any(|(touch, key)| unit.names.conflict(touch, key).is_some())
         };
-        let compdefs = |compinit: usize, range: Range<usize>| {
+        let compdefs = |range: Range<usize>| {
             let events = ledger.events.get(range).unwrap_or_default().iter();
             events.filter_map(move |(touch, key)| match touch {
-                Touch::Queued(unit) if *unit == compinit => Some((Touch::Define, key)),
-                Touch::Asked(unit) if *unit == compinit => Some((Touch::Call, key)),
+                Touch::Queued(_) => Some((Touch::Define, key)),
+                Touch::Asked(_) => Some((Touch::Call, key)),
                 _ => None,
             })
         };
@@ -382,19 +389,13 @@ impl Compiler {
             }
             let run = set.iter().map(|other| &units[*other]);
             let mut later = run.clone().filter(|other| other.after > unit.after);
-            let runs_compinit = ledger
-                .compinit
-                .is_some_and(|compinit| set.contains(&compinit));
-            let queued = ledger
-                .compinit
-                .filter(|_| runs_compinit)
-                .is_some_and(|compinit| {
-                    compdefs(compinit, unit.after..ledger.events.len())
-                        .any(|(touch, key)| unit.names.conflict(touch, key).is_some())
-                });
-            let stays = ledger.compinit == Some(*index)
+            let runs_compinit = run.clone().any(|other| other.compinit);
+            let queued = runs_compinit
+                && compdefs(unit.after..ledger.events.len())
+                    .any(|(touch, key)| unit.names.conflict(touch, key).is_some());
+            let stays = unit.compinit
                 && run.clone().any(|other| {
-                    compdefs(*index, unit.after..other.after)
+                    compdefs(unit.after..other.after)
                         .any(|(touch, key)| other.names.conflict(touch, key).is_some())
                 });
             later.any(|other| collide(unit, other)) || queued || stays
@@ -492,7 +493,8 @@ impl Compiler {
         place: &Path,
         mut names: Names,
     ) -> (String, String) {
-        let name = format!("__dz_defer_{}", self.progress.ledger.units.len() + 1);
+        let number = self.progress.ledger.units.len() + 1;
+        let name = format!("__dz_defer_{number}");
         let newline = if body.is_empty() || body.ends_with('\n') {
             ""
         } else {
@@ -500,14 +502,19 @@ impl Compiler {
         };
         let defer = self.defer_command();
         let (fpath, unqueue, queue, completions) = if compinit {
-            self.progress.ledger.compinit = Some(self.progress.ledger.units.len());
+            self.progress.ledger.compinit = Some(number - 1);
             names.defined.insert((Namespace::Var, COMPS.to_string()));
             names.forget_read("fpath");
-            let queue = QUEUE.replace("@DEFER@", defer);
-            (FPATH, UNQUEUE, queue, self.progress.completions.place())
+            self.progress.ledger.stand_in();
+            let kept = format!("__dz_fpath_{number}");
+            let queue = QUEUE.replace("@DEFER@", defer).replace("@FPATH@", &kept);
+            let fpath = FPATH.replace("@FPATH@", &kept);
+            (fpath, UNQUEUE, queue, self.progress.completions.place())
         } else {
-            ("", "", String::new(), String::new())
+            (String::new(), "", String::new(), String::new())
         };
+        let used = |(touch, key): (Touch, &Key)| uses_compdef(touch, key);
+        let compdefs = names_compdef(body) || names.touches().any(used);
         let head = format!("{name}() {{\n{fpath}");
         let tail = format!(
             "{newline}{unqueue}}}\n{queue}if {PROMPT}; then\n  {defer} '{name}; unfunction {name}'\nelse\n  {name}; unfunction {name}\nfi\n"
@@ -520,6 +527,8 @@ impl Compiler {
             names,
             after: self.progress.ledger.events.len(),
             parts: Vec::new(),
+            compinit,
+            compdefs,
         });
         (completions + &head, tail)
     }
@@ -578,6 +587,7 @@ impl Compiler {
         let drained = |compinit: usize| cover.between(units[compinit].after, queued);
         let mut clashes = Vec::new();
         let events = &self.progress.ledger.events;
+        let compdef = (Namespace::Function, COMPDEF.to_string());
         for (at, (touch, key)) in events.iter().enumerate().skip(queued) {
             let touch = match touch {
                 Touch::Queued(compinit) if !kept[*compinit] && !drained(*compinit) => continue,
@@ -587,7 +597,9 @@ impl Compiler {
                 Touch::Undone | Touch::Code(_) | Touch::Drain(_) | Touch::Rejoin(_) => continue,
                 touch => *touch,
             };
-            if let Some(reason) = unit.names.conflict(touch, key) {
+            let defined = touch == Touch::Define && *key == compdef;
+            let met = || (unit.compdefs && defined).then(stood_in);
+            if let Some(reason) = unit.names.conflict(touch, key).or_else(met) {
                 clashes.push((reason, cover.before(queued, at)));
             }
         }
@@ -605,11 +617,9 @@ impl Compiler {
                 _ => None,
             });
         for (touch, key) in queued_before.flatten() {
-            clashes.extend(
-                unit.names
-                    .conflict(touch, &key)
-                    .map(|reason| (reason, None)),
-            );
+            let conflict = unit.names.conflict(touch, &key);
+            let queues = || (unit.compinit && uses_compdef(touch, &key)).then(stood_in);
+            clashes.extend(conflict.or_else(queues).map(|reason| (reason, None)));
         }
         clashes
     }
@@ -617,13 +627,11 @@ impl Compiler {
     pub(super) fn settle_deferral(&mut self, mut text: String) -> (String, usize) {
         let units = std::mem::take(&mut self.progress.ledger.units);
         let (kept, drained, cover) = self.settled(&units, &text);
-        let compinit = self.progress.ledger.compinit;
         let named = |set: &BTreeSet<usize>| {
-            let units = set.iter().map(|unit| (unit + 1).to_string());
-            let compdefs = compinit
-                .filter(|unit| set.contains(unit))
-                .map(|_| "+".to_string());
-            units.chain(compdefs).collect::<Vec<_>>().join(" ")
+            let numbers = set.iter().map(|unit| (unit + 1).to_string());
+            let compinit = set.iter().any(|unit| units[*unit].compinit);
+            let compdefs = compinit.then(|| "+".to_string());
+            numbers.chain(compdefs).collect::<Vec<_>>().join(" ")
         };
         let runs = drained.iter().map(|(drain, set)| (*drain, named(set)));
         text = self.settle_barriers(text, &runs.collect());
@@ -741,6 +749,34 @@ fn section(
     }
     let lines = owned_lines(script, &range).ok_or(Undeferred::CompinitSharesLines)?;
     Ok((range, lines))
+}
+
+// code that may run `compdef` or ask whether it is there: its text has the word. Where later
+// startup code defines `compdef`, the code has to run before it, as in the sources
+fn names_compdef(text: &str) -> bool {
+    let named = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(COMPDEF).any(|(at, word)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(named) && !after.is_some_and(named)
+    })
+}
+
+// code queued before a deferred compinit that binds a completion or asks for `compdef` would
+// get the one that queues, where the sources have run compinit by then
+fn uses_compdef(touch: Touch, (kind, name): &Key) -> bool {
+    match kind {
+        Namespace::Completion => touch == Touch::Define,
+        Namespace::Function => name == COMPDEF || name == ANY,
+        _ => false,
+    }
+}
+
+fn stood_in() -> Undeferred {
+    Undeferred::ChangedLater {
+        kind: Namespace::Function.name(),
+        name: COMPDEF.to_string(),
+    }
 }
 
 fn window_lists(lists: &[List]) -> Option<Range<usize>> {
