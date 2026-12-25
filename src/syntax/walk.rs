@@ -543,9 +543,13 @@ fn normalized(name: &str) -> String {
 
 const LOCAL_OPTIONS: &[&str] = &["localoptions", "localpatterns", "localtraps"];
 
+// `nomatch` and `notify` are names of their own, not `match` and `tify` turned off
 pub(crate) fn option_name(name: &str) -> String {
     let name = normalized(name);
-    name.strip_prefix("no").map_or(name.clone(), str::to_string)
+    match name.strip_prefix("no") {
+        Some(rest) if !matches!(name.as_str(), "nomatch" | "notify") => rest.to_string(),
+        _ => name,
+    }
 }
 
 pub(crate) fn local_option(arg: &str) -> bool {

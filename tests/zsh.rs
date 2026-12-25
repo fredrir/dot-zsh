@@ -2797,6 +2797,27 @@ fn a_test_of_where_a_directory_is_on_the_search_path_keeps_the_path_known() {
 }
 
 #[test]
+fn an_option_whose_name_begins_with_no_is_known_by_that_name() {
+    let report = r#"print -r -- "$which""#;
+    for switched in [
+        "setopt no_nomatch\noptions[nomatch]=on\n",
+        "unsetopt nomatch\noptions[nomatch]=on\n",
+        "setopt nonomatch\nsetopt nomatch\n",
+    ] {
+        let root = fixture();
+        later_choice(
+            root.path(),
+            &format!("{switched}: $HOME/nonexistent/*\ndir=$HOME/a\n"),
+        );
+        assert!(build(root.path(), &[]).success());
+        let sources = shell(root.path(), false, report, &[]);
+        let bundle = shell(root.path(), true, report, &[]);
+        assert_eq!(sources.stdout, "b\n", "{switched}: {sources:?}");
+        assert_eq!(bundle.stdout, sources.stdout, "{switched}");
+    }
+}
+
+#[test]
 fn a_file_that_asks_for_its_frames_or_line_stays_a_source() {
     for (asks, report) in [
         ("top=${funcstack[1]:t}\n", "print -r -- $top"),
