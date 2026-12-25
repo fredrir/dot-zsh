@@ -271,7 +271,7 @@ The compiler walks each target's startup code in execution order and tracks the 
 
 1. When [nothing the last build read has changed](#unchanged-inputs), print what it printed and stop.
 2. Read the config, ambient variables, hostname, `PATH`, and the build cache; find the zsh used for wordcode.
-3. Compute the login block when `system = true`; the `env` files are analyzed so their aliases are known while the global files are analyzed. Then compile the target's `source`; alias checks and completion-file jobs the cache does not hold are settled once it is compiled (see [Build cache](#build-cache)).
+3. Compute the login block when `system = true`; the `env` files are analyzed so their aliases are known while the global files are analyzed. Then compile the target's `source`; alias checks and completion-file jobs the cache does not hold are settled once it is compiled (see [Build cache](#build-cache)). The target is compiled again, global files included, each time a pass finds a `[defer]` unit to keep in place, a compinit section to cut short, or a completion file to read anew. A pass is run again only for a place it was the first to record, so there is at most one more pass than there are such places; a pass that asks for another and recorded none ends the build with an error.
 4. Place completion scripts, record the zsh-autosuggestions binding, and emit the bundle.
 5. Unless `--dry-run`, write the bundle, completion files, wordcode, origins, and guard; refresh completion dumps; write the helpers file; save the cache. A file is written only when its text changes, to a hidden staging file in its directory that is synced to disk and then renamed over it.
 6. Unless `--dry-run`, read each output again and, when nothing is left to change, write `inputs.json`.
@@ -453,7 +453,8 @@ Aliases set by the global files:
 | Prompt follows | Queued through `defer` at its original place; runs after the first prompt. |
 | `zsh -i -c`, `zsh -i script`, no zle | Runs in place. |
 | Line typed before the queue empties | The queue runs first. |
-| `compdef` before a deferred `compinit` | Queued in order with the deferred code. |
+| `compdef` before a deferred `compinit` | Queued at the end, behind the `compinit`, in order with the deferred code. The `compdef` that queues is gone once the `compinit` unit has run, however it ended. |
+| An entry of the queue that fails or returns | Leaves the queue like any other: each step takes one entry off. |
 | A statement some paths reach, that deferred code has to run before | That deferred code runs first, in the order it was queued, where the statement is reached. |
 | `defer source FILE` | `FILE` is compiled with the state startup leaves, as a function `defer` queues in its place; left as written when it does not compile. Top level only. |
 | Deferred `compinit` | Sees `fpath` as of its original place, `zshrc.completions/` first. |
@@ -464,10 +465,13 @@ A unit selected for deferral stays in place when:
 | Case | Reason |
 | --- | --- |
 | Top level | Uses `typeset`, `local`, `trap`, `emulate -L`, local options, `return`, `exit`, `exec`, or loop control. |
-| compinit section | Uses `$0`, sets `fpath`, or shares lines. |
-| Later startup code | Changes, calls, or reads an alias, function, widget, zstyle, option, variable, completion, or key binding it sets, or code the build cannot read runs, or the shell may end; or changes a variable, function, alias, key binding or zstyle it reads. |
+| compinit section | Uses `$0`, sets `fpath`, or shares lines; code queued with `defer` before it binds a completion or asks for `compdef`. |
+| Before a `compinit` | Its text names `compdef`, it binds a completion, or it sets `fpath`: `compinit` defines the one and reads the other. |
+| Later startup code | Changes, calls, or reads an alias, function, widget, zstyle, option, variable, completion, key binding or module it sets, or code the build cannot read runs, or the shell may end; or changes a variable, function, alias, key binding or zstyle it reads. |
+| What all code goes by | It sets `IFS`, `LANG` or an `LC_` variable, `TZ`, the directory, `umask`, a limit, an option code runs by, or runs a builtin the build keeps no account of; or later startup code does. |
+| The queue | Its code can tell that it runs later, in a function, from a zle handler: see below. |
 | Commands | It starts a command and later code changes `path` or an exported variable; or it exports a variable and later code starts a command. |
-| Status | The next statement reads `$?`, `$status` or `$pipestatus`, or is a bare `return` or `exit`. |
+| Status | The next statement reads `$?`, `$status` or `$pipestatus`, calls a function that reads it before running anything, or is a bare `return` or `exit`. The statements of a `for` loop the build writes out follow one another as those of a list. |
 | Earlier `defer` | Code queued with `defer` before its place changes, calls, or reads what it sets, changes what it reads, or cannot be read by the build. |
 | Aliases | A statement in it uses an alias whose value the build does not know on every path. |
 | Any unit | Adds a precmd hook; or `defer` is unrecognized. If `defer` is unrecognized, no `[defer]` code is deferred. |
@@ -480,9 +484,15 @@ A statement that only some paths reach does not keep a unit in place for what it
 
 What runs there is deferred code only, and no more of it than the order needs: the units the statement would have kept in place, and each unit queued before one of them that sets, calls or reads a name the two share. The other units stay queued. When a deferred `compinit` runs there, each `compdef` queued behind it runs with it, and so does a unit that binds a completion a later `compdef` binds again. Code queued with `defer` stays queued and runs after the first prompt, as in the sources, and a `defer` a unit calls lands where it would have. A unit runs as it does from the queue, in its own function, and the statement sees the `$?` of the code before it. In `zsh -i -c`, `zsh -i script` and without zle, units have already run in place and nothing runs there.
 
-A unit run there meets the options in force at the statement, where the sources run it with those of its place and the queue with those startup leaves. So an option set between the unit and the statement has to be one startup leaves as it was set: not set again after the statement, or set again by `setopt` or `unsetopt` of its name to the same state both times. A unit queued before an option that is not stays in place; one queued after it still runs at the statement.
+A unit run there meets the options of its place, as in the sources: an option that changes how code runs and is set between the unit and the statement keeps the unit in place like any later change of one.
 
 Such a statement is one of a list, or a link of an `&&` or `||` chain: in the arm of an `if` or `case` the build cannot decide, after a link it cannot decide, or after a `return` some paths take in the same file. It stands in text the bundle runs once as written: the top level of a file, an anonymous function, or a file sourced inside a function. A unit stays in place as before when the statement is in the body of a named function, in a loop, in a subshell, a pipeline, a background list or under a redirection; when its text reads `$_` or `$pipestatus`; when a function around it makes local a parameter that a queued unit reads or sets, runs code the build cannot read, or may put options back as it returns; and when the build decides the test around it and removes the test from the bundle.
+
+Deferred code runs after the first prompt, inside a function of the bundle, called from a zle handler. A unit stays in place when its code can tell: it reads `funcstack`, `functrace`, `funcfiletrace`, `funcsourcetrace`, `ZSH_EVAL_CONTEXT`, `zsh_eval_context`, `LINENO`, `$-`, the `monitor` option, `$?` in its first statement, or zle's `BUFFER`, `WIDGET`, `CONTEXT`, `ZLE_STATE`, `PENDING` and `KEYS_QUEUED_COUNT`; it calls `zle` with no arguments; it uses the terminal (`tty`, `stty`, a `-t` test), which a zle handler does not have as its input; it sets the positional parameters (`set --`, `shift`, `argv=`), which are the function's; it defines `TRAPEXIT`, which would fire as the function returns; it runs `print -z` or `print -s`; or `warn_create_global` may be on where it stands, under which each of its assignments would warn. A completion script's `[ "$funcstack[1]" = "_name" ]` is not such a read: no file names the function a unit runs in.
+
+Every unit goes by `IFS`, the locale, `TZ`, the directory, `umask`, the limits and the options that change how code runs, whether it names them or not. Later startup code that sets one keeps the units before it in place, and a unit that sets one stays in place for the code after it. The options that do not count are those of the line editor, history, completion listing, the prompt and `cd` (`auto_cd`, `hist_verify`, `prompt_subst`, `interactive_comments` and the like) and `aliases`, which the build expands by. Setting an option to the state it has is no change: the state is the last one startup code set by name, else zsh's default. An assignment in front of a command (`IFS= read`, `LC_ALL=C sort`) holds for that command and counts for no other code.
+
+A builtin or a function zsh ships that the build has no account of counts as setting something every unit goes by: a unit that runs one stays in place, and so do the units before a later one. The build has an account of the builtins of `zsh/main`, `zmodload` and what each module of zsh 5.9 brings (a module it does not know brings names it does not know), `compinit`, `bashcompinit`, `compaudit`, `add-zsh-hook`, `add-zle-hook-widget`, `colors`, `is-at-least`, `regexp-replace`, `select-word-style` and `zrecompile`. `compinit` reads `fpath`, the `completer` style and Tab's binding, defines the completion widgets, and binds the keys of the functions zsh ships with a key (`^Xa`, `^Xc`, `^Xd`, `^Xe`, `^Xh`, `^Xm`, `^Xn`, `^Xt`, `^X?`, `^XC`, `^X~`, `^X^R`, `^[,`, `^[/`, `^[~`): later code that binds one of them, switches the keymap or sets the style keeps a deferred `compinit` in place.
 
 What counts as later code reading a name:
 
@@ -493,13 +503,19 @@ What counts as later code reading a name:
 | `$_comps[NAME]` | The completion of the command, and `_comps`; every completion when the subscript is not known. |
 | `whence`, `type`, `which`, `where`, `command -v`, `functions`, `alias`, `typeset -p`, `typeset -f` with names | What they name; without names, everything of that kind. `set`, `setopt` and `unsetopt` without arguments read every variable or option. |
 | `$commands[NAME]`, a command zsh has to start | `path`, and for a started command every exported variable. `cat`, `chmod`, `cp`, `ln`, `mkdir`, `mv`, `rm`, `rmdir`, `tee` and `touch` are taken to do the same wherever they are found and whatever is exported. |
-| A subshell, a pipeline stage, a background list, a command or process substitution | What its code reads; what it sets stays in it. |
+| A subshell, a pipeline stage, a background list, a command or process substitution | What its code reads; what it sets stays in it. A substitution also reads the aliases its plain words may name: zsh reads its text when it runs it. |
+| An array subscript, the words of `let` and of `printf` after the format, a bare name assigned to a parameter | The parameters the names in it may be: zsh reads them as arithmetic. |
+| `~NAME`, `${(D)...}`, `${(%)...}` | The named directories, and the parameter `NAME`. `=NAME` reads `path`. |
+| A call of a function zsh ships, `functions -c OLD NEW`, `zle -A OLD NEW`, `autoload +X NAME` | The function, the function or widget copied, and `fpath`. |
+| `$modules[NAME]`, `$builtins[NAME]`, `zmodload -e`, a builtin or a test a module brings (`zstat`, `strftime`, `-regex-match`) | The module. |
+| `trap CODE SIGNAL` | What `CODE` reads and sets, and the function `TRAPSIGNAL`. `kill` and `trap` alone read every `TRAP` function. |
+| `add_path`, `add_fpath`, `has_cmd`, `cached_eval` | The list they add to, which they read first; `path` for the command they look up. |
 | A test the build decides and removes from the bundle | Nothing: the bundle no longer runs it. A test it decides and leaves as written reads what it names. |
 | `(( $+functions[compdef] ))` after a deferred `compinit` | Nothing: a `compdef` that queues is defined in its place. |
 
 What does not count as later code changing a name: an option a function sets under `local_options`, or that a saved `$options` restores; `unset -m`, `unfunction -m` and `unalias -m` with a pattern that matches none of the unit's names.
 
-Code that runs for the first prompt is not startup code: precmd hooks, the substitutions in the prompt, and `zle-line-init` run before deferred code, and the build does not read them. Neither does it check a later startup file of the shell, such as `.zlogin`, against the units of this target. A unit whose names they use is yours to keep out of `[defer]`. A deferred unit that runs after a script in `zshrc.completions/` finds its function waiting to be autoloaded: the function's text and the other functions the script defines are there after the first completion, not before. Nor does the build know which statements an option changes the meaning of: a unit that sets `extended_glob` is kept in place by later code that tests or sets the option, not by later code that uses such a pattern; and later code that sets an option does not keep in place an earlier unit whose statements the option reads differently.
+Code that runs for the first prompt is not startup code: precmd hooks, the substitutions in the prompt, and `zle-line-init` run before deferred code, and the build does not read them. Neither does it check a later startup file of the shell, such as `.zlogin`, against the units of this target. A unit whose names they use is yours to keep out of `[defer]`. A deferred unit that runs after a script in `zshrc.completions/` finds its function waiting to be autoloaded: the function's text and the other functions the script defines are there after the first completion, not before. A signal that arrives before the queue has run finds its trap's code ahead of the units, where the sources have run them.
 
 ### Aliases
 
