@@ -58,7 +58,8 @@ cached_eval() {
     [[ -f $cache && ! $bin -nt $cache ]] && return
     [[ -d ${cache:h} ]] || command mkdir -p -- "${cache:h}" || return
     {
-      "$@" >|"$partial" 2>/dev/null </dev/null && command mv -f -- "$partial" "$cache"
+      "$@" >|"$partial" 2>/dev/null </dev/null || { (($? < 128)) && : >|"$partial" } &&
+        command mv -f -- "$partial" "$cache"
     } always {
       [[ -e $partial ]] && command rm -f -- "$partial"
     }

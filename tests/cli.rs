@@ -446,7 +446,7 @@ fn cached_eval_caches_only_complete_output_and_hides_its_locals() {
         touch -t 203001010000 ~/bin/tool; cached_eval ok tool ok; print -r -- again=$?\n\
         cached_eval bad tool fail; print -r -- bad=$? ${+functions[partial_fn]}\n\
         cached_eval gone absent-tool; print -r -- gone=$?\n\
-        print -rl -- ~/.cache/dot-zsh/eval/*(N:t)";
+        print -r -- ~/.cache/dot-zsh/eval/*(N:t) empty ~/.cache/dot-zsh/eval/*(NL0:t)";
     let bin = home.path().join("bin");
     let ran = Bin::new("zsh")
         .args(["-fc", script])
@@ -456,26 +456,32 @@ fn cached_eval_caches_only_complete_output_and_hides_its_locals() {
     assert!(ran.success() && ran.stderr.is_empty(), "{ran:?}");
     assert_eq!(
         ran.stdout,
-        "seen=unset,unset,2,tool\nok=0 ok\nseen=unset,unset,2,tool\nagain=0\nbad=0 0\ngone=0\nok.zsh\n"
+        "seen=unset,unset,2,tool\nok=0 ok\nseen=unset,unset,2,tool\nagain=0\nbad=0 0\ngone=0\nbad.zsh ok.zsh empty bad.zsh\n"
     );
 }
 
 const SPY: &str =
     "#!/bin/sh\necho \"${0##*/}\" >> \"$SPY_LOG\"\nPATH=/usr/bin:/bin exec \"${0##*/}\" \"$@\"\n";
 
+const RECORDED: &str = "#!/bin/sh\necho \"$1\" >> \"$SPY_LOG\"\ncase $1 in\n  ok) printf 'ok_fn() { print -r -- ok }\\n' ;;\n  fail) printf 'partial_fn() { :; }\\n'; exit 3 ;;\n  term) printf 'partial_fn() { :; }\\n'; kill -TERM $$ ;;\nesac\n";
+
 #[test]
-fn cached_eval_runs_only_a_file_and_no_process_it_can_do_without() {
+fn cached_eval_keeps_a_failure_until_the_command_is_newer_and_starts_no_process_it_can_do_without()
+{
     let home = tree_pairs(&[("helpers.zsh", HELPERS), ("bin/", ""), ("spy/", "")]);
-    executable(&home.path().join("bin/tool"), CACHED);
+    executable(&home.path().join("bin/tool"), RECORDED);
     for name in ["mkdir", "mv", "rm"] {
         executable(&home.path().join("spy").join(name), SPY);
     }
     let script = "source ~/helpers.zsh\n\
         cached_eval dir ~/bin; print -r -- dir=$?\n\
-        cached_eval ok tool ok >/dev/null; cached_eval again tool ok >/dev/null\n\
-        cached_eval ok tool ok >/dev/null; print -r -- ok=$? $(ok_fn)\n\
-        cached_eval bad tool fail; print -r -- bad=$?\n\
-        print -rl -- ~/.cache/dot-zsh/eval/*(N:t)";
+        cached_eval ok tool ok; cached_eval again tool ok\n\
+        cached_eval ok tool ok; print -r -- ok=$? $(ok_fn)\n\
+        cached_eval bad tool fail; cached_eval bad tool fail; print -r -- bad=$?\n\
+        cached_eval term tool term; cached_eval term tool term; print -r -- term=$?\n\
+        print -r -- partial=${+functions[partial_fn]}\n\
+        touch -t 203001010000 ~/bin/tool; cached_eval bad tool fail\n\
+        print -r -- ~/.cache/dot-zsh/eval/*(N:t) empty ~/.cache/dot-zsh/eval/*(NL0:t)";
     let (bin, spy) = (home.path().join("bin"), home.path().join("spy"));
     let log = home.path().join("spy.log");
     let ran = Bin::new("zsh")
@@ -488,8 +494,14 @@ fn cached_eval_runs_only_a_file_and_no_process_it_can_do_without() {
         .env("SPY_LOG", &log)
         .run();
     assert!(ran.success() && ran.stderr.is_empty(), "{ran:?}");
-    assert_eq!(ran.stdout, "dir=0\nok=0 ok\nbad=0\nagain.zsh\nok.zsh\n");
-    assert_eq!(fs::read_to_string(log).unwrap(), "mkdir\nmv\nmv\nrm\n");
+    assert_eq!(
+        ran.stdout,
+        "dir=0\nok=0 ok\nbad=0\nterm=0\npartial=0\nagain.zsh bad.zsh ok.zsh empty bad.zsh\n"
+    );
+    assert_eq!(
+        fs::read_to_string(log).unwrap(),
+        "mkdir\nok\nmv\nok\nmv\nfail\nmv\nterm\nrm\nterm\nrm\nfail\nmv\n"
+    );
 }
 
 const PORTABLE_RC: &str = "# dot-zsh: omit

@@ -199,7 +199,7 @@ The build compiles the wordcode file (`.zwc`) with `$SHELL` if that is zsh, else
 - completion files plugin jobs write: until the command changes;
 - zsh-autosuggestions' recorded binding: until the bundle or the environment of the shell that records it changes.
 
-A command that could not start or finish is not kept; `cached_eval` of it is left to run.
+A command that exits with an error is kept as a failure, like output. A command that could not start or finish is not kept; `cached_eval` of it is left to run.
 
 ### Completion dump
 
@@ -457,7 +457,7 @@ source ${XDG_DATA_HOME:-$HOME/.local/share}/dot-zsh/helpers.zsh
 | `add_plugin_path DIR...` | Appends the directories that exist to `zsh_plugin_path`; evaluated at build time. |
 | `add_plugins [CMD:]NAME...` | When `CMD` (else `NAME`) is a command: appends `NAME/NAME.zsh` or `NAME.zsh` from `zsh_plugin_path` to `zsh_plugin_sources`, else `NAME` to `plugins` when `$ZSH/plugins/NAME` exists; evaluated at build time. |
 | `has_cmd NAME` | Whether `NAME` is a command on `PATH`; decided at build time. |
-| `cached_eval NAME CMD [ARG...]` | Sources the output of `CMD`, cached in `${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/eval/NAME.zsh` until `CMD` is newer. A `CMD` that is missing or is not an executable file sources nothing and starts no process. A failing `CMD` caches and sources nothing, and runs again at the next start. The build runs `CMD` and compiles the output; see [Folded commands](#folded-commands). |
+| `cached_eval NAME CMD [ARG...]` | Sources the output of `CMD`, cached in `${XDG_CACHE_HOME:-$HOME/.cache}/dot-zsh/eval/NAME.zsh` until `CMD` is newer. A `CMD` that is missing or is not an executable file sources nothing and starts no process. A `CMD` that exits with an error caches an empty file: it sources nothing, and runs again only when `CMD` is newer or the file is removed. A `CMD` a signal ends caches nothing. The build runs `CMD` and compiles the output; see [Folded commands](#folded-commands). |
 | `defer CODE` | Queues `CODE` to run after the first prompt; see [Deferred code at runtime](#deferred-code-at-runtime). |
 
 The file also makes `path`, `fpath`, `plugins`, `zsh_plugin_path`, and `zsh_plugin_sources` unique, and defines the `_defer_*` functions and `_defer_queue` that `defer` uses. Functions in `cached_eval` output are reported at its cache file; when the compiled code does not know `XDG_CACHE_HOME`, at the one the build's environment names.
