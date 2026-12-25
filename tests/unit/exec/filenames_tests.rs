@@ -324,3 +324,18 @@ fn nothing_is_asked_where_the_build_did_not_say_whom_to_ask() {
     }
     assert!(!ASKING.with_borrow(Option::is_some));
 }
+
+#[test]
+fn a_name_that_is_not_text_stops_no_build_and_leaves_the_pattern_to_zsh() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = tree(&["a.zsh"]);
+    let odd = std::ffi::OsStr::from_bytes(b"b\xff.zsh");
+    if fs::write(root.path().join(odd), "").is_err() {
+        return;
+    }
+    let pattern = format!("{}/*.zsh", root.path().display());
+    assert_eq!(generated(&parts(&pattern), None), None);
+    assert_eq!(generated(&parts(&pattern), Some(&known("C"))), None);
+    let other = format!("{}/a*.zsh", root.path().display());
+    assert_eq!(generated(&parts(&other), None), Some(truth(&other, "C")));
+}
