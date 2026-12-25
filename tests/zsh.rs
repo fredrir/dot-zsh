@@ -1718,6 +1718,32 @@ fn code_after_which_the_build_knows_nothing_is_named_with_its_reason() {
     );
 }
 
+#[test]
+fn a_cached_command_looked_up_on_an_unknown_path_is_named_with_its_reason() {
+    let root = fixture();
+    fs::write(
+        root.path().join("zsh/parts/35-path.zsh"),
+        "[[ -n $MAYBE ]] && path+=($HOME/other)\n",
+    )
+    .unwrap();
+    let built = build(root.path(), &[]);
+    assert!(built.success(), "{built:?}");
+    let place = root.path().join("zsh/parts/40-cached.zsh");
+    assert_eq!(
+        built.stderr,
+        format!(
+            "dot-zsh: {}:1: cached_eval: PATH unknown; nothing known after it\n",
+            place.display()
+        )
+    );
+    let bundle = bundle_text(root.path());
+    assert!(
+        bundle.contains("\ncached_eval tool-completion tool"),
+        "{bundle}"
+    );
+    same(root.path(), REPORT);
+}
+
 const SEARCHED: &str = r#"if (( ! ${path[(Ie)$HOME/sbin]} )); then
   export PATH="$HOME/sbin:$PATH"
 fi

@@ -293,7 +293,7 @@ Code the build cannot read: `eval` of text it cannot compute, a `source` of a pa
 | Folding | Commands run only while every exported parameter name is known. |
 | `[defer]` | Units that run before it stay in place. |
 
-The build warns once for each such statement: `<file>:<line>: <command>: <reason>; nothing known after it`. The reason names the parameters set outside the build that the unknown values come from, on every path that reaches the statement.
+The build warns once for each such statement: `<file>:<line>: <command>: <reason>; nothing known after it`. The reason names the parameters set outside the build that the unknown values come from, on every path that reaches the statement. `cached_eval: PATH unknown` is a `cached_eval` whose command the build cannot look up, because code before it left the search path unknown: a test of `PATH` the build cannot decide with an arm that changes it, for one. Notes that follow only from it are not printed: units it keeps in place, and words after it that are not aliases the build knows.
 
 ## Runtime semantics
 
