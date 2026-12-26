@@ -1308,6 +1308,7 @@ fn a_dump_another_shell_moves_into_place_before_the_stamp_is_not_stamped() {
     let root = with_omz(&plain(COMPLETIONS, "compinit"));
     assert!(build(root.path()).success());
     startup(root.path(), true);
+    wordcode(root.path()).unwrap();
     let dump = root.path().join(".zcompdump");
     let text = fs::read_to_string(&dump).unwrap();
     let (count, rest) = text.split_once('\t').unwrap();
