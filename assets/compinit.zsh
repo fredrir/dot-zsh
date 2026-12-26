@@ -112,7 +112,8 @@ _dot_zsh_dump_go() {
   local REPLY
   (( $#_dot_zsh_dump_began == 8 )) || return
   read -r -t 10
-  [[ -e $_dot_zsh_dump_began[3].fpath.$_dot_zsh_dump_began[7].go ]]
+  [[ -e $_dot_zsh_dump_began[3].fpath.$_dot_zsh_dump_began[7].go ]] || return
+  typeset -gH _dot_zsh_dump_full
 }
 
 _dot_zsh_dump_follows() {
@@ -164,10 +165,12 @@ _dot_zsh_dump_state() {
     builtins$'\1'"${(j: :)${(@ok)builtins[(R)defined]}}:${(j: :)${(@ok)builtins[(R)undefined]}}:${(j: :)${(@o)reswords}}:${(j: :)${(@o)patchars}}"
     widgets$'\1'"${(j: :)${(@o)keymaps}}:${(j: :)${(@qkv)widgets}}"
     nameddirs$'\1'"${(j: :)${(@qkv)nameddirs}}"
+    fpath$'\1'"${(F)fpath}"
   )
   _dot_zsh_dump_list=("${(@f)$(typeset -p)}")
   _dot_zsh_dump_list=(${(M)_dot_zsh_dump_list:#(typeset -g|export) *})
-  _dot_zsh_dump_list=(${_dot_zsh_dump_list:#(typeset -g|export)( -[[:alnum:]]##)# (${(j:|:)${(@b)_dot_zsh_dump_skip[1,-2]}}|$~_dot_zsh_dump_skip[-1])(=*| *|)})
+  _dot_zsh_dump_name="(${(j:|:)${(@b)_dot_zsh_dump_skip[1,-2]}}|$_dot_zsh_dump_skip[-1])"
+  _dot_zsh_dump_list=(${_dot_zsh_dump_list:#(typeset -g|export)( -[[:alnum:]]##)# $~_dot_zsh_dump_name(=*| *|)})
   _dot_zsh_dump_all+=(p$'\1'$^_dot_zsh_dump_list)
   for _dot_zsh_dump_name in ${(k)parameters[(R)*hideval*~*(special|local)*]}; do
     [[ $_dot_zsh_dump_name == $~_dot_zsh_dump_skip[-1] ]] ||
