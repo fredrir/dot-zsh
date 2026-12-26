@@ -1128,6 +1128,15 @@ fn a_module_the_audit_loads_is_loaded_by_a_loaded_dump() {
     );
 }
 
+// the two runs the stamp is made from are then a second apart, and `SECONDS` says so
+#[test]
+fn an_audit_that_takes_a_second_is_stamped_like_any_other() {
+    let root = audits("sleep 1.1");
+    assert!(build(root.path()).success());
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
+    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+}
+
 #[test]
 fn a_function_the_audit_marks_for_autoload_is_marked_by_a_loaded_dump() {
     left_by_a_loaded_dump(
