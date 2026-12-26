@@ -1046,7 +1046,7 @@ const LEFT: &str = "source zsh/rc.zsh
   for name in _audit_helper _audit_other compaudit compinit; do
     print -r -- $name ${(q)functions[$name]-none}
   done
-  for name in audit_left audit_list audit_table AUDIT_SEEN audit_count; do
+  for name in audit_left audit_list audit_table AUDIT_SEEN audit_count audit_fixed audit_hidden; do
     print -r -- $name ${(Pt)name-none} ${(Pqkv)name-none}
   done
   print -r -- ${modules[zsh/datetime]-none} ${builtins[strftime]-none} ${aliases[audit_alias]-none}
@@ -1106,13 +1106,15 @@ fn parameters_the_audit_leaves_are_left_by_a_loaded_dump() {
          typeset -ga audit_list=(one 'two words' '')\n\
          typeset -gA audit_table=(key value 'a b' '')\n\
          typeset -gx AUDIT_SEEN=1\n\
-         typeset -gi audit_count=3",
+         typeset -gi audit_count=3\n\
+         typeset -gr audit_fixed=$'two\\nlines'",
         &[
             "audit_left scalar kept\\ here\n",
             "audit_list array one two\\ words ''\n",
             "audit_table association ",
             "AUDIT_SEEN scalar-export 1\n",
             "audit_count integer 3\n",
+            "audit_fixed scalar-readonly two$'\\n'lines\n",
             "\nAUDIT_SEEN=1\n",
         ],
     );
@@ -1142,7 +1144,7 @@ fn an_audit_that_leaves_what_the_bundle_cannot_give_back_is_run_at_every_start()
     for first in [
         "alias audit_alias=true",
         "zstyle ':audit' seen yes",
-        "typeset -gr audit_left=fixed",
+        "typeset -gH audit_hidden=kept",
         "_audit_helper() { : }; functions -t _audit_helper",
     ] {
         let root = audits(first);

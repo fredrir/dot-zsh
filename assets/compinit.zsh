@@ -129,64 +129,49 @@ _dot_zsh_dump_state() {
   fi
   emulate -L zsh
   setopt extendedglob
-  local MATCH MBEGIN MEND _dot_zsh_dump_name _dot_zsh_dump_type _dot_zsh_dump_at=$'\1'
+  local MATCH MBEGIN MEND _dot_zsh_dump_name
   local -a _dot_zsh_dump_list _dot_zsh_dump_all
-  local -A _dot_zsh_dump_hash
   local -a _dot_zsh_dump_skip=('*' @ '#' '?' '$' ! - _ 0 argv ARGC status pipestatus LINENO PPID
-    RANDOM SECONDS ERRNO HISTCMD TTYIDLE COLUMNS LINES ZSH_EVAL_CONTEXT zsh_eval_context
-    ZSH_SUBSHELL OPTIND OPTARG TRY_BLOCK_ERROR TRY_BLOCK_INTERRUPT MATCH MBEGIN MEND)
-  print -rn -- status$'\1\1'$1$'\0'modules$'\1\1'
+    RANDOM SECONDS ERRNO HISTCMD TTYIDLE COLUMNS LINES ZSH_EVAL_CONTEXT ZSH_SUBSHELL OPTIND OPTARG
+    TRY_BLOCK_ERROR TRY_BLOCK_INTERRUPT MATCH MBEGIN MEND '_dot_zsh_dump_[a-z]##')
+  print -rn -- status$'\1'$1$'\0'modules$'\1'
   zmodload -L
-  print -rn -- $'\0'listed$'\1\1'
+  print -rn -- $'\0'listed$'\1'
   functions
-  print -rn -- $'\0'math$'\1\1'
+  print -rn -- $'\0'math$'\1'
   functions -M
-  print -rn -- $'\0'traps$'\1\1'
+  print -rn -- $'\0'aliases$'\1'
+  alias -L
+  alias -sL
+  print -rn -- $'\0'traps$'\1'
   trap
-  print -rn -- $'\0'zstyles$'\1\1'
+  print -rn -- $'\0'zstyles$'\1'
   zstyle -L
   for _dot_zsh_dump_name in $keymaps; do
     print -rn -- $'\0'bindkey$'\1'$_dot_zsh_dump_name$'\1'
     bindkey -LM $_dot_zsh_dump_name
   done
   print -rn -- $'\0'
-  [[ -z $_dot_zsh_dump_began[5] ]] || print -rn -- hash$'\1\1'${(F)${(of)"$(hash)"}}$'\0'
+  [[ -z $_dot_zsh_dump_began[5] ]] || print -rn -- hash$'\1'${(F)${(of)"$(hash)"}}$'\0'
   for _dot_zsh_dump_name in ${(k)modules[(R)loaded]}; do
     zmodload -FlP _dot_zsh_dump_list $_dot_zsh_dump_name 2>/dev/null || _dot_zsh_dump_list=()
-    _dot_zsh_dump_all+=(module$'\1'$_dot_zsh_dump_name$'\1'"${(o)_dot_zsh_dump_list}")
+    _dot_zsh_dump_all+=(module$'\1'"${(q)_dot_zsh_dump_name} ${(j: :)${(@o)_dot_zsh_dump_list}}")
   done
-  for _dot_zsh_dump_name in reswords dis_reswords patchars dis_patchars keymaps; do
-    _dot_zsh_dump_list=("${(@Po)_dot_zsh_dump_name}")
-    _dot_zsh_dump_all+=($_dot_zsh_dump_name$'\1\1'"${(q)_dot_zsh_dump_list}")
-  done
-  for _dot_zsh_dump_name in options aliases galiases saliases dis_aliases dis_galiases dis_saliases \
-    dis_functions builtins dis_builtins nameddirs widgets; do
-    case $_dot_zsh_dump_name in
-      options) _dot_zsh_dump_hash=("${(@kv)_dot_zsh_dump_set}") ;;
-      *) _dot_zsh_dump_hash=("${(@Pkv)_dot_zsh_dump_name}") ;;
-    esac
-    _dot_zsh_dump_all+=(${(@)${(@k)_dot_zsh_dump_hash}/(#m)*/$_dot_zsh_dump_name$_dot_zsh_dump_at$MATCH$_dot_zsh_dump_at$_dot_zsh_dump_hash[$MATCH]})
-  done
-  _dot_zsh_dump_all+=(${(@)${(@k)functions}/(#m)*/function$_dot_zsh_dump_at$MATCH$_dot_zsh_dump_at$functions[$MATCH]})
-  for _dot_zsh_dump_name in ${(k)parameters}; do
-    _dot_zsh_dump_type=$parameters[$_dot_zsh_dump_name]
-    case $_dot_zsh_dump_name:$_dot_zsh_dump_type in
-      _dot_zsh_dump_*|*:*local*|*:*hideval*special*) continue ;;
-    esac
-    (( ! ${_dot_zsh_dump_skip[(Ie)$_dot_zsh_dump_name]} )) || continue
-    _dot_zsh_dump_all+=(type$'\1'$_dot_zsh_dump_name$'\1'$_dot_zsh_dump_type)
-    case $_dot_zsh_dump_type in
-      association*)
-        _dot_zsh_dump_hash=("${(@Pkv)_dot_zsh_dump_name}")
-        _dot_zsh_dump_all+=(${(@)${(@k)_dot_zsh_dump_hash}/(#m)*/entry$_dot_zsh_dump_at$_dot_zsh_dump_name$_dot_zsh_dump_at$MATCH$_dot_zsh_dump_at$_dot_zsh_dump_hash[$MATCH]})
-        ;;
-      array*)
-        _dot_zsh_dump_list=("${(@P)_dot_zsh_dump_name}")
-        _dot_zsh_dump_list=("${(@q)_dot_zsh_dump_list}")
-        _dot_zsh_dump_all+=(value$'\1'$_dot_zsh_dump_name$'\1'"$_dot_zsh_dump_list")
-        ;;
-      *) _dot_zsh_dump_all+=(value$'\1'$_dot_zsh_dump_name$'\1'"${(qP)_dot_zsh_dump_name}") ;;
-    esac
+  _dot_zsh_dump_list=(${(@)${(@k)_dot_zsh_dump_set}/(#m)*/$MATCH=$_dot_zsh_dump_set[$MATCH]})
+  _dot_zsh_dump_all+=(
+    options$'\1'"${(j: :)${(@o)_dot_zsh_dump_list}}"
+    disabled$'\1'"${(j: :)${(@ok)dis_aliases}}:${(j: :)${(@ok)dis_galiases}}:${(j: :)${(@ok)dis_saliases}}:${(j: :)${(@ok)dis_functions}}:${(j: :)${(@ok)dis_builtins}}:${(j: :)${(@o)dis_reswords}}:${(j: :)${(@o)dis_patchars}}"
+    builtins$'\1'"${(j: :)${(@ok)builtins[(R)defined]}}:${(j: :)${(@ok)builtins[(R)undefined]}}:${(j: :)${(@o)reswords}}:${(j: :)${(@o)patchars}}"
+    widgets$'\1'"${(j: :)${(@o)keymaps}}:${(j: :)${(@qkv)widgets}}"
+    nameddirs$'\1'"${(j: :)${(@qkv)nameddirs}}"
+  )
+  _dot_zsh_dump_list=("${(@f)$(typeset -p)}")
+  _dot_zsh_dump_list=(${(M)_dot_zsh_dump_list:#(typeset -g|export) *})
+  _dot_zsh_dump_list=(${_dot_zsh_dump_list:#(typeset -g|export)( -[[:alnum:]]##)# (${(j:|:)${(@b)_dot_zsh_dump_skip[1,-2]}}|$~_dot_zsh_dump_skip[-1])(=*| *|)})
+  _dot_zsh_dump_all+=(p$'\1'$^_dot_zsh_dump_list)
+  for _dot_zsh_dump_name in ${(k)parameters[(R)*hideval*~*(special|local)*]}; do
+    [[ $_dot_zsh_dump_name == $~_dot_zsh_dump_skip[-1] ]] ||
+      _dot_zsh_dump_all+=(hidden$'\1'$_dot_zsh_dump_name$'\1'"${(j: :)${(@Pqkv)_dot_zsh_dump_name}}")
   done
   print -rN -- $_dot_zsh_dump_all
 }
@@ -194,82 +179,63 @@ _dot_zsh_dump_state() {
 _dot_zsh_dump_left() {
   emulate -L zsh
   setopt extendedglob
-  local at=$'\1' element kind name value type flags attribute
-  local -a full loaded missing extra records names words attributes
-  full=("${(@ps:\0:)1}")
-  loaded=("${(@ps:\0:)2}")
-  [[ $full[1] == status$'\1\1'0 && $loaded[1] == status$'\1\1'0 ]] || return 1
+  local element kind rest chunk name body end=$'\n}\n' at=$'\1'
+  local -a full loaded missing extra chunks old
+  typeset -ga _dot_zsh_dump_records
+  _dot_zsh_dump_records=()
+  full=("${(@ps:\0:)_dot_zsh_dump_full}")
+  loaded=("${(@ps:\0:)1}")
+  [[ $full[1] == status$'\1'0 && $loaded[1] == status$'\1'0 ]] || return 1
   missing=(${full:|loaded})
   extra=(${loaded:|full})
-  for element in $extra; do
-    kind=${element%%$'\1'*} name=${${element#*$'\1'}%%$'\1'*}
-    [[ $kind == entry ]] && kind=type
-    (( ${full[(I)$kind$at${(b)name}$at*]} )) || return 1
-  done
+  (( $#missing || $#extra )) || return 2
   for element in $missing; do
-    kind=${element%%$'\1'*} name=${${element#*$'\1'}%%$'\1'*} value=${element#*$'\1'*$'\1'}
+    kind=${element%%$'\1'*} rest=${element#*$'\1'}
     case $kind in
-      function)
-        if [[ $value != 'builtin autoload -X'* ]]; then
-          records+=("f ${(q)name} ${(q)value}")
-        elif [[ $'\n'${full[(r)listed$at*]#*$'\1\1'} == *$'\n'"${(q-)name} () {"$'\n\t# undefined\n\tbuiltin autoload -X'([[:alpha:]]#)$'\n}\n'* ]]; then
-          value=${${(M)value%-X*}#-X}
-          [[ $'\n'${full[(r)listed$at*]#*$'\1\1'} == *$'\n'"${(q-)name} () {"$'\n\t# undefined\n\tbuiltin autoload -X'${value}z$'\n}\n'* ]] && value+=z
-          records+=("u ${(q)name} ${(q)value}")
-        else
-          return 1
-        fi
-        ;;
-      module) records+=("m ${(q)name} $value") ;;
-      hash) records+=(h) ;;
-      type|value|entry) names+=($name) ;;
-    esac
-  done
-  for name in ${(u)names}; do
-    [[ $name != _comp_secure ]] || return 1
-    type=${${full[(r)type$at${(b)name}$at*]}#*$'\1'*$'\1'}
-    value=${${loaded[(r)type$at${(b)name}$at*]}#*$'\1'*$'\1'}
-    [[ -n $type && ( -z $value || ${value%%-*} == "${type%%-*}" ) ]] || return 1
-    flags=
-    attributes=(${(s:-:)type})
-    for attribute in ${attributes[2,-1]}; do
-      case $attribute in
-        export) flags+=x ;;
-        unique) flags+=U ;;
-        hideval) flags+=H ;;
-        hide) flags+=h ;;
-        tag) flags+=t ;;
-        *) return 1 ;;
-      esac
-    done
-    case ${type%%-*} in
-      scalar) value=${${full[(r)value$at${(b)name}$at*]}#*$'\1'*$'\1'} ;;
-      integer) flags+=i value=${${full[(r)value$at${(b)name}$at*]}#*$'\1'*$'\1'} ;;
-      array) flags+=a value=${${full[(r)value$at${(b)name}$at*]}#*$'\1'*$'\1'} ;;
-      association)
-        flags+=A
-        words=()
-        for element in ${(M)full:#entry$'\1'${(b)name}$'\1'*}; do
-          element=${element#*$'\1'*$'\1'}
-          words+=("${(q)element%%$'\1'*}" "${(q)element#*$'\1'}")
+      listed)
+        chunks=("${(@ps:$end:)rest}")
+        chunk=${loaded[(r)listed$at*]}
+        old=("${(@ps:$end:)${chunk#*$'\1'}}")
+        for chunk in ${chunks:|old}; do
+          [[ $chunk == *' () {'$'\n'* ]] || return 1
+          name=${chunk%%$'\n'*} body=${chunk#*$'\n'}
+          name=${(Q)name% \(\) \{}
+          if [[ $body == $'\t# undefined\n\tbuiltin autoload -X'[[:alpha:]]# ]]; then
+            _dot_zsh_dump_records+=("u ${(q)name} ${(q)body##*-X}")
+          else
+            _dot_zsh_dump_records+=("f ${(q)name} ${(q)body}")
+          fi
         done
-        value="$words"
         ;;
+      module) _dot_zsh_dump_records+=("m $rest") ;;
+      hash) _dot_zsh_dump_records+=(h) ;;
+      p)
+        [[ $rest != (typeset\ -g|export)(\ -[[:alnum:]]##)#\ _comp_secure(=*|\ *|) ]] || return 1
+        _dot_zsh_dump_records+=("p ${(q)rest}")
+        ;;
+      modules|builtins) ;;
       *) return 1 ;;
     esac
-    records+=("p ${(q)name} ${(q)flags} $value")
   done
-  print -r -- ${(F)records}
+  return 0
 }
 
 _dot_zsh_dump_same() {
   emulate -L zsh
+  setopt extendedglob
+  local element
   local -a full again missing extra
-  full=("${(@ps:\0:)1}")
-  again=("${(@ps:\0:)2}")
-  missing=(${full:|again})
-  extra=(${again:|full})
-  (( ! $#missing && ! $#extra ))
+  full=("${(@ps:\0:)_dot_zsh_dump_full}")
+  again=("${(@ps:\0:)1}")
+  for element in ${full:|again}; do
+    [[ $element == p$'\1'typeset(\ -[[:alnum:]]##)#\ -A* ]] || return 1
+    missing+=("${(j: :)${(@o)${(z)element}}}")
+  done
+  for element in ${again:|full}; do
+    [[ $element == p$'\1'typeset(\ -[[:alnum:]]##)#\ -A* ]] || return 1
+    extra+=("${(j: :)${(@o)${(z)element}}}")
+  done
+  [[ "${(j: :)${(@o)missing}}" == "${(j: :)${(@o)extra}}" ]]
 }
 
 _dot_zsh_dump_replay() {
@@ -283,15 +249,7 @@ _dot_zsh_dump_replay() {
       u) autoload ${_dot_zsh_dump_words[3]:+-$_dot_zsh_dump_words[3]} -- $_dot_zsh_dump_words[2] ;;
       m) zmodload -F $_dot_zsh_dump_words[2] ${_dot_zsh_dump_words[3,-1]} ;;
       h) hash -f ;;
-      p)
-        case $_dot_zsh_dump_words[3] in
-          *[aA])
-            typeset -g$_dot_zsh_dump_words[3] -- $_dot_zsh_dump_words[2]
-            set -A $_dot_zsh_dump_words[2] "${(@)_dot_zsh_dump_words[4,-1]}"
-            ;;
-          *) typeset -g$_dot_zsh_dump_words[3] -- $_dot_zsh_dump_words[2]=$_dot_zsh_dump_words[4] ;;
-        esac
-        ;;
+      p) eval $_dot_zsh_dump_words[2] ;;
     esac
   done
 }
@@ -300,12 +258,17 @@ _dot_zsh_dump_settle() {
   local _dot_zsh_dump_done=$?
   local -A _dot_zsh_dump_options=("${(@kv)options}")
   emulate -L zsh
-  local _dot_zsh_dump_left _dot_zsh_dump_name=$_dot_zsh_dump_began[3].fpath.$_dot_zsh_dump_began[7]
+  local _dot_zsh_dump_name=$_dot_zsh_dump_began[3].fpath.$_dot_zsh_dump_began[7]
   {
-    _dot_zsh_dump_left=$(_dot_zsh_dump_left "$_dot_zsh_dump_full" "$(_dot_zsh_dump_state $_dot_zsh_dump_done)") || return
-    _dot_zsh_dump_replay "$_dot_zsh_dump_left"
-    _dot_zsh_dump_same "$_dot_zsh_dump_full" "$(_dot_zsh_dump_state $_dot_zsh_dump_done)" || return
-    _dot_zsh_dump_write "$_dot_zsh_dump_left"
+    _dot_zsh_dump_left "$(_dot_zsh_dump_state $_dot_zsh_dump_done)"
+    case $? in
+      0)
+        _dot_zsh_dump_replay "${(F)_dot_zsh_dump_records}"
+        _dot_zsh_dump_same "$(_dot_zsh_dump_state $_dot_zsh_dump_done)" || return
+        ;;
+      1) return 1 ;;
+    esac
+    _dot_zsh_dump_write "${(F)_dot_zsh_dump_records}"
   } always {
     _dot_zsh_dump_done=$?
     _dot_zsh_dump_end $_dot_zsh_dump_name $_dot_zsh_dump_done
