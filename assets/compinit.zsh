@@ -198,23 +198,23 @@ _dot_zsh_dump_left() {
   local -a full loaded missing extra records names words attributes
   full=("${(@ps:\0:)1}")
   loaded=("${(@ps:\0:)2}")
-  [[ $full[1] == status$at${at}0 && $loaded[1] == status$at${at}0 ]] || return 1
+  [[ $full[1] == status$'\1\1'0 && $loaded[1] == status$'\1\1'0 ]] || return 1
   missing=(${full:|loaded})
   extra=(${loaded:|full})
   for element in $extra; do
-    kind=${element%%$at*} name=${${element#*$at}%%$at*}
+    kind=${element%%$'\1'*} name=${${element#*$'\1'}%%$'\1'*}
     [[ $kind == entry ]] && kind=type
     (( ${full[(I)$kind$at${(b)name}$at*]} )) || return 1
   done
   for element in $missing; do
-    kind=${element%%$at*} name=${${element#*$at}%%$at*} value=${element#*$at*$at}
+    kind=${element%%$'\1'*} name=${${element#*$'\1'}%%$'\1'*} value=${element#*$'\1'*$'\1'}
     case $kind in
       function)
         if [[ $value != 'builtin autoload -X'* ]]; then
           records+=("f ${(q)name} ${(q)value}")
-        elif [[ $'\n'${full[(r)listed$at*]#*$at$at} == *$'\n'"${(q-)name} () {"$'\n\t# undefined\n\tbuiltin autoload -X'([[:alpha:]]#)$'\n}\n'* ]]; then
+        elif [[ $'\n'${full[(r)listed$at*]#*$'\1\1'} == *$'\n'"${(q-)name} () {"$'\n\t# undefined\n\tbuiltin autoload -X'([[:alpha:]]#)$'\n}\n'* ]]; then
           value=${${(M)value%-X*}#-X}
-          [[ $'\n'${full[(r)listed$at*]#*$at$at} == *$'\n'"${(q-)name} () {"$'\n\t# undefined\n\tbuiltin autoload -X'${value}z$'\n}\n'* ]] && value+=z
+          [[ $'\n'${full[(r)listed$at*]#*$'\1\1'} == *$'\n'"${(q-)name} () {"$'\n\t# undefined\n\tbuiltin autoload -X'${value}z$'\n}\n'* ]] && value+=z
           records+=("u ${(q)name} ${(q)value}")
         else
           return 1
@@ -227,9 +227,9 @@ _dot_zsh_dump_left() {
   done
   for name in ${(u)names}; do
     [[ $name != _comp_secure ]] || return 1
-    type=${${full[(r)type$at${(b)name}$at*]}#*$at*$at}
-    value=${${loaded[(r)type$at${(b)name}$at*]}#*$at*$at}
-    [[ -n $type && ( -z $value || ${value%%-*} == ${type%%-*} ) ]] || return 1
+    type=${${full[(r)type$at${(b)name}$at*]}#*$'\1'*$'\1'}
+    value=${${loaded[(r)type$at${(b)name}$at*]}#*$'\1'*$'\1'}
+    [[ -n $type && ( -z $value || ${value%%-*} == "${type%%-*}" ) ]] || return 1
     flags=
     attributes=(${(s:-:)type})
     for attribute in ${attributes[2,-1]}; do
@@ -243,15 +243,15 @@ _dot_zsh_dump_left() {
       esac
     done
     case ${type%%-*} in
-      scalar) value=${${full[(r)value$at${(b)name}$at*]}#*$at*$at} ;;
-      integer) flags+=i value=${${full[(r)value$at${(b)name}$at*]}#*$at*$at} ;;
-      array) flags+=a value=${${full[(r)value$at${(b)name}$at*]}#*$at*$at} ;;
+      scalar) value=${${full[(r)value$at${(b)name}$at*]}#*$'\1'*$'\1'} ;;
+      integer) flags+=i value=${${full[(r)value$at${(b)name}$at*]}#*$'\1'*$'\1'} ;;
+      array) flags+=a value=${${full[(r)value$at${(b)name}$at*]}#*$'\1'*$'\1'} ;;
       association)
         flags+=A
         words=()
-        for element in ${(M)full:#entry$at${(b)name}$at*}; do
-          element=${element#*$at*$at}
-          words+=("${(q)element%%$at*}" "${(q)element#*$at}")
+        for element in ${(M)full:#entry$'\1'${(b)name}$'\1'*}; do
+          element=${element#*$'\1'*$'\1'}
+          words+=("${(q)element%%$'\1'*}" "${(q)element#*$'\1'}")
         done
         value="$words"
         ;;
