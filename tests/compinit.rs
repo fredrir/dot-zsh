@@ -1128,13 +1128,18 @@ fn a_module_the_audit_loads_is_loaded_by_a_loaded_dump() {
     );
 }
 
-// the two runs the stamp is made from are then a second apart, and `SECONDS` says so
+// the listings a stamp is made from are taken at different times, and by different processes
 #[test]
-fn an_audit_that_takes_a_second_is_stamped_like_any_other() {
-    let root = audits("sleep 1.1");
+fn what_a_shell_holds_is_listed_the_same_a_second_later_and_in_a_copy() {
+    let root = with_omz(&plain(COMPLETIONS, "compinit"));
     assert!(build(root.path()).success());
-    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", FULL));
-    assert_eq!(startup(root.path(), true), comps("_fixturecmd:", LOADED));
+    let script = "source zsh/rc.zsh
+_dot_zsh_dump_first=$(_dot_zsh_dump_state 0)
+sleep 1.1
+: $RANDOM
+_dot_zsh_dump_later=$(: $(:); _dot_zsh_dump_state 0)
+[[ -n $_dot_zsh_dump_first && $_dot_zsh_dump_first == $_dot_zsh_dump_later ]] && print same";
+    assert_eq!(shell(root.path(), true, &[], script).stdout, "same\n");
 }
 
 #[test]
