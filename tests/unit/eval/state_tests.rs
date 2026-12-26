@@ -809,3 +809,18 @@ fn a_function_is_followed_only_under_the_emulation_it_was_defined_under() {
     );
     assert!(state.opaque("f", true) && state.functions.contains_key("f"));
 }
+
+#[test]
+fn a_function_code_elsewhere_may_have_set_is_one_the_build_has_not_read_or_none() {
+    let mut state = state();
+    state.define_function("f", defined("/one"));
+    state.may_be_function("f");
+    state.may_be_function("g");
+    for name in ["f", "g"] {
+        assert!(
+            state.opaque(name, false) && !state.opaque(name, true),
+            "{name}"
+        );
+        assert!(state.perhaps(name).is_none());
+    }
+}

@@ -704,6 +704,18 @@ impl State {
         }
     }
 
+    /// Notes that `name` may have been made a function the build has not
+    /// read, or removed, by code that ran elsewhere.
+    pub(crate) fn may_be_function(&mut self, name: &str) {
+        let elsewhere = Perhaps {
+            bodies: Vec::new(),
+            unread: true,
+            absent: true,
+        };
+        let cases = self.cases(name).join(elsewhere);
+        self.define_perhaps(name, cases);
+    }
+
     pub(crate) fn any_function(&self) -> bool {
         self.opaque.any
     }

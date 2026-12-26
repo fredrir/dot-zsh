@@ -313,6 +313,15 @@ pub(super) struct Recorded {
     names: Names,
 }
 
+impl Recorded {
+    /// The names the stretch set, whatever it set them to.
+    pub(super) fn set(&self) -> BTreeSet<Key> {
+        let sets = |touch: &Touch| matches!(touch, Touch::Define | Touch::Queued(_));
+        let events = self.events.iter().filter(|(touch, _)| sets(touch));
+        events.map(|(_, key)| key.clone()).collect()
+    }
+}
+
 pub(super) struct Began {
     events: usize,
     names: Option<Names>,

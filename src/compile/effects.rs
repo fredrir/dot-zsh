@@ -9,11 +9,12 @@ use super::changes::runs_code;
 use super::ledger::{Key, Namespace, Touch, wild};
 use crate::diag::{Diagnostic, Unknowable};
 use crate::eval::expand::{Env, Var};
+use crate::eval::shared::Shared;
 use crate::syntax::edits::Edits;
 use crate::syntax::known::Known;
 use crate::syntax::walk;
 
-const SETTLE: usize = 8;
+pub(super) const SETTLE: usize = 8;
 
 pub(super) struct BeforeStatement {
     reported: usize,
@@ -171,6 +172,27 @@ impl Compiler {
                 _ => {}
             }
         }
+    }
+
+    /// What code that ran elsewhere and set these names leaves of the
+    /// state: each of them unknown.
+    pub(super) fn set_elsewhere(&mut self, set: &[(Touch, Key)]) {
+        self.alias_touches(set, false);
+        self.apply(set);
+        let state = &mut self.progress.state;
+        for (_, (kind, name)) in set {
+            match kind {
+                Namespace::Alias if state.aliases.contains(name) => {
+                    state.aliases.remove(name);
+                }
+                Namespace::Function if !wild(name) => state.may_be_function(name),
+                _ => {}
+            }
+        }
+        if set.iter().any(|(_, (_, name))| wild(name)) {
+            state.aliases = Shared::default();
+        }
+        state.set_positional(None);
     }
 
     pub(super) fn settle_loop(&mut self, pass: impl Fn(&mut Self, &mut Edits)) {

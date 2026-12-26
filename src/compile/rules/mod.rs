@@ -24,6 +24,9 @@ use crate::syntax::walk;
 
 const RECURSION: usize = 8;
 
+// more files than this under one pattern are not each followed in turn
+const MOST_FILES: usize = 256;
+
 pub(super) use generic::{Place, discards_stderr, eval, remove, source, substitute, text};
 pub(super) use helpers::{BUNDLED_DEFER, Helper, bundled_queue, cached_eval, helper};
 pub(super) use omz::omz_source;
@@ -194,6 +197,47 @@ impl Compiler {
             .then(|| expand::scalar(word, &Wild(&self.progress.state)))
             .flatten()
             .filter(|shape| shape.contains(WILD))
+    }
+
+    /// The words a loop over one pattern may give its parameter, where the
+    /// build did not expand the pattern because it does not know in what
+    /// order the files come: every file of the directory the pattern may
+    /// name, and the pattern itself, which the loop is given where no file
+    /// matches. The pattern is plain text, once its parameters are read,
+    /// with `*` and `?` in its last part, which no option reads as more
+    /// than that; with `case_glob` off it would name files spelled otherwise.
+    pub(super) fn pattern_files(&self, words: &[Word]) -> Option<Vec<String>> {
+        let [word] = words else {
+            return None;
+        };
+        let state = &self.progress.state;
+        let braced = word.parts().is_none_or(|parts| !parts.braces.is_empty());
+        let text = expand::scalar(word, state).filter(|_| !braced)?;
+        let (dir, name) = text.rsplit_once('/')?;
+        let fixed = |part: &str| part.bytes().all(quote::is_plain);
+        let wild = name.contains(['*', '?']) && !name.contains("**");
+        let cased = state.option(Opt::CaseGlob) == Some(true);
+        let plain = text.starts_with('/') && fixed(dir) && name.split(['*', '?']).all(fixed);
+        if !(plain && wild && cased) {
+            return None;
+        }
+        let pattern = glob::Pattern::new(name).ok()?;
+        let entries = match observe::read_dir_matching(Path::new(dir), name) {
+            Ok(entries) => entries.collect(),
+            Err(_) if !observe::exists(Path::new(dir)) => Vec::new(),
+            Err(_) => return None,
+        };
+        let mut files = vec![text.clone()];
+        for entry in entries {
+            let found = entry.ok()?.file_name();
+            let found = found.to_str()?;
+            if pattern.matches(found) {
+                files.push(format!("{dir}/{found}"));
+            }
+        }
+        files.sort();
+        files.dedup();
+        (files.len() <= MOST_FILES).then_some(files)
     }
 
     /// Where `compinit` with these arguments keeps its dump. A path the

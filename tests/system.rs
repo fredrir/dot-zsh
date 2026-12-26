@@ -898,3 +898,92 @@ fn a_global_zshrc_runs_beside_an_emulated_zprofile() {
         );
     }
 }
+
+fn knowing(root: &Path, names: &str) {
+    let config = root.join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let system = "ambient = [\"HOME\"]\npath_helper_root";
+    assert!(text.contains(system));
+    let known = format!("ambient = [\"HOME\", {names}]\npath_helper_root");
+    fs::write(config, text.replace(system, &known)).unwrap();
+}
+
+const LOCALE: &str = r#"if [ -z "$LANG" ]; then
+  if [ -n "$XDG_CONFIG_HOME" ] && [ -r "$XDG_CONFIG_HOME/locale.conf" ]; then
+    . "$XDG_CONFIG_HOME/locale.conf"
+  fi
+fi
+LANG=${LANG:-C.UTF-8}
+export LANG
+"#;
+
+#[test]
+fn the_note_names_the_file_and_line_the_reading_stops_at() {
+    let scripts = [
+        ("a.sh", "export TOOL_HOME=/emulated\n"),
+        ("B.sh", LOCALE),
+        ("c.sh", "alias hello='print -r -- hi'\n"),
+    ];
+    let root = emulated(PROFILE, &scripts);
+    append(&root.path().join("zsh/rc.zsh"), "print -r -- compiled\n");
+    let built = build(root.path());
+    assert!(built.success() && guard(root.path()).exists(), "{built:?}");
+    let stopped = format!(
+        "{}:3: .: XDG_CONFIG_HOME unknown; nothing known after it\n",
+        root.path().join("etc/profile.d/B.sh").display()
+    );
+    assert!(built.stderr.contains(&stopped), "{built:?}");
+    assert!(!bundle_text(root.path()).contains("\nprint -r -- compiled\n"));
+    every_shell(root.path(), &[("LANG", "en_US.UTF-8")]);
+
+    knowing(root.path(), "\"LANG\"");
+    let known = Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
+        .arg("--config")
+        .arg(root.path().join("config.toml"))
+        .home(root.path())
+        .env("PATH", search_path(root.path()))
+        .env("LANG", "en_US.UTF-8")
+        .run();
+    assert!(known.success(), "{known:?}");
+    assert!(
+        !known.stderr.contains("nothing known after it"),
+        "{known:?}"
+    );
+    assert!(bundle_text(root.path()).contains("\nprint -r -- compiled\n"));
+    let login = every_shell(root.path(), &[("LANG", "en_US.UTF-8")]);
+    assert!(login.contains("compiled\n"), "{login}");
+}
+
+#[test]
+fn files_a_pattern_names_under_another_emulation_are_each_read_once_in_any_order() {
+    let scripts = [
+        (
+            "a.sh",
+            "first=${first:-a}\n[ -n \"$from_b\" ] && order+=(a-after-B)\nfrom_a=1\n",
+        ),
+        (
+            "B.sh",
+            "first=${first:-B}\n[ -n \"$from_a\" ] && order+=(B-after-a)\nfrom_b=1\n",
+        ),
+    ];
+    let profile = "for script in @/etc/profile.d/*.sh; do\n  test -r \"$script\" && . \"$script\"\ndone\n[ -n \"$from_a$from_b\" ] && order+=(first:$first)\n";
+    let root = emulated(profile, &scripts);
+    let built = build(root.path());
+    assert!(built.success() && guard(root.path()).exists(), "{built:?}");
+    assert!(
+        !built.stderr.contains("nothing known after it"),
+        "{built:?}"
+    );
+    for locale in ["C", "en_US.UTF-8"] {
+        let ran = every_shell(root.path(), &[("LC_ALL", locale)]);
+        let first_a = ran.contains("order=zprofile B-after-a first:a read");
+        let first_b = ran.contains("order=zprofile a-after-B first:B read");
+        assert!(first_a != first_b, "{locale}: {ran}");
+    }
+
+    fs::remove_file(root.path().join("etc/profile.d/a.sh")).unwrap();
+    fs::remove_file(root.path().join("etc/profile.d/B.sh")).unwrap();
+    assert!(build(root.path()).success());
+    let ran = every_shell(root.path(), &[]);
+    assert!(ran.contains("order=zprofile read profile"), "{ran}");
+}

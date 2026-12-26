@@ -480,6 +480,7 @@ Text zsh reads while an emulation other than its own is in effect is the code of
 | Options | `setopt`, `unsetopt`, `set` with options, an assignment to `options`, and `emulate` of another mode without `-c` are code the build cannot read: zsh reads what follows by options the build asked nothing about. `emulate zsh`, with `-L` or `-R` or neither, ends the emulation. |
 | Errors | Under `sh` and `ksh` an error ends the file being read where it does under zsh's own, and also where `.` or `source` finds no file, and where a special builtin or `exec` cannot make a redirection. Under `csh`, where reading an unset parameter is an error, under `sh` or `ksh` with a `-o` or `+o`, and under an emulation the build cannot name, any statement may be the last its text runs. |
 | `trap CODE EXIT` in a function | May run at any time: `sh` and `ksh` run it when the shell exits. |
+| `for name in /dir/*.sh` | The files in the locale's order when the build knows the order (see [What a build fixes](#what-a-build-fixes)), each pass followed in turn. Otherwise one pass for each file there is and one for the pattern itself, which the loop is given where it names no file, in no order: a pass starts from where the loop started, with every name the other passes set unknown. The pattern is plain text and known parameters, with `*` or `?` in its last part. |
 
 What the build reads of such a file is its text when the build ran, as for an inlined file; see [What a build fixes](#what-a-build-fixes).
 
