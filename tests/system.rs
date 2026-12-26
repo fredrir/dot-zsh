@@ -955,6 +955,55 @@ fn the_note_names_the_file_and_line_the_reading_stops_at() {
 }
 
 #[test]
+fn a_file_that_sets_an_emulation_for_what_it_reads_next_stays_as_zsh_reads_it() {
+    let root = fixture();
+    let part = root.path().join("zsh/part.zsh");
+    fs::write(
+        root.path().join("zsh/part.sh"),
+        "alias hello='print -r -- hi'\nwords='c d'\n",
+    )
+    .unwrap();
+    append(
+        &root.path().join("zsh/rc.zsh"),
+        "source $CONF/part.zsh\nhello\nfor word in $words; do order+=(out:$word); done\n",
+    );
+    let window = "order+=(part)\nemulate sh\n. $CONF/part.sh\nfor word in $words; do order+=(in:$word); done\nemulate zsh\n";
+    fs::write(&part, window).unwrap();
+    let built = build(root.path());
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(bundle.contains(&format!("{window}}} always")), "{bundle}");
+    assert!(bundle.contains("\nprint -r -- hi\n"), "{bundle}");
+    let ran = same(root.path(), "-fic", &[]);
+    assert!(
+        ran.contains("hi\n") && ran.contains(" rc part in:c in:d out:c d late"),
+        "{ran}"
+    );
+
+    // the build asks about the file as a whole, so one zsh reads otherwise anywhere stays a file
+    let after = format!("{window}{{ print -r -- braces }}\n");
+    let within = window.replace("emulate zsh\n", "{ print -r -- braces }\nemulate zsh\n");
+    for text in [&after, &within] {
+        fs::write(&part, text).unwrap();
+        let built = build(root.path());
+        let left = format!(
+            "{}: zsh reads it otherwise under the emulation in effect; left to runtime\n",
+            part.display()
+        );
+        assert!(built.stderr.contains(&left), "{built:?}");
+        let bundle = bundle_text(root.path());
+        assert!(bundle.contains("source $CONF/part.zsh") && !bundle.contains("braces"));
+    }
+    fs::write(&part, after).unwrap();
+    assert!(build(root.path()).success());
+    let ran = same(root.path(), "-fic", &[]);
+    assert!(
+        ran.contains("braces\n") && ran.contains(" rc part in:c in:d out:c d late"),
+        "{ran}"
+    );
+}
+
+#[test]
 fn files_a_pattern_names_under_another_emulation_are_each_read_once_in_any_order() {
     let scripts = [
         (

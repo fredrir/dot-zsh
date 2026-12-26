@@ -464,14 +464,14 @@ What the build knows after code runs, for the decisions above:
 | --- | --- |
 | `emulate [-R] MODE [-o NAME]... -c CODE` | zsh runs `CODE` as `eval` runs its text, under the emulation, and puts every option back when the code has run, however it ends: at its last statement, at an error, at a `return`. The build does the same: the options are what they were, and what the code sets otherwise stays set. The statement stays as written. `CODE` the build cannot compute is [code the build cannot read](#code-the-build-cannot-read), and the options are still what they were. A `return` in `CODE` ends the file the statement stands in, as in the text of an `eval`. |
 | `emulate -L MODE` in a function | Holds until the function returns. So does `emulate ksh` there, which sets `local_options`. |
-| `emulate MODE` elsewhere | Holds for what zsh reads next, the rest of its file included, until `emulate zsh`. A global startup file is left to zsh (see [Global startup files](#global-startup-files)). In any other file the statements after it are compiled as under zsh's own emulation. |
+| `emulate MODE` elsewhere | Holds for what zsh reads next, the rest of its file included, until `emulate zsh`. The bundle is parsed once, under zsh's own emulation, so a file whose text zsh reads otherwise under `MODE` stays a `source`, and a global startup file is left to zsh (see [Global startup files](#global-startup-files)). The build asks about the file as a whole. In the target's `source` file itself the statements after it are compiled as written, whatever zsh makes of them under `MODE`. |
 | Any other spelling, as `-L` with `-c`, or words the build cannot read | Code the build cannot read; without `-c`, an emulation the build cannot name. |
 
 Text zsh reads while an emulation other than its own is in effect is the code of a `-c`, the rest of a function after `emulate -L`, and every file sourced there. zsh reads it by other rules than the build's, so the build reads it for the names it may set:
 
 | Part | Under another emulation |
 | --- | --- |
-| Files | A file sourced there stays a `source`: zsh parses it under the emulation when it runs. |
+| Statements | Stay as written: no test is cut, no command folded, no file compiled into the bundle. |
 | Parsing | A text is followed only when zsh makes the same function of it under the emulation and under its own. The build asks zsh once for each text and keeps the answer in the [build cache](#build-cache); zsh reads the text first with `no_exec`, so none of it runs. Text zsh reads otherwise, as `{ cmd }` without a `;` under `sh`, is code the build cannot read: `<file>: zsh reads it otherwise under the emulation in effect; left to runtime`. So is any text when zsh is not found, and text of more than 96 KiB. |
 | Parameters | One the text assigns is unknown, whatever it is assigned. An assignment in front of a command is unknown after the command: `sh` and `ksh` keep it after a function or a special builtin. |
 | Words and tests | Read by the options the emulation sets, from parameters the text has not assigned, as `[ -z "$LANG" ]` with `LANG` in `[system].ambient`. |

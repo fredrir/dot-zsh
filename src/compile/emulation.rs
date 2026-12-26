@@ -98,7 +98,7 @@ impl Compiler {
 
     // whether the emulation holds for what zsh reads after the statement: the rest of its
     // file, which the bundle would hold parsed under zsh's own
-    fn emulation_stays(&self) -> bool {
+    pub(super) fn emulation_stays(&self) -> bool {
         let state = &self.progress.state;
         let local = state.in_function() && state.options.get(Opt::LocalOptions) == Some(true);
         state.emulated() && !local
@@ -172,6 +172,23 @@ impl Compiler {
             return false;
         };
         probe::reads_alike(&zsh, &words, &script.text, &mut self.folder)
+    }
+
+    /// A statement of this text has put another emulation in effect, and
+    /// zsh reads the rest of the text under it. Compiled into the bundle the
+    /// text would have been parsed under zsh's own, so a text zsh reads
+    /// otherwise there stays a file for zsh to read. One that is not
+    /// compiled is not followed either.
+    pub(super) fn emulation_begins(&mut self, script: &Script, cx: &Cx) {
+        if self.reads_alike(script) {
+            return;
+        }
+        if cx.analysis {
+            self.lose("emulate", Unknowable::Emulated);
+            self.unknown_code();
+        } else {
+            self.misread.get_or_insert(Declined::Emulated);
+        }
     }
 
     /// A call under another emulation of a function the build would follow

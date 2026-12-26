@@ -136,6 +136,7 @@ pub(crate) struct Compiler {
     returns: returns::Hidden,
     stops: bool,
     emulating: usize,
+    misread: Option<Declined>,
 }
 
 impl Compiler {
@@ -164,6 +165,7 @@ impl Compiler {
             returns: returns::Hidden::default(),
             stops: false,
             emulating: 0,
+            misread: None,
         }
     }
 
@@ -315,6 +317,7 @@ impl Compiler {
         });
         let barriers = self.progress.ledger.barriers.len();
         let outer = self.returns.enter();
+        let misread = self.misread.take();
         let (ended, left) = self.sourcing(|this| {
             this.without_loop_control(|this| match whole {
                 true => {
@@ -331,8 +334,12 @@ impl Compiler {
         if let Some(zero) = zero {
             self.progress.state.set_zero(zero);
         }
+        let misread = std::mem::replace(&mut self.misread, misread);
         if cx.analysis {
             return Ok(String::new());
+        }
+        if let Some(reason) = misread.filter(|_| cx.mode != Mode::Root) {
+            return Err(reason);
         }
         let returns = returns_rewritten(script, &edits, hidden, cx.mode)?;
         let scan = scan::within(&script.program.lists, 0);
@@ -346,18 +353,7 @@ impl Compiler {
         if stray_prompt {
             return Err(Declined::PromptReference);
         }
-        let names_zero = scan
-            .zero_refs
-            .iter()
-            .any(|zero| zero.form == ZeroForm::Name);
-        let zero = match (names_zero, cx.mode, cx.origin) {
-            (false, _, _) => None,
-            (true, Mode::Startup, _) => Some("$ZSH_ARGZERO".to_string()),
-            (true, Mode::Root, _) | (true, _, None) => {
-                return Err(Declined::ZeroWithoutSource);
-            }
-            (true, _, Some(origin)) => Some(quote::word(&origin.to_string_lossy())),
-        };
+        let zero = zero_named(&scan, cx)?;
         let skeleton = edits.skeleton(script);
         if skeleton != script.text {
             script::parse(&skeleton).map_err(Declined::Rewritten)?;
@@ -491,6 +487,20 @@ fn called_to_complete(word: &str, against: Option<&str>) -> bool {
     let top = matches!(word.trim_matches('"'), "$funcstack[1]" | "${funcstack[1]}");
     let function = against.map(|name| name.trim_matches(['"', '\'']));
     top && function.is_some_and(|name| name.starts_with('_') && name.bytes().all(quote::is_plain))
+}
+
+// what `$0` is where the text of a file names it
+fn zero_named(scan: &scan::Scan, cx: &Cx) -> Result<Option<String>, Declined> {
+    let named = scan
+        .zero_refs
+        .iter()
+        .any(|zero| zero.form == ZeroForm::Name);
+    match (named, cx.mode, cx.origin) {
+        (false, _, _) => Ok(None),
+        (true, Mode::Startup, _) => Ok(Some("$ZSH_ARGZERO".to_string())),
+        (true, Mode::Root, _) | (true, _, None) => Err(Declined::ZeroWithoutSource),
+        (true, _, Some(origin)) => Ok(Some(quote::word(&origin.to_string_lossy()))),
+    }
 }
 
 // How many returns of a file the text layer rewrote; a file compiled into the bundle may hold no other.

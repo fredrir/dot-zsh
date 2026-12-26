@@ -175,7 +175,8 @@ impl Compiler {
         let state = &self.progress.state;
         let shipped = state.opaque("compinit", true) && !state.functions.contains_key("compinit");
         let bare = simple.assigns.is_empty() && simple.redirects.is_empty();
-        if !(rewrite && shipped && bare) || cx.analysis {
+        // under another emulation the call stays as written
+        if !(rewrite && shipped && bare) || cx.analysis || state.emulated() {
             return None;
         }
         let text = compinit::guarded(&walk::words(simple), self.getent())?;
