@@ -337,6 +337,14 @@ pub enum Unknowable {
     Alias(Unexpanded),
     #[error("may change any name")]
     AnyName,
+    #[error("text zsh reads otherwise under the emulation in effect")]
+    Emulated,
+    #[error("sets options under another emulation")]
+    OptionsEmulated,
+    #[error("function defined under another emulation than its call")]
+    FunctionEmulated,
+    #[error("alias named as a reserved word, under another emulation")]
+    AliasEmulated,
 }
 
 impl Unexpanded {
@@ -373,8 +381,10 @@ pub enum Declined {
     Read(io::Error),
     #[error("{0}")]
     Parse(ParseError),
-    #[error("emulate is not modeled")]
+    #[error("emulate sets another emulation for what zsh reads next")]
     Emulate,
+    #[error("zsh reads it otherwise under the emulation in effect")]
+    Emulated,
     #[error("rc_quotes on or not known")]
     RcQuotes,
     #[error("_{0}: zstyle set for it")]

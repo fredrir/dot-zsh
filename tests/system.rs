@@ -25,6 +25,9 @@ if [[ -o interactive ]]; then
 fi
 print -r -- "order=$order late=${late-unset} tool=${TOOL_HOME-unset} flag=${_dot_zsh_rcs-unset} global=$options[globalrcs] path=$PATH man=${MANPATH-unset}""#;
 
+// an emulation set for the statements after it, which the bundle would hold parsed under zsh's own
+const OUTLASTING: &str = "emulate sh\norder+=(zprofile)\nemulate zsh\n";
+
 fn zprofile() -> String {
     let path_helper = if cfg!(target_os = "macos") {
         "eval `path_helper -s`\n"
@@ -193,17 +196,13 @@ fn an_uncompilable_global_file_keeps_every_global_file_with_zsh() {
     let root = fixture();
     assert!(build(root.path()).success());
     assert!(guard(root.path()).exists());
-    fs::write(
-        root.path().join("sys/zprofile"),
-        "emulate sh -c true\norder+=(zprofile)\n",
-    )
-    .unwrap();
+    fs::write(root.path().join("sys/zprofile"), OUTLASTING).unwrap();
     let built = build(root.path());
     assert!(built.success(), "{built:?}");
     assert!(
-        built
-            .stderr
-            .contains("emulate is not modeled; global startup files left to zsh"),
+        built.stderr.contains(
+            "emulate sets another emulation for what zsh reads next; global startup files left to zsh"
+        ),
         "{}",
         built.stderr
     );
@@ -279,11 +278,7 @@ fn aliases_a_global_file_sets_expand_as_zsh_reads_the_sources() {
         assert!(same_as_text(root.path(), flags).contains("greeted\n"));
     }
 
-    fs::write(
-        root.path().join("sys/zprofile"),
-        "emulate sh -c true\norder+=(zprofile)\n",
-    )
-    .unwrap();
+    fs::write(root.path().join("sys/zprofile"), OUTLASTING).unwrap();
     let kept = build(root.path());
     assert!(
         kept.stderr.contains("global startup files left to zsh"),
@@ -467,5 +462,439 @@ fn the_ctype_codeset_comes_from_langinfo_like_locale_prints_it() {
         let env = [("LANG", lang), ("LC_ALL", ""), ("LC_CTYPE", "")];
         let order = same(root.path(), "-fic", &env);
         assert_eq!(order.contains("zshrc utf8 rc"), utf8, "{lang}: {order}");
+    }
+}
+
+// A global zprofile as Arch has it, over a profile of its own: `@` stands for the fixture's root.
+fn emulated(profile: &str, scripts: &[(&str, &str)]) -> tempfile::TempDir {
+    let root = fixture();
+    let path = root.path();
+    let placed = |text: &str| text.replace('@', &path.display().to_string());
+    fs::create_dir_all(path.join("etc/profile.d")).unwrap();
+    fs::write(path.join("etc/profile"), placed(profile)).unwrap();
+    for (name, text) in scripts {
+        fs::write(path.join("etc/profile.d").join(name), placed(text)).unwrap();
+    }
+    let zprofile = "order+=(zprofile)\nemulate sh -c 'source @/etc/profile'\norder+=(read)\n";
+    fs::write(path.join("sys/zprofile"), placed(zprofile)).unwrap();
+    root
+}
+
+const PROFILE: &str = r#"append_path () {
+    case ":$PATH:" in
+        *:"$1":*)
+            ;;
+        *)
+            PATH="${PATH:+$PATH:}$1"
+    esac
+}
+append_path '/profile/bin'
+export PATH
+if test -d @/etc/profile.d/; then
+	for script in @/etc/profile.d/*.sh; do
+		test -r "$script" && . "$script"
+	done
+	unset script
+fi
+unset -f append_path
+if test "$BASH" && test -r @/etc/bashrc; then
+	. @/etc/bashrc
+fi
+"#;
+
+fn compiled(built: &Ran, root: &Path) {
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    assert!(built.stdout.contains("system compiled"), "{built:?}");
+    assert!(guard(root).exists());
+}
+
+fn every_shell(root: &Path, extra: &[(&str, &str)]) -> String {
+    for flags in ["-fic", "-flc", "-fc"] {
+        same(root, flags, extra);
+    }
+    same(root, "-filc", extra)
+}
+
+#[test]
+fn code_emulate_runs_stays_as_written_and_its_files_are_read_for_what_they_set() {
+    let split =
+        "words='a b'\nfor word in $words; do split=\"$split$word,\"; done\norder+=(\"$split\")\n";
+    let bash = "[ -n \"${BASH_VERSION:-}\" ] || return 0\norder+=(bash)\nshopt -q promptvars || return 0\n";
+    let scripts = [
+        ("10-split.sh", split),
+        ("20-bash.sh", bash),
+        (
+            "30-path.sh",
+            "export() { order+=(function); }\nappend_path '/script/bin'\nexport late=emulated\n",
+        ),
+    ];
+    let root = emulated(PROFILE, &scripts);
+    fs::write(root.path().join("etc/bashrc"), "order+=(bashrc)\n").unwrap();
+    append(&root.path().join("zsh/rc.zsh"), "print -r -- compiled\n");
+    let built = build(root.path());
+    compiled(&built, root.path());
+    let bundle = bundle_text(root.path());
+    let kept = format!(
+        "emulate sh -c 'source {}/etc/profile'\n",
+        root.path().display()
+    );
+    assert!(bundle.contains(&kept), "{bundle}");
+    assert!(bundle.contains("\nprint -r -- compiled\n"), "{bundle}");
+    assert!(!bundle.contains("append_path"), "{bundle}");
+    let login = every_shell(root.path(), &[]);
+    assert!(
+        login.contains("order=zprofile a,b, read profile zshrc rc late=emulated tool=/tool"),
+        "{login}"
+    );
+    assert!(login.contains(":/profile/bin:/script/bin "), "{login}");
+    let bash = every_shell(root.path(), &[("BASH", "1"), ("BASH_VERSION", "5")]);
+    assert!(
+        bash.contains("order=zprofile a,b, bash bashrc read"),
+        "{bash}"
+    );
+}
+
+#[test]
+fn an_alias_emulated_code_sets_is_expanded_as_zsh_reads_the_sources() {
+    let root = fixture();
+    append(
+        &root.path().join("sys/zshrc"),
+        "emulate sh -c 'alias greet=\"print -r -- greeted\"'\nemulate sh -c '[ -n \"$MAYBE\" ] && alias maybe=\"print -r -- maybe-ran\"'\n",
+    );
+    append(&root.path().join("zsh/rc.zsh"), "greet\nmaybe\n");
+    let built = build(root.path());
+    assert!(built.success() && guard(root.path()).exists(), "{built:?}");
+    for flags in ["-fic", "-filc"] {
+        for maybe in ["", "1"] {
+            let extra = [("MAYBE", maybe)];
+            let ran = same(root.path(), flags, &extra);
+            assert!(ran.contains("greeted\n"), "{ran}");
+            assert_eq!(ran.contains("maybe-ran\n"), !maybe.is_empty(), "{ran}");
+            let _ = fs::remove_file(root.path().join(".cache/build/zshrc.zsh.zwc"));
+            assert_eq!(same(root.path(), flags, &extra), ran);
+        }
+    }
+
+    let login = emulated("alias hello='print -r -- hi'\n", &[]);
+    append(&login.path().join("zsh/rc.zsh"), "hello\n");
+    assert!(build(login.path()).success());
+    assert!(same(login.path(), "-filc", &[]).contains("hi\n"));
+    assert!(!same(login.path(), "-fic", &[]).contains("hi\n"));
+}
+
+#[test]
+fn the_options_emulate_sets_for_its_code_end_with_the_code() {
+    for code in [
+        "emulate zsh -c 'setopt sh_word_split no_aliases; for word in $words; do order+=(in:$word); done'",
+        "emulate sh -c 'for word in $words; do order+=(in:$word); done'",
+        "emulate -R sh -o glob_dots -c 'for word in $words; do order+=(in:$word); done'",
+        "emulate sh -c 'for word in $words; do order+=(in:$word); done; : /nonexistent/file; . /nonexistent/file; order+=(not)'",
+        "emulate sh -c 'emulate ksh; for word in $words; do order+=(in:$word); done'",
+        "split() { setopt sh_word_split }\nemulate zsh -c 'split; for word in $words; do order+=(in:$word); done'",
+    ] {
+        let root = fixture();
+        let after =
+            "for word in $words; do order+=(out:$word); done\nalias say='print -r -- said'\n";
+        fs::write(
+            root.path().join("sys/zshrc"),
+            format!("order+=(zshrc)\nwords='a b'\n{code}\n{after}"),
+        )
+        .unwrap();
+        append(&root.path().join("zsh/rc.zsh"), "say\n");
+        let built = build(root.path());
+        assert!(
+            built.success() && guard(root.path()).exists(),
+            "{code}: {built:?}"
+        );
+        let ran = same(root.path(), "-fic", &[]);
+        assert!(
+            ran.contains("said\norder=zshrc in:a in:b out:a b rc late"),
+            "{code}: {ran}"
+        );
+        same(root.path(), "-filc", &[]);
+    }
+}
+
+#[test]
+fn a_return_in_the_code_emulate_runs_leaves_the_global_files_to_zsh() {
+    let root = fixture();
+    fs::write(
+        root.path().join("sys/zprofile"),
+        "order+=(zprofile)\nemulate sh -c 'order+=(in); [ -n \"$STOP\" ] && return 3; order+=(on)'\norder+=(after)\n",
+    )
+    .unwrap();
+    let built = build(root.path());
+    assert!(
+        built
+            .stderr
+            .contains("top-level return not rewritable; global startup files left to zsh"),
+        "{built:?}"
+    );
+    assert!(!guard(root.path()).exists());
+    let stopped = same(root.path(), "-filc", &[("STOP", "1")]);
+    assert!(
+        stopped.contains("order=zprofile in profile zshrc rc"),
+        "{stopped}"
+    );
+    let ran = same(root.path(), "-filc", &[]);
+    assert!(ran.contains("order=zprofile in on after profile"), "{ran}");
+
+    let sourced = emulated(
+        "order+=(file)\n[ -n \"$STOP\" ] && return 3\norder+=(on)\n",
+        &[],
+    );
+    compiled(&build(sourced.path()), sourced.path());
+    let stopped = every_shell(sourced.path(), &[("STOP", "1")]);
+    assert!(
+        stopped.contains("order=zprofile file read profile"),
+        "{stopped}"
+    );
+    let ran = every_shell(sourced.path(), &[]);
+    assert!(ran.contains("order=zprofile file on read profile"), "{ran}");
+}
+
+#[test]
+fn a_function_emulated_code_defines_runs_as_zsh_runs_it() {
+    let root = fixture();
+    let code = "emulate sh -c 'count() { set -- $words; order+=(n$#); }'";
+    fs::write(
+        root.path().join("sys/zshrc"),
+        format!("order+=(zshrc)\nwords='a b'\n{code}\ncount\nset -- $words\norder+=(z$#)\n"),
+    )
+    .unwrap();
+    let built = build(root.path());
+    assert!(built.success() && guard(root.path()).exists(), "{built:?}");
+    let unread =
+        ": count: function defined under another emulation than its call; nothing known after it";
+    assert!(built.stderr.contains(unread), "{built:?}");
+    for flags in ["-fic", "-filc"] {
+        let ran = same(root.path(), flags, &[]);
+        assert!(ran.contains("zshrc n2 z1 rc late"), "{ran}");
+    }
+
+    // a function named as a builtin is what the code runs; one named as a reserved word is not
+    let shadowed = "emulate sh -c 'unset() { order+=(function); }; unset words; unfunction unset; export() { order+=(reserved); }; export late=$words'";
+    fs::write(
+        root.path().join("sys/zshrc"),
+        format!("order+=(zshrc)\nwords='a b'\n{shadowed}\n[[ -n $words ]] && order+=(set)\n"),
+    )
+    .unwrap();
+    let built = build(root.path());
+    compiled(&built, root.path());
+    assert!(bundle_text(root.path()).contains("[[ -n $words ]] && order+=(set)\n"));
+    let ran = same(root.path(), "-fic", &[]);
+    assert!(
+        ran.contains("order=zshrc function set rc late=a b "),
+        "{ran}"
+    );
+}
+
+#[test]
+fn code_emulate_is_given_at_runtime_leaves_the_options_and_nothing_else_known() {
+    let root = fixture();
+    fs::write(
+        root.path().join("sys/zshrc"),
+        "order+=(zshrc)\nwords='a b'\nemulate sh -c \"$CODE\"\nfor word in $words; do order+=(out:$word); done\n",
+    )
+    .unwrap();
+    let built = build(root.path());
+    assert!(
+        built.stderr.contains(
+            "a command or eval the build cannot read may return; global startup files left to zsh"
+        ),
+        "{built:?}"
+    );
+    assert!(!guard(root.path()).exists());
+    let code = "words='c d'; setopt sh_word_split";
+    let ran = same(root.path(), "-fic", &[("CODE", code)]);
+    assert!(ran.contains("order=zshrc out:c d rc"), "{ran}");
+    let ran = same(root.path(), "-fic", &[]);
+    assert!(ran.contains("order=zshrc out:a b rc"), "{ran}");
+    let returned = same(root.path(), "-fic", &[("CODE", "return 3")]);
+    assert!(returned.contains("order=zshrc rc"), "{returned}");
+
+    fs::write(
+        root.path().join("zsh/part.zsh"),
+        "seen=1\nemulate sh -c \"$CODE\"\nfor word in $words; do order+=(out:$word); done\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("sys/zshrc"),
+        "order+=(zshrc)\nwords='a b'\n",
+    )
+    .unwrap();
+    append(&root.path().join("zsh/rc.zsh"), "source $CONF/part.zsh\n");
+    let built = build(root.path());
+    assert!(
+        built
+            .stderr
+            .contains(": emulate: CODE unknown; nothing known after it"),
+        "{built:?}"
+    );
+    let ran = same(root.path(), "-fic", &[("CODE", code)]);
+    assert!(ran.contains("order=zshrc rc out:c d"), "{ran}");
+    let returned = same(root.path(), "-fic", &[("CODE", "return 3")]);
+    assert!(returned.contains("order=zshrc rc late"), "{returned}");
+}
+
+#[test]
+fn text_zsh_reads_otherwise_under_the_emulation_is_not_followed() {
+    let root = emulated(
+        "first=1\n{ print -r -- braces }\nalias hello='print -r -- hi'\n",
+        &[],
+    );
+    append(&root.path().join("zsh/rc.zsh"), "hello\n");
+    let built = build(root.path());
+    let profile = root.path().join("etc/profile");
+    assert!(
+        built.stderr.contains(&format!(
+            "{}: zsh reads it otherwise under the emulation in effect; left to runtime\n",
+            profile.display()
+        )),
+        "{built:?}"
+    );
+    assert!(
+        built.stderr.contains(&format!(
+            "{}:2: source: text zsh reads otherwise under the emulation in effect; nothing known after it\n",
+            root.path().join("sys/zprofile").display()
+        )),
+        "{built:?}"
+    );
+    assert!(guard(root.path()).exists());
+    for flags in ["-filc", "-fic"] {
+        assert!(!same(root.path(), flags, &[]).contains("hi\n"));
+    }
+}
+
+#[test]
+fn a_function_that_sets_an_emulation_for_itself_has_its_files_read_under_it() {
+    let root = fixture();
+    let part = root.path().join("zsh/part.sh");
+    fs::write(
+        &part,
+        "first=1\n{ print -r -- braces }\nalias hello='print -r -- hi'\n",
+    )
+    .unwrap();
+    append(
+        &root.path().join("zsh/rc.zsh"),
+        "read_part() { emulate -L sh; source $CONF/part.sh }\nread_part\nunset -f read_part\nhello\norder+=(end)\n",
+    );
+    let built = build(root.path());
+    assert!(built.success(), "{built:?}");
+    assert!(
+        built.stderr.contains(&format!(
+            "{}: zsh reads it otherwise under the emulation in effect; left to runtime\n",
+            part.display()
+        )),
+        "{built:?}"
+    );
+    let ran = same(root.path(), "-fic", &[]);
+    assert!(ran.contains(" rc end ") && !ran.contains("hi\n"), "{ran}");
+
+    fs::write(&part, "first=1\nalias hello='print -r -- hi'\n").unwrap();
+    let built = build(root.path());
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(bundle.contains("source $CONF/part.sh"), "{bundle}");
+    assert!(same(root.path(), "-fic", &[]).contains("hi\n"));
+}
+
+#[test]
+fn an_assignment_in_front_of_a_command_may_stay_under_another_emulation() {
+    let root = fixture();
+    let tests = "[[ -n $kept ]] && order+=(kept)\n[[ -n $special ]] && order+=(special)\n[[ -n $gone ]] && order+=(gone)\n";
+    fs::write(
+        root.path().join("sys/zshrc"),
+        format!("order+=(zshrc)\nemulate sh -c 'keeper() {{ :; }}; kept=1 keeper; special=1 :; gone=1 true'\n{tests}"),
+    )
+    .unwrap();
+    let built = build(root.path());
+    compiled(&built, root.path());
+    let bundle = bundle_text(root.path());
+    assert!(bundle.contains(tests), "{bundle}");
+    let ran = same(root.path(), "-fic", &[]);
+    assert!(ran.contains("order=zshrc kept special rc"), "{ran}");
+}
+
+const FEDORA: &str = r#"PATH="$PATH:$HOME/bin"
+export PATH
+
+_src_etc_profile()
+{
+    #  Make /etc/profile happier, and have possible ~/.zshenv options like
+    #  NOMATCH ignored.
+    #
+    emulate -L ksh
+
+    # source profile
+    if [ -f @/etc/profile ]; then
+        source @/etc/profile
+    fi
+}
+
+_src_etc_profile
+
+unset -f _src_etc_profile
+words='a b'
+for word in $words; do order+=(out:$word); done
+"#;
+
+#[test]
+fn an_emulation_local_to_a_function_is_compiled_with_the_global_files() {
+    let scripts = [(
+        "10-split.sh",
+        "for word in $words; do order+=(in:$word); done\n",
+    )];
+    let root = emulated(&format!("words='c d'\n{PROFILE}"), &scripts);
+    let placed = FEDORA.replace('@', &root.path().display().to_string());
+    fs::write(root.path().join("sys/zprofile"), placed).unwrap();
+    let built = build(root.path());
+    compiled(&built, root.path());
+    let bundle = bundle_text(root.path());
+    assert!(bundle.contains("    emulate -L ksh\n"), "{bundle}");
+    let login = every_shell(root.path(), &[]);
+    assert!(
+        login.contains("order=in:c in:d out:a b profile zshrc rc"),
+        "{login}"
+    );
+
+    // `emulate ksh` sets `local_options` and so ends with the function; `emulate sh` does not
+    let ended = FEDORA.replace("emulate -L ksh", "emulate ksh");
+    let placed = ended.replace('@', &root.path().display().to_string());
+    fs::write(root.path().join("sys/zprofile"), placed).unwrap();
+    compiled(&build(root.path()), root.path());
+    let login = every_shell(root.path(), &[]);
+    assert!(login.contains("order=in:c in:d out:a b profile"), "{login}");
+
+    let outlasting = FEDORA.replace("emulate -L ksh", "emulate sh");
+    let placed = outlasting.replace('@', &root.path().display().to_string());
+    fs::write(root.path().join("sys/zprofile"), placed).unwrap();
+    let built = build(root.path());
+    assert!(
+        built.stderr.contains(
+            "emulate sets another emulation for what zsh reads next; global startup files left to zsh"
+        ),
+        "{built:?}"
+    );
+    assert!(!guard(root.path()).exists());
+}
+
+#[test]
+fn a_global_zshrc_runs_beside_an_emulated_zprofile() {
+    let root = emulated(PROFILE, &[("10-tool.sh", "export TOOL_HOME=/emulated\n")]);
+    let zshrc = "order+=(zshrc)\nbindkey -e\nbindkey '^[[H' beginning-of-line\nfunction zle-line-init () {\n  emulate -L zsh\n  order+=(init)\n}\nzle -N zle-line-init\nalias ll='print -r -- listed'\n";
+    fs::write(root.path().join("sys/zshrc"), zshrc).unwrap();
+    append(
+        &root.path().join("zsh/rc.zsh"),
+        "ll\norder+=(${+functions[zle-line-init]}:${${(f)\"$(bindkey '^[[H')\"}##* })\n",
+    );
+    let built = build(root.path());
+    compiled(&built, root.path());
+    for flags in ["-filc", "-fic"] {
+        let ran = same(root.path(), flags, &[]);
+        assert!(
+            ran.contains("listed\n") && ran.contains("zshrc rc 1:beginning-of-line "),
+            "{ran}"
+        );
     }
 }

@@ -35,11 +35,18 @@ pub(in crate::compile) fn source(
     {
         return (generated(compiler, inner, rewrite, cx), false);
     }
+    // under `sh` and `ksh` a file that is not there ends the file that asks for it
     let Some(path) = compiler.source_path(arg) else {
+        if compiler.posix() {
+            compiler.may_stop();
+        }
         compiler.source_any(arg, cx);
         return (None, false);
     };
     if !compiler.sourceable(&path) {
+        if compiler.posix() {
+            compiler.may_stop();
+        }
         return (None, false);
     }
     let wanted = compiler.inputs.deferral().file(&path);
@@ -97,10 +104,22 @@ pub(in crate::compile) fn eval(
 
 fn read_eval(compiler: &mut Compiler, args: &[Word], cx: &Cx) -> Option<String> {
     let values = compiler.static_args(args);
-    let parsed = values
-        .as_ref()
-        .map(|values| Script::parse(values.join(" ")));
-    match parsed {
+    let restores = |held| matches!(held, Held::RestoringCode(_));
+    if values.is_none() && compiler.restored(args, restores) {
+        return None;
+    }
+    text(compiler, "eval", values.map(|values| values.join(" ")), cx)
+}
+
+/// Follows text `command` runs where it stands, as `eval` runs its words:
+/// `None` is text the build cannot compute.
+pub(in crate::compile) fn text(
+    compiler: &mut Compiler,
+    command: &str,
+    text: Option<String>,
+    cx: &Cx,
+) -> Option<String> {
+    match text.map(Script::parse) {
         Some(Ok(script)) => {
             compiler.eval_begins();
             let text = compiler.inline_generated(&script, Mode::Plain, false, cx, true);
@@ -108,12 +127,11 @@ fn read_eval(compiler: &mut Compiler, args: &[Word], cx: &Cx) -> Option<String> 
             text
         }
         Some(Err(_)) => {
-            compiler.lose("eval", Unknowable::Unparsed);
+            compiler.lose(command, Unknowable::Unparsed);
             compiler.unknown_code();
             compiler.eval_may_return(None, cx);
             None
         }
-        None if compiler.restored(args, |held| matches!(held, Held::RestoringCode(_))) => None,
         None => {
             compiler.unknown_code();
             compiler.eval_may_return(None, cx);
@@ -327,6 +345,7 @@ impl Compiler {
 
     fn emulation_is_zsh(&self) -> bool {
         !self.sticky.emulation_changed
+            && !self.progress.state.emulated()
             && self.progress.state.options.known()
             && !self.shadowed("emulate")
     }

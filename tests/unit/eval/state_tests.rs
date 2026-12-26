@@ -144,6 +144,7 @@ fn a_function_defined_otherwise_on_two_paths_has_an_unknown_body() {
         file: PathBuf::new(),
         fingerprint,
         body: Rc::default(),
+        under: Under::Own,
     };
     let mut left = state();
     let mut right = state();
@@ -389,6 +390,7 @@ fn change(state: &mut State, dice: &mut Dice) {
                 file: PathBuf::from(dice.pick(&["/one", "/two"])),
                 fingerprint: dice.roll(2) as u64,
                 body: Rc::default(),
+                under: Under::Own,
             },
         ),
         13 => state.define_opaque(dice.pick(&["f", "g", "h"])),
@@ -525,6 +527,7 @@ fn defined(file: &str) -> Function {
         file: PathBuf::from(file),
         fingerprint: 1,
         body: Rc::default(),
+        under: Under::Own,
     }
 }
 
@@ -741,4 +744,68 @@ fn a_name_both_paths_make_local_alike_is_the_callers_again_when_the_frame_ends()
         joined.pop_frame();
         assert_eq!(joined.var("x"), Var::Unknown);
     }
+}
+
+fn under(emulation: &[&str]) -> State {
+    let mut state = state();
+    let words: Vec<Option<String>> = emulation
+        .iter()
+        .map(|word| Some((*word).to_string()))
+        .collect();
+    state
+        .options
+        .command(crate::syntax::known::Known::Emulate, &words);
+    state
+}
+
+#[test]
+fn under_another_emulation_an_assignment_leaves_the_name_unknown() {
+    let mut state = under(&["sh"]);
+    assert!(state.emulated());
+    state.set("x", Var::Scalar("1".into()));
+    assert_eq!(state.var("x"), Var::Unknown);
+    state.set("x", Var::Unset);
+    assert_eq!(state.var("x"), Var::Unset);
+    state.set_word("x", "/etc/profile.d/a.sh".into());
+    assert_eq!(state.var("x"), Var::Scalar("/etc/profile.d/a.sh".into()));
+    assert_eq!(
+        state.var("HOMEBREW_PREFIX"),
+        Var::Scalar("/opt/homebrew".into())
+    );
+
+    let mut own = under(&["zsh"]);
+    assert!(!own.emulated());
+    own.set("x", Var::Scalar("1".into()));
+    assert_eq!(own.var("x"), Var::Scalar("1".into()));
+}
+
+#[test]
+fn a_function_is_followed_only_under_the_emulation_it_was_defined_under() {
+    let there = |state: &State| match state.options.emulation() {
+        Some(emulation) => Under::Other(emulation.clone()),
+        None => Under::Own,
+    };
+    let function = |under| Function {
+        under,
+        ..defined("/one")
+    };
+    let (own, sh, ksh) = (state(), under(&["sh"]), under(&["ksh"]));
+    let mut unnamed = sh.clone();
+    unnamed.merge(&ksh);
+    for (at, state) in [&own, &sh, &ksh, &unnamed].into_iter().enumerate() {
+        for (from, other) in [&own, &sh, &ksh, &unnamed].into_iter().enumerate() {
+            let follows = state.follows(&function(there(other)));
+            assert_eq!(follows, at == from && at != 3, "{at} {from}");
+        }
+        assert!(!state.follows(&function(Under::Code)));
+    }
+
+    let mut state = sh.clone();
+    state.define_function("f", function(there(&sh)));
+    assert!(!state.opaque("f", true));
+    state.options.command(
+        crate::syntax::known::Known::Emulate,
+        &[Some("zsh".to_string())],
+    );
+    assert!(state.opaque("f", true) && state.functions.contains_key("f"));
 }

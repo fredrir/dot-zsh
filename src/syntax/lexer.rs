@@ -448,7 +448,8 @@ impl Lexer<'_> {
     }
 }
 
-fn reserved(name: &str) -> bool {
+/// Whether zsh reads the word as a reserved one where a command may start.
+pub(crate) fn reserved(name: &str) -> bool {
     RESERVED.contains(&name) || Known::parse(name).is_some_and(Known::declares)
 }
 

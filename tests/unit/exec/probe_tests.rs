@@ -124,3 +124,59 @@ fn a_zsh_is_given_no_more_than_a_command_line_holds() {
         [0..1, 1..2, 2..3]
     );
 }
+
+fn alike(emulation: &[&str], text: &str) -> bool {
+    let zsh = crate::verify::shell_path(&crate::build::Environment::capture()).unwrap();
+    let caller = Vars::from([(OsString::from("HOME"), OsString::from("/"))]);
+    let mut folder = Folder::new(
+        Vec::new(),
+        Duration::from_secs(10),
+        Cache::default(),
+        Inherited::new(&caller),
+    );
+    let words: Vec<String> = emulation.iter().map(|word| (*word).to_string()).collect();
+    reads_alike(&zsh, &words, text, &mut folder)
+}
+
+#[test]
+fn text_is_read_alike_when_zsh_makes_one_function_of_it_under_both_emulations() {
+    let profile = "append () {\n  case \":$PATH:\" in\n    *:\"$1\":*) ;;\n    *) PATH=\"${PATH:+$PATH:}$1\"\n  esac\n}\nfor f in /etc/profile.d/*.sh; do\n  test -r \"$f\" && . \"$f\"\ndone\n! true\nexport LANG=${LANG:-C}\n";
+    for emulation in [&["sh"][..], &["ksh"], &["csh"], &["-R", "sh"], &["bash"]] {
+        assert!(alike(emulation, profile), "{emulation:?}");
+    }
+    assert!(alike(&["sh"], "# a comment\n"));
+
+    assert!(!alike(&["sh"], "{ print braces }\n"));
+    assert!(alike(&["ksh"], "{ print braces }\n"));
+    assert!(!alike(&["sh"], "for x in a b; print $x\n"));
+    assert!(!alike(&["sh"], "print *(N)\n"));
+    assert!(!alike(&["ksh"], "case x in (a|b) print y;; esac\n"));
+    assert!(alike(
+        &["sh", "+o", "shglob"],
+        "case x in (a|b) print y;; esac\n"
+    ));
+    assert!(!alike(&["sh"], "if then fi )\n"));
+    assert!(!alike(&["sh"], "echo \\{ }\n"));
+    assert!(!alike(&["nosuch", "-o", "nosuchoption"], "true\n"));
+    assert!(!alike(&["sh"], &"x=1\n".repeat(LONGEST_READ / 4 + 1)));
+}
+
+#[test]
+fn asking_how_text_is_read_runs_none_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let escapes = [
+        format!("print ran > {}\n", ran.display()),
+        format!("}}\nprint ran > {}\n{{\n", ran.display()),
+        format!("x=$(print ran > {0}) y=`print ran > {0}`\n", ran.display()),
+        format!("}}; print ran > {}; {{\n", ran.display()),
+    ];
+    for text in &escapes {
+        for emulation in [&["sh"][..], &["csh"]] {
+            alike(emulation, text);
+            assert!(!ran.exists(), "{text}");
+        }
+    }
+    assert!(alike(&["sh"], &escapes[0]));
+    assert!(!alike(&["sh"], &escapes[1]));
+}

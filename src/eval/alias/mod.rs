@@ -173,6 +173,11 @@ impl Table {
         self.any || self.names(name)
     }
 
+    /// Whether an alias the build saw set has a name `named` holds for.
+    pub(crate) fn any_named(&self, named: impl Fn(&str) -> bool) -> bool {
+        self.names.keys().any(|name| named(name))
+    }
+
     /// Whether the word names an alias the build saw set that may run
     /// `return` where zsh expands it: its text names `return` or `eval`,
     /// computes a command word, uses such an alias in turn, or is not known.

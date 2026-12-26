@@ -47,7 +47,9 @@ impl Compiler {
             .clone()
             .flat_map(|word| unknown_parameters(word, state))
             .collect();
+        let unfollowed = |function| !state.follows(function);
         let reason = match () {
+            () if state.functions.get(name).is_some_and(unfollowed) => Unknowable::FunctionEmulated,
             () if !state.functions.contains_key(name) && state.opaque(name, false) => {
                 match state
                     .any_function_since()

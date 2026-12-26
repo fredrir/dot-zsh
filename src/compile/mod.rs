@@ -12,6 +12,7 @@ pub(crate) mod completions;
 pub(crate) mod constants;
 pub(crate) mod defer;
 mod effects;
+mod emulation;
 mod exits;
 mod functions;
 mod hooks;
@@ -134,6 +135,7 @@ pub(crate) struct Compiler {
     lookups: Vec<(Range<usize>, String)>,
     returns: returns::Hidden,
     stops: bool,
+    emulating: usize,
 }
 
 impl Compiler {
@@ -161,6 +163,7 @@ impl Compiler {
             lookups: Vec::new(),
             returns: returns::Hidden::default(),
             stops: false,
+            emulating: 0,
         }
     }
 

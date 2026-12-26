@@ -9,7 +9,7 @@ use super::ledger::Recorded;
 use super::rules::Helper;
 use super::{Compiler, Cx, rules};
 use crate::diag::Unknowable;
-use crate::eval::expand::{self, Var};
+use crate::eval::expand;
 use crate::eval::state::State;
 use crate::syntax::edits::Edits;
 use crate::syntax::known::Known;
@@ -112,7 +112,7 @@ impl Compiler {
         for chunk in values.chunks(node.vars.len().max(1)) {
             for (index, var) in node.vars.iter().enumerate() {
                 let value = chunk.get(index).cloned().unwrap_or_default();
-                self.progress.state.set(var.text(), Var::Scalar(value));
+                self.progress.state.set_word(var.text(), value);
             }
             match &mut head {
                 Some(head) => head.merge(&self.progress.state),
@@ -365,7 +365,7 @@ impl Compiler {
         let mut text = String::new();
         let mut units = self.progress.ledger.units.len();
         for value in values {
-            self.progress.state.set(var, Var::Scalar(value.clone()));
+            self.progress.state.set_word(var, value.clone());
             text.push_str(&format!("{var}={}\n", quote::word(value)));
             for (simple, line) in simples {
                 units = self.statement_begins(units, simple);

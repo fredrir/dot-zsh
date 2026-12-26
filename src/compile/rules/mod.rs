@@ -24,7 +24,7 @@ use crate::syntax::walk;
 
 const RECURSION: usize = 8;
 
-pub(super) use generic::{Place, discards_stderr, eval, remove, source, substitute};
+pub(super) use generic::{Place, discards_stderr, eval, remove, source, substitute, text};
 pub(super) use helpers::{BUNDLED_DEFER, Helper, bundled_queue, cached_eval, helper};
 pub(super) use omz::omz_source;
 
@@ -44,7 +44,20 @@ pub(super) fn folds(simple: &Simple) -> bool {
 
 impl Compiler {
     fn inline(&mut self, script: &Script, inner: Cx, rewrite: bool, whole: bool) -> Option<String> {
-        let analysis = inner.analysis || !rewrite;
+        // text zsh reads under another emulation stays where it is, to be parsed there
+        let emulated = self.progress.state.emulated();
+        if emulated && !self.reads_alike(script) {
+            let command = if inner.origin.is_some() {
+                "source"
+            } else {
+                "eval"
+            };
+            self.left_to_runtime(inner.origin, Declined::Emulated);
+            self.lose(command, Unknowable::Emulated);
+            self.unknown_code();
+            return None;
+        }
+        let analysis = inner.analysis || !rewrite || emulated;
         let mark = self.progress.mark();
         let attempt = self.compile_in(script, &Cx { analysis, ..inner }, whole);
         match attempt {

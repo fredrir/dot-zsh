@@ -1498,7 +1498,10 @@ fn a_test_of_zshs_own_version_or_mode_is_decided_until_code_may_change_them() {
         later_choice(root.path(), guarded);
         assert!(build(root.path(), &[]).success());
         let bundle = bundle_text(root.path());
-        assert!(bundle.contains("source $dir/x.zsh"), "{guarded}: {bundle}");
+        // under another emulation the later file is not compiled at all: zsh reads it there
+        let left = bundle.contains("source $dir/x.zsh")
+            || (guarded.starts_with("emulate sh") && bundle.ends_with("source \"$part\"\n}\n"));
+        assert!(left, "{guarded}: {bundle}");
         for unknown in ["", "set"] {
             let extra = [("UNKNOWN", unknown)];
             let report = r#"print -r -- "$which""#;

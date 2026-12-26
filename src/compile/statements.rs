@@ -252,6 +252,10 @@ impl Compiler {
         let place = std::mem::replace(&mut self.place, cx.location());
         let dead = self.dead;
         self.dead |= cx.scope.dead;
+        // under an emulation whose errors the build does not know, any statement may be the last
+        if self.stops_anywhere() {
+            self.may_stop();
+        }
         let free = self.drains.last().is_some_and(Option::is_none);
         let opened = free.then(|| self.open_barrier(script, list, None, cx));
         let watch = self.watch(list);
