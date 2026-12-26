@@ -446,7 +446,8 @@ What the build knows after code runs, for the decisions above:
 | `zmodload` of a module, and `$+name` of a parameter zsh/parameter provides | Decided by whether the build's zsh loads it. The `zmodload` itself stays in the bundle wherever it stands, in front of whatever the build made of the command it guards. |
 | `-n` and `-z` of `$ZSH_VERSION`, in `[[ ]]` or `[ ]`, also as `"$ZSH_VERSION"`, `${ZSH_VERSION:-}` and `${ZSH_VERSION-}` | zsh starts with its version there, so the value is taken as not empty until code the build follows assigns, declares or unsets `ZSH_VERSION`, or code it cannot read runs. |
 | `[[ "$(emulate)" = zsh ]]` and other comparisons of `$(emulate)` | `zsh` outside every function, until compiled code may change the emulation or a function or alias may be named `emulate`. |
-| `[ -n word ]`, `[ -z word ]` | Decided when `word` expands to exactly one word; `[` drops a word that expands to nothing and tests the operator instead. |
+| `[ -n word ]`, `[ -z word ]`, `test -n word`, `test -z word` | Decided when `word` expands to exactly one word; `[` drops a word that expands to nothing and tests the operator instead. |
+| `[ word ]`, `test word` | Whether the one word is not empty; false when `word` expands to nothing. Left to zsh when the word begins with `-`, `!`, `(` or `=`, which `test` may read as an operator, and when a function or an alias has the name of the test. |
 | An option that changes how words expand (`sh_word_split`, `glob_dots`, `ksh_arrays`, ...), set or not known | Words are left to runtime. |
 | `setopt all_export` | Parameters assigned while it is on are exported to build commands; while it is not known, no build command runs. |
 | Functions zsh ships | `compinit`, `add-zsh-hook`, `add-zle-hook-widget`, `bashcompinit`, `colors`, `is-at-least`, `regexp-replace`, `select-word-style` and `zrecompile` as zsh ships them. |

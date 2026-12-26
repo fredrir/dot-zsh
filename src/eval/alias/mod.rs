@@ -168,6 +168,11 @@ impl Table {
         self.names.contains_key(name) || self.suffixes.contains_key(name)
     }
 
+    /// Whether `name` is or may be an alias of any kind.
+    pub(crate) fn may_name(&self, name: &str) -> bool {
+        self.any || self.names(name)
+    }
+
     /// Whether the word names an alias the build saw set that may run
     /// `return` where zsh expands it: its text names `return` or `eval`,
     /// computes a command word, uses such an alias in turn, or is not known.

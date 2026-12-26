@@ -1509,6 +1509,48 @@ fn a_test_of_zshs_own_version_or_mode_is_decided_until_code_may_change_them() {
     }
 }
 
+const WORD_TESTS: &str = r#"test "$HOME" || return 1
+[ "$HOME" ] || return 1
+test -n "$HOME" || return 1
+test -z "$HOME" && return 1
+test "" && return 1
+test $never_set && return 1
+[ $never_set ] && return 1
+dir=$HOME/a
+"#;
+
+const UNDECIDED_WORD_TESTS: &[&str] = &[
+    "test \"$UNKNOWN\" || return 1\ndir=$HOME/a\n",
+    "[ $UNKNOWN ] || return 1\ndir=$HOME/a\n",
+    "flag=-n\ntest $flag && return 1\ndir=$HOME/a\n",
+    "test() { [[ -n $UNKNOWN ]] }\ntest \"$HOME\" || return 1\ndir=$HOME/a\n",
+];
+
+#[test]
+fn a_test_of_one_word_is_decided_when_the_word_is_known() {
+    let root = fixture();
+    later_choice(root.path(), WORD_TESTS);
+    let built = build(root.path(), &[]);
+    assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+    let bundle = bundle_text(root.path());
+    assert!(bundle.contains("\nwhich=a\n"), "{bundle}");
+    assert_eq!(same(root.path(), r#"print -r -- "$which""#), "a\n");
+    for guarded in UNDECIDED_WORD_TESTS {
+        let root = fixture();
+        later_choice(root.path(), guarded);
+        assert!(build(root.path(), &[]).success());
+        let bundle = bundle_text(root.path());
+        assert!(bundle.contains("source $dir/x.zsh"), "{guarded}: {bundle}");
+        for unknown in ["", "set"] {
+            let extra = [("UNKNOWN", unknown)];
+            let report = r#"print -r -- "$which""#;
+            let sources = shell(root.path(), false, report, &extra);
+            let bundle = shell(root.path(), true, report, &extra);
+            assert_eq!(bundle.stdout, sources.stdout, "{guarded} {unknown}");
+        }
+    }
+}
+
 #[test]
 fn a_function_named_for_a_trap_is_a_trap() {
     let root = fixture();

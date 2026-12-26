@@ -72,8 +72,20 @@ impl Compiler {
                             && close.text() == "]"
                             && matches!(operator.text(), "-n" | "-z") =>
                     {
-                        self.one_word_filled(operand, decide)
+                        self.one_word_filled("[", operand, decide)
                             .map(|filled| filled == (operator.text() == "-n"))
+                    }
+                    [test, operator, operand]
+                        if test.text() == "test" && matches!(operator.text(), "-n" | "-z") =>
+                    {
+                        self.one_word_filled("test", operand, decide)
+                            .map(|filled| filled == (operator.text() == "-n"))
+                    }
+                    [test, operand] if test.text() == "test" => {
+                        self.lone_word_filled("test", operand, decide)
+                    }
+                    [test, operand, close] if test.text() == "[" && close.text() == "]" => {
+                        self.lone_word_filled("[", operand, decide)
                     }
                     [test, left, operator, right, close]
                         if test.text() == "["
@@ -157,12 +169,9 @@ impl Compiler {
 
     // at startup `$funcstack[1]` is a path, `(anon)`, `(eval)`, a bundle wrapper or a function a call runs
     // `[` drops a word that expands to nothing, and then tests its operator instead
-    fn one_word_filled(&self, operand: &Word, decide: Decide) -> Option<bool> {
+    fn one_word_filled(&self, test: &str, operand: &Word, decide: Decide) -> Option<bool> {
         let state = &self.progress.state;
-        if decide == Decide::Commands
-            || state.functions.contains_key("[")
-            || state.opaque("[", false)
-        {
+        if decide == Decide::Commands || self.test_shadowed(test) {
             return None;
         }
         if self.set_by_zsh(operand) {
@@ -172,6 +181,31 @@ impl Compiler {
             [value] => Some(!value.is_empty()),
             _ => None,
         }
+    }
+
+    // `test word` and `[ word ]` ask whether the word is filled, and no word at all is not;
+    // a word that may be read as an operator is left to zsh
+    fn lone_word_filled(&self, test: &str, operand: &Word, decide: Decide) -> Option<bool> {
+        let state = &self.progress.state;
+        if decide == Decide::Commands || self.test_shadowed(test) {
+            return None;
+        }
+        if self.set_by_zsh(operand) {
+            return Some(true);
+        }
+        match expand::words(operand, state)?.as_slice() {
+            [] => Some(false),
+            [value] if !value.starts_with(['-', '!', '(', '=']) => Some(!value.is_empty()),
+            _ => None,
+        }
+    }
+
+    // a function or an alias of the name is what the word runs
+    fn test_shadowed(&self, test: &str) -> bool {
+        let state = &self.progress.state;
+        state.functions.contains_key(test)
+            || state.opaque(test, false)
+            || state.alias_table.may_name(test)
     }
 
     // zsh starts with its version in `ZSH_VERSION`, and only an assignment empties it
