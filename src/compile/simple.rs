@@ -161,16 +161,9 @@ impl Compiler {
         if !(rewrite && shipped && bare) || cx.analysis {
             return None;
         }
-        let text = compinit::guarded(&walk::words(simple), self.getent())?;
+        let text = compinit::guarded(&walk::words(simple), self.sticky.table_shown)?;
         self.use_helper(compinit::HELPERS);
         Some(text)
-    }
-
-    /// Whether `getent` is a command here, which `compaudit` asks the command
-    /// table; `None` where the build leaves that lookup to zsh.
-    pub(super) fn getent(&self) -> Option<bool> {
-        let listed = self.progress.state.listed("getent")?;
-        Some(listed.is_some())
     }
 
     // precommand modifiers are the leading words that expand to one, however they are spelled

@@ -90,7 +90,7 @@ impl Compiler {
         }
     }
 
-    // the section's statements are read as written; the guard is told what held through all of them
+    // the section's statements are read as written
     fn guard_section(
         &mut self,
         script: &Script,
@@ -99,13 +99,11 @@ impl Compiler {
         edits: &mut Edits,
         cx: &Cx,
     ) {
-        let before = self.getent();
         for list in &lists[section.lists.clone()] {
             self.statement(script, list, None, edits, cx);
         }
-        let getent = before.filter(|_| before == self.getent());
         self.use_helper(compinit::HELPERS);
-        edits.replace_lines(section.lines.clone(), section.text(getent));
+        edits.replace_lines(section.lines.clone(), section.text(self.sticky.table_shown));
     }
 
     // one barrier may stand in a list, and what it runs ahead of ends where the list does;

@@ -2,6 +2,11 @@
 //! says nothing it scans has changed. A `compinit` call whose options the
 //! build reads is guarded wherever it stands; in oh-my-zsh's section, in the
 //! versions known here, the two metadata reads of the dump go the same way.
+//!
+//! What the audit leaves in the shell is not known here. Where the call runs
+//! as written, a copy of the shell made in front of it runs the call and its
+//! `-C` form once more, and the stamp records what the first left that the
+//! second did not, once giving the second the same has been seen to work.
 
 use std::ops::{Range, RangeInclusive};
 
@@ -19,6 +24,18 @@ const CURRENT: &str = "_dot_zsh_dump_current";
 const STAMP: &str = "_dot_zsh_dump_stamp";
 
 const AUDITED: &str = "_dot_zsh_audited";
+
+const GO: &str = "_dot_zsh_dump_go";
+
+const LINK: &str = "_dot_zsh_dump_link";
+
+const FOLLOWS: &str = "_dot_zsh_dump_follows";
+
+const STATE: &str = "_dot_zsh_dump_state";
+
+const SETTLE: &str = "_dot_zsh_dump_settle";
+
+const FULL: &str = "_dot_zsh_dump_full";
 
 const CODE: &str = "_dot_zsh_dump_code";
 
@@ -54,9 +71,9 @@ struct Parts {
 }
 
 impl Section {
-    /// The section behind its guard. `getent` is whether that name is a
-    /// command where `compinit` runs, when the build knows.
-    pub(crate) fn text(&self, getent: Option<bool>) -> String {
+    /// The section behind its guard. `table` is whether the target's code
+    /// shows zsh's table of commands, which the audit may fill.
+    pub(crate) fn text(&self, table: bool) -> String {
         let Parts {
             test,
             secure,
@@ -66,17 +83,20 @@ impl Section {
             rest,
             tail,
         } = &self.parts;
-        let known = answer(getent);
+        let shown = shown(table);
+        let runs = format!("if {test}; then {}; else {}; fi", both(secure), both(all));
         format!(
             "if if {test}; then\n\
-             {CURRENT} {READ} {known}{secure}\n\
+             {CURRENT} {READ} {shown}{secure}\n\
              else\n\
-             {CURRENT} {READ} {known}{all}\n\
+             {CURRENT} {READ} {shown}{all}\n\
              fi; then\n\
              {flag}{}{fast}{}{tail}{}\
              else\n\
+             {{\n\
              {flag}{}{rest}{}\
              {STAMP}\n\
+             }} {}\n\
              {tail}{}\
              fi\n",
             ended(flag),
@@ -84,18 +104,15 @@ impl Section {
             ended(tail),
             ended(flag),
             ended(rest),
+            witness(&runs),
             ended(tail),
         )
     }
 }
 
-// what `compaudit` reads of the command table: `1` a command, `0` none, empty for zsh to look
-fn answer(getent: Option<bool>) -> &'static str {
-    match getent {
-        Some(true) => "1",
-        Some(false) => "0",
-        None => "''",
-    }
+// `1` where the table of commands is to be left as the call as written leaves it
+fn shown(table: bool) -> &'static str {
+    if table { "1" } else { "''" }
 }
 
 struct Call {
@@ -211,20 +228,41 @@ fn call(arm: &Program) -> Option<Call> {
     Some(Call { span, args })
 }
 
-/// A `compinit` call behind its guard. `getent` is whether that name is a
-/// command where the call runs, when the build knows.
-pub(crate) fn guarded(words: &[String], getent: Option<bool>) -> Option<String> {
+/// A `compinit` call behind its guard. `table` is whether the target's code
+/// shows zsh's table of commands, which the audit may fill.
+pub(crate) fn guarded(words: &[String], table: bool) -> Option<String> {
     let args = read(words)?;
     Some(format!(
         "if {CURRENT} '' {}{args}; then\n\
          {}\n\
          else\n\
+         {{\n\
          compinit{args}\n\
          {STAMP}\n\
+         }} {}\n\
          fi\n",
-        answer(getent),
+        shown(table),
         loaded(&args, ""),
+        witness(&both(&args)),
     ))
+}
+
+// a copy of the shell made where the call as written starts. Told that the call returned, it
+// runs `runs` and stamps what the call left that its loaded form did not; the shell waits for
+// it unless a prompt follows
+fn witness(runs: &str) -> String {
+    format!(
+        "9> >(exec >/dev/null 2>&1; {GO} && {{ {{ {LINK} && {{ {runs}; {SETTLE} }} }} & \
+         {FOLLOWS} || wait }})"
+    )
+}
+
+// the call as written, whose state is kept, and then its loaded form
+fn both(args: &str) -> String {
+    format!(
+        "{FULL}=$(compinit{args} </dev/null >/dev/null; {STATE} $?); \
+         compinit -C{args} </dev/null"
+    )
 }
 
 // the guard may name wordcode of the dump to load in its place

@@ -95,10 +95,18 @@ __dzv_dump() {
   } >| @DUMP@
 }
 
+__dzv_stamping() {
+  local -a __dzv_files
+  [[ -n ${_dot_zsh_dump_root-} ]] || return
+  __dzv_files=($_dot_zsh_dump_root/*.fpath.<->-<->.go(Nms-20))
+  (( $#__dzv_files ))
+}
+
 __dzv_ready() {
   local -A __dzv_options=("${(@kv)options}")
   builtin emulate -L zsh
   (( $#_defer_queue || $#_dot_zsh_defer_queue )) && return
+  __dzv_stamping && return
   builtin zle -F $1
   __dzv_dump
   builtin kill -KILL $$
