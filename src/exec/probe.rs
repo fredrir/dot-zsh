@@ -207,6 +207,59 @@ fn answers(output: &str, mark: &str, count: usize) -> Option<Vec<Option<String>>
     Some(fields[..count].iter().map(answer).collect())
 }
 
+// Prints `same` when zsh makes one function of the text `$2` under its own
+// emulation and under `emulate` with the words from `$3` on, and `other`
+// when it does not. Before any of the text is made a function, the zsh `$1`
+// reads it under both without running a command of it: a complete program
+// cannot end the function it is put in and run what follows.
+const SAME_READING: &str = "() {\n\
+[[ -z \"$(print -r -- \"$2\" | \"$1\" -f -n 2>&1)\" ]] || return\n\
+[[ -z \"$(print -r -- \"emulate ${(j: :)${(q)@[3,-1]}}\nsetopt no_exec\n$2\" | \"$1\" -f 2>&1)\" ]] || return\n\
+local own=\"__dz_own() {\n$2\n}\" other=\"__dz_other() {\n$2\n}\"\n\
+eval \"$own\" 2>/dev/null || return\n\
+emulate \"$@[3,-1]\" -c \"$other\" 2>/dev/null || return\n\
+[[ $functions[__dz_own] == \"$functions[__dz_other]\" ]]\n\
+} \"$@\" && print same || print other";
+
+// text longer than this is not asked about: it has to fit a command line
+const LONGEST_READ: usize = 96 * 1024;
+
+/// Whether zsh reads `text` under `emulate` with these words as it does
+/// under its own emulation, which is how the build reads it: asked for the
+/// function it makes of the text either way, it prints the same one.
+pub(crate) fn reads_alike(
+    zsh: &Path,
+    emulation: &[String],
+    text: &str,
+    folder: &mut Folder,
+) -> bool {
+    if text.len() > LONGEST_READ {
+        return false;
+    }
+    let program = zsh.to_string_lossy().into_owned();
+    let head = [program.clone(), "emulation".to_string()];
+    let digest = format!("{:016x}", script::hash(text));
+    let identity: Vec<String> = head
+        .into_iter()
+        .chain(emulation.iter().cloned())
+        .chain([digest])
+        .collect();
+    let script = [program.clone(), "-fc".to_string(), SAME_READING.to_string()];
+    let asked = ["zsh".to_string(), program, text.to_string()];
+    let argv: Vec<String> = script
+        .into_iter()
+        .chain(asked)
+        .chain(emulation.iter().cloned())
+        .collect();
+    let env = folder.inherited.zsh();
+    matches!(
+        folder.cache.get_or_run(Key::new(&identity, zsh, &env), || {
+            cache::run(&argv, zsh, &env, TIMEOUT)
+        }),
+        Ok(Ok(output)) if same(&output)
+    )
+}
+
 pub(crate) fn loads_module(zsh: &Path, module: &str, folder: &mut Folder) -> bool {
     let program = zsh.to_string_lossy().into_owned();
     let identity = [program.clone(), "module".to_string(), module.to_string()];

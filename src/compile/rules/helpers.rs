@@ -105,11 +105,10 @@ impl Compiler {
     }
 
     pub(in crate::compile) fn helper_matches(&self, helper: Helper) -> bool {
-        self.progress
-            .state
-            .functions
-            .get(helper.name())
-            .is_some_and(|function| helper.recognizes(function.fingerprint))
+        let state = &self.progress.state;
+        state.functions.get(helper.name()).is_some_and(|function| {
+            helper.recognizes(function.fingerprint) && state.follows(function)
+        })
     }
 
     pub(in crate::compile) fn defer_ok(&mut self) -> bool {

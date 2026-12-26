@@ -102,6 +102,9 @@ impl Compiler {
         for list in &lists[section.lists.clone()] {
             self.statement(script, list, None, edits, cx);
         }
+        if self.progress.state.emulated() {
+            return;
+        }
         self.use_helper(compinit::HELPERS);
         edits.replace_lines(section.lines.clone(), section.text(self.sticky.table_shown));
     }
@@ -245,11 +248,21 @@ impl Compiler {
         edits: &mut Edits,
         cx: &Cx,
     ) -> (Option<String>, bool) {
-        let cx = &cx.at_line(list.line);
+        // under another emulation a statement stays as written; where the build does not
+        // know which errors end the text there, any statement may be its last
+        let emulated = self.progress.state.emulated();
+        let read = Cx {
+            analysis: cx.analysis || emulated,
+            ..cx.at_line(list.line)
+        };
+        let (cx, lines) = (&read, lines.filter(|_| !emulated));
         self.lookups = self.lookups(script, lines.map(|_| list), cx);
         let place = std::mem::replace(&mut self.place, cx.location());
         let dead = self.dead;
         self.dead |= cx.scope.dead;
+        if self.stops_anywhere() {
+            self.may_stop();
+        }
         let free = self.drains.last().is_some_and(Option::is_none);
         let opened = free.then(|| self.open_barrier(script, list, None, cx));
         let watch = self.watch(list);
@@ -258,6 +271,9 @@ impl Compiler {
         let scans = self.progress.state.options.get(Opt::HashListAll);
         if scanned == Some(true) && scans == Some(false) {
             self.table_shown();
+        }
+        if !emulated && self.emulation_stays() {
+            self.emulation_begins(script, cx);
         }
         self.names_directories();
         self.noticed(watch);

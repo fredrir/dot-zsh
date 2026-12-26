@@ -19,12 +19,12 @@ use super::changes::{
     unknown,
 };
 use super::rules::Helper;
-use super::{Compiler, Cx, bindkey, modules};
+use super::{Compiler, Cx, bindkey, emulation, modules};
 use crate::diag::Undeferred;
 use crate::eval::alias;
 use crate::eval::expand::{self, Env, Opaque, Var};
 use crate::eval::options::Opt;
-use crate::eval::state::Function;
+use crate::eval::state::{Function, Under};
 use crate::exec::env;
 use crate::exec::observe;
 use crate::syntax::known::Known;
@@ -311,6 +311,15 @@ pub(super) struct Mark {
 pub(super) struct Recorded {
     events: Vec<(Touch, Key)>,
     names: Names,
+}
+
+impl Recorded {
+    /// The names the stretch set, whatever it set them to.
+    pub(super) fn set(&self) -> BTreeSet<Key> {
+        let sets = |touch: &Touch| matches!(touch, Touch::Define | Touch::Queued(_));
+        let events = self.events.iter().filter(|(touch, _)| sets(touch));
+        events.map(|(_, key)| key.clone()).collect()
+    }
 }
 
 pub(super) struct Began {
@@ -753,13 +762,14 @@ impl Compiler {
     }
 
     fn define_bodies(&mut self, functions: BTreeMap<String, Body>, defined: &BTreeSet<String>) {
+        let under = self.defines_under();
         for (name, body) in functions {
             match defined.contains(&name) {
                 true => self.progress.state.define_opaque(&name),
                 false => self
                     .progress
                     .state
-                    .define_function(&name, defined_by(&body.lists)),
+                    .define_function(&name, defined_by(&body.lists, under.clone())),
             }
             self.progress.ledger.set_body(&name, Some(body));
         }
@@ -1052,6 +1062,13 @@ impl Compiler {
                 return Vec::new();
             }
             Some(Known::Trap) if self.exit_trap(args) => return Vec::new(),
+            // the code `emulate` runs is followed where the command is, like the text of an `eval`
+            Some(Known::Emulate)
+                if emulation::code(&self.values(args)).is_some()
+                    && !self.progress.state.opaque(name, false) =>
+            {
+                return Vec::new();
+            }
             Some(command @ (Known::Trap | Known::Emulate)) => {
                 if command == Known::Trap {
                     self.record(table_touches(command, &values, ""));
@@ -1106,9 +1123,8 @@ impl Compiler {
             return;
         };
         let body = function_body(&program.lists, &mut Vec::new());
-        self.progress
-            .state
-            .define_function(name, defined_by(&body.lists));
+        let function = defined_by(&body.lists, self.defines_under());
+        self.progress.state.define_function(name, function);
         self.progress.ledger.set_body(name, Some(body));
     }
 }
@@ -2097,11 +2113,12 @@ pub(super) fn assigns(lists: &[List], name: &str) -> bool {
     read_body(lists, false).names.defines_var(name)
 }
 
-fn defined_by(body: &Rc<[List]>) -> Function {
+fn defined_by(body: &Rc<[List]>, under: Under) -> Function {
     Function {
         file: PathBuf::new(),
         fingerprint: fingerprint(body),
         body: body.clone(),
+        under,
     }
 }
 

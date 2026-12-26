@@ -1,15 +1,16 @@
 //! Loops: the passes the build follows, and where `break` and `continue` leave them.
 
+use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
 
 use crate::syntax::{For, List, Simple, Word};
 
-use super::effects::unknown_parameters;
-use super::ledger::Recorded;
+use super::effects::{SETTLE, unknown_parameters};
+use super::ledger::{Key, Recorded, Touch};
 use super::rules::Helper;
 use super::{Compiler, Cx, rules};
-use crate::diag::Unknowable;
-use crate::eval::expand::{self, Var};
+use crate::diag::{Diagnostic, Unknowable};
+use crate::eval::expand;
 use crate::eval::state::State;
 use crate::syntax::edits::Edits;
 use crate::syntax::known::Known;
@@ -46,6 +47,12 @@ impl Compiler {
         {
             return (Some(text), false);
         }
+        let files = match (&values, node.vars.as_slice()) {
+            (None, [_]) if self.progress.state.emulated() && !node.select => {
+                walk::for_words(&node.list).and_then(|words| self.pattern_files(words))
+            }
+            _ => None,
+        };
         let saved = self.progress.state.clone();
         self.apply(&touches);
         let body = cx.in_loop();
@@ -54,13 +61,17 @@ impl Compiler {
             ..body
         };
         let never = values.as_ref().is_some_and(Vec::is_empty);
-        let counted = values.is_some();
-        let (end, passes) = match values {
-            Some(values) => {
+        let counted = values.is_some() || files.is_some();
+        let (end, passes) = match (values, files) {
+            (Some(values), _) => {
                 let (end, passes) = self.iterate_known_words(script, node, &values, &trial);
                 (end, Some(passes))
             }
-            None => {
+            (None, Some(files)) => {
+                let (end, passes) = self.iterate_some_words(script, node, &files, &trial);
+                (end, Some(passes))
+            }
+            (None, None) => {
                 self.settle_loop(|this, edits| {
                     this.forget_vars(node);
                     this.pass(|this| this.lists(script, &node.body.lists, false, edits, &trial));
@@ -112,7 +123,7 @@ impl Compiler {
         for chunk in values.chunks(node.vars.len().max(1)) {
             for (index, var) in node.vars.iter().enumerate() {
                 let value = chunk.get(index).cloned().unwrap_or_default();
-                self.progress.state.set(var.text(), Var::Scalar(value));
+                self.progress.state.set_word(var.text(), value);
             }
             match &mut head {
                 Some(head) => head.merge(&self.progress.state),
@@ -152,6 +163,84 @@ impl Compiler {
         }
         self.progress.state = head.unwrap_or(start);
         (end, passes)
+    }
+
+    // The passes of a loop over words of which the build knows neither which the loop is
+    // given nor in what order, only that each comes once at most. A pass starts from where
+    // the loop started, with every name the passes over the other words may set unknown:
+    // not the names of its own pass, which has not run before it.
+    fn iterate_some_words(
+        &mut self,
+        script: &Script,
+        node: &For,
+        words: &[String],
+        cx: &Cx,
+    ) -> (State, Recorded) {
+        let start = self.progress.state.clone();
+        let mark = self.progress.mark();
+        let mut sets: Vec<BTreeSet<Key>> = vec![BTreeSet::new(); words.len()];
+        let mut lost = Vec::new();
+        let mut settled = false;
+        for _ in 0..SETTLE {
+            settled = true;
+            for (at, word) in words.iter().enumerate() {
+                let mark = self.progress.mark();
+                let began = self.progress.ledger.begin();
+                lost.extend(self.one_of_some(script, node, (&start, &sets, at), word, cx));
+                let set = self.progress.ledger.recorded_since(&began).set();
+                self.progress.rewind(mark);
+                settled &= set.is_subset(&sets[at]);
+                sets[at].extend(set);
+            }
+            if settled {
+                break;
+            }
+        }
+        let began = self.progress.ledger.begin();
+        let mut end = start.clone();
+        for (at, word) in words.iter().enumerate() {
+            lost.extend(self.one_of_some(script, node, (&start, &sets, at), word, cx));
+            end.merge(&self.progress.state);
+        }
+        let passes = self.progress.ledger.recorded_since(&began);
+        self.progress.rewind(mark);
+        // a pass that started from what the build knew names where it lost that
+        for diagnostic in lost {
+            self.progress.diagnostics.warn(diagnostic);
+        }
+        self.progress.state = end;
+        self.forget_vars(node);
+        if !settled {
+            self.lose("loop", Unknowable::Unsettled);
+            self.unknown_code();
+        }
+        (self.progress.state.clone(), passes)
+    }
+
+    // the pass over word `at`, after any of the passes over the others; gives the notes of
+    // knowledge it lost
+    fn one_of_some(
+        &mut self,
+        script: &Script,
+        node: &For,
+        (start, sets, at): (&State, &[BTreeSet<Key>], usize),
+        word: &str,
+        cx: &Cx,
+    ) -> Vec<Diagnostic> {
+        let others = sets.iter().enumerate().filter(|(other, _)| *other != at);
+        let set: Vec<(Touch, Key)> = others
+            .flat_map(|(_, set)| set.iter().cloned())
+            .map(|key| (Touch::Define, key))
+            .collect();
+        self.progress.state = start.clone();
+        self.set_elsewhere(&set);
+        self.progress.state.merge(start);
+        for var in &node.vars {
+            self.progress.state.set_word(var.text(), word.to_string());
+        }
+        let reported = self.progress.diagnostics.unknown_after();
+        self.pass(|this| this.lists(script, &node.body.lists, false, &mut Edits::default(), cx));
+        self.progress.diagnostics.unknown_after_since(reported)
     }
 
     // a function, a file or a block with an `always`: the build does not follow `break` and `continue` out of it
@@ -365,7 +454,7 @@ impl Compiler {
         let mut text = String::new();
         let mut units = self.progress.ledger.units.len();
         for value in values {
-            self.progress.state.set(var, Var::Scalar(value.clone()));
+            self.progress.state.set_word(var, value.clone());
             text.push_str(&format!("{var}={}\n", quote::word(value)));
             for (simple, line) in simples {
                 units = self.statement_begins(units, simple);

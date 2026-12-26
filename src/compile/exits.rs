@@ -70,6 +70,20 @@ impl Compiler {
         ended && !goes_on
     }
 
+    /// How many places the body being run may be left at so far.
+    pub(super) fn exits(&self) -> usize {
+        self.progress.exits.last().map_or(0, Vec::len)
+    }
+
+    /// Changes the states that left the body being run since `mark`: what
+    /// zsh puts back however code ends is put back in them too.
+    pub(super) fn left_since(&mut self, mark: usize, change: impl Fn(&mut State)) {
+        let exits = self.progress.exits.last_mut();
+        for exit in exits.into_iter().flatten().skip(mark) {
+            change(&mut exit.state);
+        }
+    }
+
     fn since(&mut self, mark: usize, taken: impl Fn(&Exit) -> bool) -> Vec<Exit> {
         let Some(exits) = self.progress.exits.last_mut() else {
             return Vec::new();

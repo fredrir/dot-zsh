@@ -30,7 +30,7 @@ impl Compiler {
         edits: &mut Edits,
         cx: &Cx,
     ) {
-        if cx.analysis {
+        if cx.analysis || self.progress.state.emulated() {
             return;
         }
         let function = match lists {

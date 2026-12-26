@@ -1797,6 +1797,7 @@ fn a_unit_that_sets_what_all_later_code_goes_by_stays_in_place() {
         ("ulimit -n 1024\n", "changes limits"),
         ("setopt extended_glob\n", "changes option extendedglob"),
         ("emulate zsh\n", "changes option *"),
+        ("emulate sh -c 'late_code=1'\n", "emulate -c"),
         (
             "ttyctl -f\n",
             "runs ttyctl, which the build keeps no account of",

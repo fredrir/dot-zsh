@@ -111,6 +111,7 @@ impl Compiler {
                 file: cx.origin.map(Path::to_path_buf).unwrap_or_default(),
                 fingerprint: node.fingerprint(),
                 body: node.body.lists.as_slice().into(),
+                under: self.defines_under(),
             };
             let Some(names) = self.defined_names(node) else {
                 self.progress.state.forget_functions();
@@ -304,6 +305,10 @@ impl Compiler {
     }
 
     pub(super) fn exit_trap(&mut self, args: &[Word]) -> bool {
+        // `sh` and `ksh` run it when the shell exits, not where the function ends
+        if self.progress.state.emulated() {
+            return false;
+        }
         let Some((code, signals)) = args.split_first() else {
             return false;
         };
@@ -383,8 +388,11 @@ fn single_calls(lists: &[List], source: &str) -> Vec<(usize, usize)> {
             &lists[call..=call],
             &["break", "continue", "return", "exit"],
         );
+        // a body that sets an emulation is zsh's to read as it runs, line by line
+        let emulates = walk::runs(&node.body.lists, &["emulate"]);
         if !redefined
             && !leaves
+            && !emulates
             && first_command(&lists[call]).as_deref() == Some(name.as_str())
             && source.matches(name.as_str()).count() == 2 + removed
         {
