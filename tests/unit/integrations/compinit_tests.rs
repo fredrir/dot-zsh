@@ -7,32 +7,30 @@ fn words(call: &str) -> Vec<String> {
 #[test]
 fn a_call_is_guarded_with_the_options_it_was_given() {
     assert_eq!(
-        guarded(&words("compinit -i -d \"$ZSH_COMPDUMP\""), None).unwrap(),
+        guarded(&words("compinit -i -d \"$ZSH_COMPDUMP\""), false).unwrap(),
         "if _dot_zsh_dump_current '' '' -i -d \"$ZSH_COMPDUMP\"; then\n\
          compinit -C -i -d \"$ZSH_COMPDUMP\" \"${_dot_zsh_dump_code[@]}\"\n\
          _dot_zsh_audited\n\
          else\n\
+         {\n\
          compinit -i -d \"$ZSH_COMPDUMP\"\n\
          _dot_zsh_dump_stamp\n\
+         } 9> >(exec >/dev/null 2>&1; _dot_zsh_dump_go && { { _dot_zsh_dump_link && { \
+         _dot_zsh_dump_full=$(compinit -i -d \"$ZSH_COMPDUMP\" </dev/null >/dev/null; _dot_zsh_dump_state $?); \
+         compinit -C -i -d \"$ZSH_COMPDUMP\" </dev/null; _dot_zsh_dump_settle } } & \
+         _dot_zsh_dump_follows || wait })\n\
          fi\n"
     );
 }
 
 #[test]
-fn the_guard_is_told_whether_getent_is_a_command_where_the_build_knows() {
-    let first_line = |getent| {
-        let text = guarded(&words("compinit -u"), getent).unwrap();
+fn the_guard_is_told_when_the_targets_code_shows_the_table_of_commands() {
+    let first_line = |table| {
+        let text = guarded(&words("compinit -u"), table).unwrap();
         text.lines().next().unwrap().to_string()
     };
-    assert_eq!(
-        first_line(Some(true)),
-        "if _dot_zsh_dump_current '' 1 -u; then"
-    );
-    assert_eq!(
-        first_line(Some(false)),
-        "if _dot_zsh_dump_current '' 0 -u; then"
-    );
-    assert_eq!(first_line(None), "if _dot_zsh_dump_current '' '' -u; then");
+    assert_eq!(first_line(true), "if _dot_zsh_dump_current '' 1 -u; then");
+    assert_eq!(first_line(false), "if _dot_zsh_dump_current '' '' -u; then");
 }
 
 #[test]
@@ -45,7 +43,7 @@ fn a_dump_name_that_only_expands_parameters_is_read() {
         "compinit -u -d ${ZDOTDIR:-$HOME}/.zcompdump-$HOST",
         "compinit -d \"$XDG_CACHE_HOME/zsh/dump\" -i",
     ] {
-        assert!(guarded(&words(call), None).is_some(), "{call}");
+        assert!(guarded(&words(call), false).is_some(), "{call}");
     }
 }
 
@@ -65,7 +63,7 @@ fn a_call_the_build_cannot_read_is_not_guarded() {
         "compinit $options",
         "bashcompinit",
     ] {
-        assert!(guarded(&words(call), Some(true)).is_none(), "{call}");
+        assert!(guarded(&words(call), true).is_none(), "{call}");
     }
 }
 
@@ -143,7 +141,7 @@ fn a_known_section_asks_once_and_keeps_its_own_lines_for_the_full_path() {
         panic!("not found");
     };
     assert_eq!(section.lines, 7..=28);
-    let text = section.text(None);
+    let text = section.text(false);
     let (guard, rest) = text.split_once("fi; then\n").unwrap();
     assert_eq!(
         guard,
@@ -152,7 +150,7 @@ fn a_known_section_asks_once_and_keeps_its_own_lines_for_the_full_path() {
          else\n\
          _dot_zsh_dump_current \"$zcompdump_revision\"$'\\n'\"$zcompdump_fpath\" '' -u -d \"$ZSH_COMPDUMP\"\n"
     );
-    let (loaded, full) = rest.split_once("else\nzcompdump_refresh=0\n").unwrap();
+    let (loaded, full) = rest.split_once("else\n{\nzcompdump_refresh=0\n").unwrap();
     assert!(!loaded.contains("_omz_compdump_has_metadata;"), "{loaded}");
     assert!(
         loaded.contains(
@@ -168,9 +166,22 @@ fn a_known_section_asks_once_and_keeps_its_own_lines_for_the_full_path() {
     );
     let own = KNOWN.split_once("zcompdump_refresh=0\n").unwrap().1;
     let (own, unsets) = own.split_once("unset zcompdump_revision").unwrap();
+    let both = |args: &str| {
+        format!(
+            "_dot_zsh_dump_full=$(compinit{args} </dev/null >/dev/null; _dot_zsh_dump_state $?); \
+             compinit -C{args} </dev/null"
+        )
+    };
+    let copy = format!(
+        "9> >(exec >/dev/null 2>&1; _dot_zsh_dump_go && {{ {{ _dot_zsh_dump_link && {{ \
+         if [[ \"$ZSH_DISABLE_COMPFIX\" != true ]]; then {}; else {}; fi; \
+         _dot_zsh_dump_settle }} }} & _dot_zsh_dump_follows || wait }})",
+        both(" -i -d \"$ZSH_COMPDUMP\""),
+        both(" -u -d \"$ZSH_COMPDUMP\"")
+    );
     assert_eq!(
         full,
-        format!("{own}_dot_zsh_dump_stamp\nunset zcompdump_revision{unsets}fi\n")
+        format!("{own}_dot_zsh_dump_stamp\n}} {copy}\nunset zcompdump_revision{unsets}fi\n")
     );
 }
 

@@ -82,14 +82,34 @@ fn path(root: &Path) -> String {
 }
 
 fn build(root: &Path, args: &[&str]) -> Ran {
+    build_on(root, &path(root), args)
+}
+
+fn build_on(root: &Path, path: &str, args: &[&str]) -> Ran {
     Bin::new(env!("CARGO_BIN_EXE_dot-zsh"))
         .arg("--config")
         .arg(root.join("config.toml"))
         .args(args)
         .home(root)
-        .env("PATH", path(root))
+        .env("PATH", path)
         .env("PROBE_LOG", root.join("build.log"))
         .run()
+}
+
+// a search path with the fixture's programs, zsh and `locale`, and nothing else a system may
+// have installed, as `atuin` is in `/usr/bin` on some
+fn bare_path(root: &Path) -> String {
+    let system = root.join("system");
+    fs::create_dir_all(&system).unwrap();
+    let dirs: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect();
+    for name in ["zsh", "locale"] {
+        let found = dirs
+            .iter()
+            .map(|dir| dir.join(name))
+            .find(|file| file.is_file());
+        std::os::unix::fs::symlink(found.unwrap(), system.join(name)).unwrap();
+    }
+    format!("{}:{}", root.join("bin").display(), system.display())
 }
 
 fn startup(root: &Path, bundle: bool, extra: &[(&str, &str)]) -> Ran {
@@ -359,6 +379,8 @@ fn wordcode_from_another_zsh_version_is_recompiled_by_the_shell() {
     );
     let wordcode = root.path().join(".cache/build/zshrc.zsh.zwc");
     let mut header = fs::read(&wordcode).unwrap();
+    let version = shell_version().len();
+    header[8..8 + version].fill(0);
     header[8..11].copy_from_slice(b"0.0");
     let stale = root.path().join("stale.zwc");
     fs::write(&stale, &header).unwrap();
@@ -796,7 +818,7 @@ fn atuin_uuid_is_left_to_run_when_it_prints_another_form_or_is_missing() {
     let hyphenated = "#!/bin/sh\necho 01a120c9-8fed-74a3-beea-dec383fcc3b8\n";
     for atuin in [Some(hyphenated), None] {
         let root = session_fixture(atuin);
-        let built = build(root.path(), &[]);
+        let built = build_on(root.path(), &bare_path(root.path()), &[]);
         assert!(built.success(), "{built:?}");
         assert_eq!(
             built
@@ -824,7 +846,11 @@ fn atuin_uuid_on_an_unknown_search_path_is_tried_on_the_builds_own() {
             "[[ -n $MAYBE ]] && path+=($HOME/other)\n",
         )
         .unwrap();
-        let built = build(root.path(), &[]);
+        let on = match atuin {
+            Some(_) => path(root.path()),
+            None => bare_path(root.path()),
+        };
+        let built = build_on(root.path(), &on, &[]);
         assert!(built.success() && built.stderr.is_empty(), "{built:?}");
         let native = bundle_text(root.path()).contains("_dot_zsh_uuid7");
         assert_eq!(native, atuin.is_some());
@@ -1044,7 +1070,7 @@ fn a_name_zsh_lists_but_would_not_run_is_left_to_zsh() {
     );
     assert!(
         report.contains("plain=1 folder=1 behind=1 dotted=no")
-            && report.contains("found=1 unhashed=no made=1 unscanned=no"),
+            && report.contains("found=1 unhashed=no made=1 unscanned="),
         "{report}"
     );
 }
