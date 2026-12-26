@@ -24,7 +24,10 @@ use crate::syntax::walk;
 
 const RECURSION: usize = 8;
 
-pub(super) use generic::{Place, discards_stderr, eval, remove, source, substitute};
+// more files than this under one pattern are not each followed in turn
+const MOST_FILES: usize = 256;
+
+pub(super) use generic::{Place, discards_stderr, eval, remove, source, substitute, text};
 pub(super) use helpers::{BUNDLED_DEFER, Helper, bundled_queue, cached_eval, helper};
 pub(super) use omz::omz_source;
 
@@ -44,7 +47,20 @@ pub(super) fn folds(simple: &Simple) -> bool {
 
 impl Compiler {
     fn inline(&mut self, script: &Script, inner: Cx, rewrite: bool, whole: bool) -> Option<String> {
-        let analysis = inner.analysis || !rewrite;
+        // text zsh reads under another emulation stays where it is, to be parsed there
+        let emulated = self.progress.state.emulated();
+        if emulated && !self.reads_alike(script) {
+            let command = if inner.origin.is_some() {
+                "source"
+            } else {
+                "eval"
+            };
+            self.left_to_runtime(inner.origin, Declined::Emulated);
+            self.lose(command, Unknowable::Emulated);
+            self.unknown_code();
+            return None;
+        }
+        let analysis = inner.analysis || !rewrite || emulated;
         let mark = self.progress.mark();
         let attempt = self.compile_in(script, &Cx { analysis, ..inner }, whole);
         match attempt {
@@ -181,6 +197,47 @@ impl Compiler {
             .then(|| expand::scalar(word, &Wild(&self.progress.state)))
             .flatten()
             .filter(|shape| shape.contains(WILD))
+    }
+
+    /// The words a loop over one pattern may give its parameter, where the
+    /// build did not expand the pattern because it does not know in what
+    /// order the files come: every file of the directory the pattern may
+    /// name, and the pattern itself, which the loop is given where no file
+    /// matches. The pattern is plain text, once its parameters are read,
+    /// with `*` and `?` in its last part, which no option reads as more
+    /// than that; with `case_glob` off it would name files spelled otherwise.
+    pub(super) fn pattern_files(&self, words: &[Word]) -> Option<Vec<String>> {
+        let [word] = words else {
+            return None;
+        };
+        let state = &self.progress.state;
+        let braced = word.parts().is_none_or(|parts| !parts.braces.is_empty());
+        let text = expand::scalar(word, state).filter(|_| !braced)?;
+        let (dir, name) = text.rsplit_once('/')?;
+        let fixed = |part: &str| part.bytes().all(quote::is_plain);
+        let wild = name.contains(['*', '?']) && !name.contains("**");
+        let cased = state.option(Opt::CaseGlob) == Some(true);
+        let plain = text.starts_with('/') && fixed(dir) && name.split(['*', '?']).all(fixed);
+        if !(plain && wild && cased) {
+            return None;
+        }
+        let pattern = glob::Pattern::new(name).ok()?;
+        let entries = match observe::read_dir_matching(Path::new(dir), name) {
+            Ok(entries) => entries.collect(),
+            Err(_) if !observe::exists(Path::new(dir)) => Vec::new(),
+            Err(_) => return None,
+        };
+        let mut files = vec![text.clone()];
+        for entry in entries {
+            let found = entry.ok()?.file_name();
+            let found = found.to_str()?;
+            if pattern.matches(found) {
+                files.push(format!("{dir}/{found}"));
+            }
+        }
+        files.sort();
+        files.dedup();
+        (files.len() <= MOST_FILES).then_some(files)
     }
 
     /// Where `compinit` with these arguments keeps its dump. A path the

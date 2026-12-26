@@ -1,11 +1,11 @@
 use crate::syntax::{Assign, Command, List, Simple, Value, Word};
 
-use super::arguments::{self, Arguments, runs_command};
+use super::arguments::{self, Arguments};
 use super::effects::unknown_parameters;
 use super::ledger::{ANY, Key, Namespace, Touch};
 use super::rules::{self, Helper};
 use super::{Compiler, Cx, Mode};
-use crate::diag::Declined;
+use crate::diag::Unknowable;
 use crate::eval::expand::{self, Env, Var};
 use crate::eval::options::{Held, TableRead};
 use crate::eval::state::Attribute;
@@ -51,12 +51,19 @@ impl Compiler {
             self.assignment_may_stop(assign);
             self.assign(assign, false);
         }
-        if let Some(began) = began {
+        // under another emulation the assignment may stay: zsh keeps it there after a
+        // function or a special builtin
+        let emulated = self.progress.state.emulated();
+        if let Some(began) = began.filter(|_| !emulated) {
             self.progress.ledger.forget_since(began);
         }
         let result = self.run(simple, rewrite, cx);
+        let stays = emulated || self.progress.state.emulated();
         for (name, value) in saved {
-            self.progress.state.set(&name, value);
+            match stays {
+                true => self.progress.state.forget(&name),
+                false => self.progress.state.set(&name, value),
+            }
         }
         result
     }
@@ -71,14 +78,24 @@ impl Compiler {
         };
         let name =
             expand::arg(first, &self.progress.state).unwrap_or_else(|| first.text().to_string());
-        if let Some(ends) = self.each_case(&name, |this| this.run(simple, false, cx).1) {
+        // zsh reads `typeset` and its like as reserved words, whatever function has the name
+        let declares = reserved(simple);
+        let cases = match declares {
+            true => None,
+            false => self.each_case(&name, |this| this.run(simple, false, cx).1),
+        };
+        if let Some(ends) = cases {
             return (None, ends);
         }
+        self.redirect_may_stop(&name, simple);
         let rewrite = rewrite && simple.assigns.is_empty() && simple.redirects.is_empty();
         let args = &invoked[1..];
         let aliases_applied = invoked.len() == simple.words.len() && self.alias_call(&name, args);
-        let callable = self.callable(&name);
-        let builtin = callable.is_none() && !self.progress.state.opaque(&name, false);
+        let callable = self.callable(&name).filter(|_| !declares);
+        if !declares && self.call_unfollowed(&name, callable.is_some()) {
+            return (None, false);
+        }
+        let builtin = callable.is_none() && (declares || !self.progress.state.opaque(&name, false));
         if builtin {
             self.table_command(&name, args);
         }
@@ -90,10 +107,13 @@ impl Compiler {
             Some(_) => self.record_call(&name),
             None => self.record_command(&name, args, aliases_applied),
         };
+        if builtin && self.options_change(&name, args, &effects) {
+            return (None, false);
+        }
         let in_function = cx.mode == Mode::Function || self.progress.state.in_function();
         self.sticky.emulation_changed |= walk::sets_emulation(simple, in_function);
         // a function the build knows of by the name of one of these builtins is what zsh runs
-        let function = callable.is_some() || self.progress.state.opaque(&name, true);
+        let function = !declares && (callable.is_some() || self.progress.state.opaque(&name, true));
         let command = Known::parse(&name).filter(|command| !(function && command.ends_or_reads()));
         self.alias_option(command, args);
         if let Some(helper) = Helper::parse(&name) {
@@ -120,10 +140,7 @@ impl Compiler {
             Some(Known::Source) => rules::source(self, args, rewrite, cx),
             Some(Known::Eval) => rules::eval(self, simple, args, rewrite, cx),
             Some(Known::Emulate) => {
-                if cx.scope.startup {
-                    self.progress.refusals.push(Declined::Emulate);
-                }
-                self.emulate(args, &effects);
+                self.emulate(args, &effects, cx);
                 (None, false)
             }
             Some(Known::Command) if args.first().is_some_and(|arg| arg.text() == "rm") => (
@@ -158,7 +175,8 @@ impl Compiler {
         let state = &self.progress.state;
         let shipped = state.opaque("compinit", true) && !state.functions.contains_key("compinit");
         let bare = simple.assigns.is_empty() && simple.redirects.is_empty();
-        if !(rewrite && shipped && bare) || cx.analysis {
+        // under another emulation the call stays as written
+        if !(rewrite && shipped && bare) || cx.analysis || state.emulated() {
             return None;
         }
         let text = compinit::guarded(&walk::words(simple), self.getent())?;
@@ -184,7 +202,10 @@ impl Compiler {
         let rest = &simple.words[modifiers.len()..];
         let unglobbed = modifiers.iter().any(|modifier| modifier == "noglob");
         if unglobbed && !self.takes_a_number(rest) {
-            self.forget(&[List::of(Command::Simple(simple.clone()))]);
+            match self.progress.state.emulated() {
+                true => self.unknown_code(),
+                false => self.forget(&[List::of(Command::Simple(simple.clone()))]),
+            }
             return None;
         }
         Some(rest)
@@ -248,7 +269,7 @@ impl Compiler {
         }
     }
 
-    fn values(&self, args: &[Word]) -> Vec<Option<String>> {
+    pub(super) fn values(&self, args: &[Word]) -> Vec<Option<String>> {
         args.iter()
             .map(|arg| expand::arg(arg, &self.progress.state))
             .collect()
@@ -535,14 +556,6 @@ impl Compiler {
         }
     }
 
-    fn emulate(&mut self, args: &[Word], effects: &[(Touch, Key)]) {
-        let values = self.values(args);
-        self.progress.state.options.command(Known::Emulate, &values);
-        if values.iter().any(|value| runs_command(value.as_deref())) {
-            self.apply(effects);
-        }
-    }
-
     fn declare(&mut self, command: Known, args: &[Word], reserved: bool) {
         let arguments = Arguments::read(args, &self.progress.state, true);
         if arguments.unknown {
@@ -723,6 +736,10 @@ impl Compiler {
 
     fn assign(&mut self, assign: &Assign, local: bool) {
         let name = assign.name.text();
+        if self.progress.state.emulated() && name.split('[').next() == Some("options") {
+            self.lose(name, Unknowable::OptionsEmulated);
+            self.unknown_code();
+        }
         let value = match &assign.value {
             Value::Scalar(value) => expand::assigned(value, &self.progress.state)
                 .or_else(|| self.folded_value(value, value.text()))

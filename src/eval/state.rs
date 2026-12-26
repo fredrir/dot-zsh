@@ -9,7 +9,7 @@ use std::rc::Rc;
 use glob::Pattern;
 
 use super::expand::{Env, Var};
-use super::options::{Opt, Options, Snapshot};
+use super::options::{Emulation, Opt, Options, Snapshot};
 use super::search::{Held, Search};
 use super::shared::Shared;
 use crate::exec::observe;
@@ -104,16 +104,34 @@ const TIED: &[(&str, &str)] = &[
     ("ZSH_EVAL_CONTEXT", "zsh_eval_context"),
 ];
 
+/// The emulation a function was defined under, which says what code may
+/// follow its body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Under {
+    /// zsh's own, outside any code `emulate` ran.
+    Own,
+    /// zsh's own, in code `emulate` ran: zsh sets the options of that
+    /// emulation again wherever the function is called, and the build reads
+    /// a body by the options of its call.
+    Code,
+    /// Another emulation: the build reads the body only for the names it
+    /// may set, and only where that emulation is in effect.
+    Other(Emulation),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Function {
     pub file: PathBuf,
     pub fingerprint: u64,
     pub body: Rc<[List]>,
+    pub under: Under,
 }
 
 impl PartialEq for Function {
     fn eq(&self, other: &Self) -> bool {
-        self.fingerprint == other.fingerprint && self.file == other.file
+        self.fingerprint == other.fingerprint
+            && self.file == other.file
+            && self.under == other.under
     }
 }
 
@@ -340,6 +358,19 @@ impl State {
     }
 
     pub(crate) fn set(&mut self, name: &str, value: Var) {
+        let value = self.stored(name, value, self.emulated());
+        self.keep(name, value);
+    }
+
+    /// Gives a parameter a word the build read itself, as a loop over the
+    /// files a pattern names does: zsh assigns it that word under any
+    /// emulation.
+    pub(crate) fn set_word(&mut self, name: &str, word: String) {
+        let value = self.stored(name, Var::Scalar(word), false);
+        self.keep(name, value);
+    }
+
+    fn keep(&mut self, name: &str, value: Var) {
         forget_key(&mut self.shapes, name);
         forget_key(&mut self.snapshots, name);
         forget_key(&mut self.causes, name);
@@ -347,7 +378,6 @@ impl State {
         if name == "argv" {
             self.set_positional(None);
         }
-        let value = self.stored(name, value);
         match self.options.get(Opt::AllExport) {
             _ if value == Var::Unset => {
                 self.export(name, false);
@@ -367,8 +397,10 @@ impl State {
         put(&mut self.vars, name, value);
     }
 
-    fn stored(&self, name: &str, value: Var) -> Var {
+    // under another emulation the build reads which names are assigned, not what to
+    fn stored(&self, name: &str, value: Var, emulated: bool) -> Var {
         let attribute = match self.attributes.get(name) {
+            _ if emulated => Some(Attribute::Transformed),
             Some(attribute) => Some(*attribute),
             None if self.forgotten => Some(Attribute::Transformed),
             None => None,
@@ -407,7 +439,7 @@ impl State {
             // no directory is found sooner or later for being listed once
             let searched = matches!(name, "PATH" | "path") && attribute == Attribute::Unique;
             if attribute != Attribute::Readonly && !(searched && current == Var::Unknown) {
-                let value = self.stored(name, current);
+                let value = self.stored(name, current, self.emulated());
                 self.restore(name, value);
             }
         }
@@ -540,6 +572,11 @@ impl State {
         !self.forgotten
     }
 
+    /// Whether another emulation than zsh's is or may be in effect here.
+    pub(crate) fn emulated(&self) -> bool {
+        self.options.emulation().is_some()
+    }
+
     /// Whether nothing the build followed has assigned or unset the parameter since zsh started.
     pub(crate) fn untouched(&self, name: &str) -> bool {
         !self.forgotten && !self.vars.contains_key(name)
@@ -645,12 +682,38 @@ impl State {
 
     /// Whether `name` is a function the build has not read as one body.
     /// With `read`, only when it is a function on every path; without, also
-    /// when it may be one.
+    /// when it may be one. One whose body code here may not follow is not
+    /// read either.
     pub(crate) fn opaque(&self, name: &str, read: bool) -> bool {
         let perhaps = self.perhaps.get(name);
+        let unfollowed = |function: &Function| !self.follows(function);
         self.opaque.contains(name)
+            || self.functions.get(name).is_some_and(unfollowed)
             || perhaps.is_some_and(|perhaps| !perhaps.absent)
             || (!read && (self.opaque.any || perhaps.is_some()))
+    }
+
+    /// Whether code here may follow the body of `function`: one defined
+    /// under zsh's own emulation where that is in effect, and one defined
+    /// under another where that same one is.
+    pub(crate) fn follows(&self, function: &Function) -> bool {
+        match &function.under {
+            Under::Own => !self.emulated(),
+            Under::Code | Under::Other(Emulation::Unnamed) => false,
+            Under::Other(emulation) => self.options.emulation() == Some(emulation),
+        }
+    }
+
+    /// Notes that `name` may have been made a function the build has not
+    /// read, or removed, by code that ran elsewhere.
+    pub(crate) fn may_be_function(&mut self, name: &str) {
+        let elsewhere = Perhaps {
+            bodies: Vec::new(),
+            unread: true,
+            absent: true,
+        };
+        let cases = self.cases(name).join(elsewhere);
+        self.define_perhaps(name, cases);
     }
 
     pub(crate) fn any_function(&self) -> bool {

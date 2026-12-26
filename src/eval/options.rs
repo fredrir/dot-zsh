@@ -1,6 +1,7 @@
 //! The shell options that change what the build evaluates, as far as the build knows them.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use crate::syntax::known::Known;
 
@@ -81,6 +82,75 @@ const SYNONYMS: &[(&str, Opt, bool)] = &[
 // options `emulate` without `-R` leaves as they are
 const KEPT_BY_EMULATE: &[Opt] = &[Opt::CaseGlob, Opt::HashListAll, Opt::MarkDirs];
 
+// what `emulate sh`, `ksh` and `csh` set otherwise than `emulate zsh`
+const SH: &[(Opt, bool)] = &[
+    (Opt::BadPattern, false),
+    (Opt::BareGlobQual, false),
+    (Opt::Equals, false),
+    (Opt::FunctionArgZero, false),
+    (Opt::GlobSubst, true),
+    (Opt::IgnoreBraces, true),
+    (Opt::KshArrays, true),
+    (Opt::Nomatch, false),
+    (Opt::ShFileExpansion, true),
+    (Opt::ShGlob, true),
+    (Opt::ShWordSplit, true),
+];
+
+const KSH: &[(Opt, bool)] = &[
+    (Opt::BadPattern, false),
+    (Opt::BareGlobQual, false),
+    (Opt::Equals, false),
+    (Opt::FunctionArgZero, false),
+    (Opt::GlobSubst, true),
+    (Opt::KshArrays, true),
+    (Opt::KshGlob, true),
+    (Opt::LocalOptions, true),
+    (Opt::Nomatch, false),
+    (Opt::ShFileExpansion, true),
+    (Opt::ShGlob, true),
+    (Opt::ShWordSplit, true),
+];
+
+const CSH: &[(Opt, bool)] = &[
+    (Opt::BareGlobQual, false),
+    (Opt::CshNullGlob, true),
+    (Opt::Equals, false),
+    (Opt::GlobAssign, true),
+    (Opt::GlobSubst, true),
+    (Opt::Unset, false),
+];
+
+// The emulation `emulate` takes a name for: by its first letter, after an
+// `r` for a restricted shell, and zsh's own for any other.
+fn mode(name: &str) -> Option<&'static [(Opt, bool)]> {
+    let name = name.strip_prefix('r').unwrap_or(name);
+    match name.chars().next() {
+        Some('s' | 'b') => Some(SH),
+        Some('k') => Some(KSH),
+        Some('c') => Some(CSH),
+        _ => None,
+    }
+}
+
+impl Emulation {
+    /// Whether the emulation is `sh` or `ksh` as `emulate` sets them. An
+    /// error ends a file there where it does under zsh's own, and also
+    /// where `.` finds no file or a special builtin cannot redirect; every
+    /// parameter that is not set reads as empty. Under `csh` reading one
+    /// is an error, and of an emulation the build cannot name it knows
+    /// neither.
+    pub(crate) fn posix(&self) -> bool {
+        let Emulation::Set(words) = self else {
+            return false;
+        };
+        let name = words.iter().find(|word| !word.starts_with(['-', '+']));
+        let set = name.and_then(|name| mode(name));
+        let switched = words.iter().any(|word| word == "-o" || word == "+o");
+        !switched && set.is_some_and(|set| !set.contains(&(Opt::Unset, false)))
+    }
+}
+
 const LETTERS: &[(char, &str)] = &[
     ('0', "correct"),
     ('1', "printexitvalue"),
@@ -160,11 +230,22 @@ pub(crate) struct Snapshot {
     pub aliases: Option<bool>,
 }
 
+/// An emulation other than zsh's own that `emulate` put in effect, or may have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Emulation {
+    /// The words `emulate` was given to set it, without its `-L`.
+    Set(Rc<[String]>),
+    /// One the build cannot name: its words were not read, or paths that set
+    /// different ones have joined.
+    Unnamed,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Options {
     values: Values,
     unknown: bool,
-    frames: Vec<(Values, bool)>,
+    emulation: Option<Emulation>,
+    frames: Vec<(Values, bool, Option<Emulation>)>,
 }
 
 impl Options {
@@ -178,6 +259,12 @@ impl Options {
 
     pub(crate) fn known(&self) -> bool {
         !self.unknown
+    }
+
+    /// The emulation code runs under here, where it is or may be another
+    /// than zsh's own.
+    pub(crate) fn emulation(&self) -> Option<&Emulation> {
+        self.emulation.as_ref()
     }
 
     pub(crate) fn forget_all(&mut self) {
@@ -209,6 +296,9 @@ impl Options {
             return;
         }
         let Some(values) = values.iter().cloned().collect::<Option<Vec<String>>>() else {
+            if command == Known::Emulate {
+                self.emulation = Some(Emulation::Unnamed);
+            }
             return self.forget_all();
         };
         match command {
@@ -224,6 +314,21 @@ impl Options {
             Known::Emulate => self.emulate(&values),
             _ => {}
         }
+    }
+
+    /// The options `emulate` runs the code of its `-c` under: those the
+    /// `words` in front of the `-c` set. zsh puts every option back when
+    /// the code has run, which `resume` does here.
+    pub(crate) fn emulate_code(&mut self, words: &[String]) {
+        self.emulate(words);
+    }
+
+    /// Puts the options back as `saved` has them, for the functions being
+    /// run here.
+    pub(crate) fn resume(&mut self, saved: &Options) {
+        self.values.clone_from(&saved.values);
+        self.unknown = saved.unknown;
+        self.emulation.clone_from(&saved.emulation);
     }
 
     fn set(&mut self, values: &[String]) {
@@ -259,9 +364,12 @@ impl Options {
             .iter()
             .flat_map(|value| value.chars().skip(1))
             .collect();
-        if flags.contains('c') || values[mode + 1..].iter().any(|value| value == "-c") {
+        let lists = flags.contains('l');
+        if lists || flags.contains('c') || values[mode + 1..].iter().any(|value| value == "-c") {
             return;
         }
+        let other = self::mode(&values[mode]);
+        self.emulation = other.map(|_| Emulation::Set(set_by(&flags, &values[mode..])));
         let kept: Values = match flags.contains('R') {
             true => Values::new(),
             false => KEPT_BY_EMULATE
@@ -269,12 +377,15 @@ impl Options {
                 .map(|option| (*option, self.get(*option)))
                 .collect(),
         };
-        match values[mode].as_str() {
-            "zsh" => {
-                self.values.clear();
-                self.unknown = false;
+        // under another emulation the options the build has no name for are not zsh's
+        self.values.clear();
+        self.unknown = other.is_some();
+        for (_, option, on) in OPTIONS {
+            let set = other.and_then(|set| set.iter().find(|(set, _)| set == option));
+            let on = set.map_or(*on, |(_, on)| *on);
+            if other.is_some() {
+                self.values.insert(*option, Some(on));
             }
-            _ => self.forget_all(),
         }
         self.values.extend(kept);
         let mut rest = values[mode + 1..].iter();
@@ -302,6 +413,12 @@ impl Options {
             .collect();
         self.values = values;
         self.unknown |= other.unknown;
+        self.emulation = match (self.emulation.take(), &other.emulation) {
+            (None, theirs) => theirs.clone(),
+            (mine, None) => mine,
+            (mine, theirs) if mine.as_ref() == theirs.as_ref() => mine,
+            (Some(_), Some(_)) => Some(Emulation::Unnamed),
+        };
     }
 
     pub(crate) fn restore(&mut self, saved: &Options, table: TableRead) {
@@ -326,27 +443,33 @@ impl Options {
     }
 
     pub(crate) fn push_frame(&mut self) {
-        self.frames.push((self.values.clone(), self.unknown));
+        let emulation = self.emulation.clone();
+        self.frames
+            .push((self.values.clone(), self.unknown, emulation));
     }
 
     pub(crate) fn pop_frame(&mut self) {
-        let Some((values, unknown)) = self.frames.pop() else {
+        let Some((values, unknown, emulation)) = self.frames.pop() else {
             return;
         };
         let saved = Options {
             values,
             unknown,
+            emulation,
             frames: Vec::new(),
         };
         match self.get(Opt::LocalOptions) {
-            Some(true) => {
-                self.values = saved.values;
-                self.unknown = saved.unknown;
-            }
+            Some(true) => self.resume(&saved),
             Some(false) => {}
             None => self.merge(&saved),
         }
     }
+}
+
+// the words that set an emulation again: `-R` when it was given, the mode, and what follows it
+fn set_by(flags: &str, from_mode: &[String]) -> Rc<[String]> {
+    let reset = flags.contains('R').then(|| "-R".to_string());
+    reset.into_iter().chain(from_mode.iter().cloned()).collect()
 }
 
 pub(crate) fn table_read(expansion: &str) -> Option<TableRead> {

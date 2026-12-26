@@ -36,6 +36,7 @@ Install with `cargo install --locked --git https://github.com/fredrir/dot-zsh`.
   - [Build-time decisions](#build-time-decisions)
   - [What a build fixes](#what-a-build-fixes)
   - [Build state](#build-state)
+  - [Emulation](#emulation)
   - [Code the build cannot read](#code-the-build-cannot-read)
 - [Runtime semantics](#runtime-semantics)
   - [Global startup files](#global-startup-files)
@@ -204,6 +205,7 @@ A build that changes the bundle compiles the new text first, beside the bundle u
 - the program: its resolved path, mtime, size, or the environment it runs with;
 - a `#!` script: also until its git checkout's commit changes; outside a git checkout it is not kept;
 - zsh's check of respelled generated code: until zsh changes;
+- whether zsh reads a text under an emulation as under its own (see [Emulation](#emulation)): until zsh changes;
 - the words of a pattern that names files: until zsh, a name the pattern could match, or the locales it was asked under change;
 - the locales the system lists (`locale -a`): until `locale` changes, or `/usr/share/locale`, `/usr/lib/locale` or its `locale-archive` does;
 - that `atuin uuid` or `locale LC_CTYPE` prints the form its native rewrite needs: kept when it does, until the program changes; when it does not, every build runs the command again;
@@ -317,7 +319,7 @@ The compiler walks each target's startup code in execution order and tracks the 
 
 ### Inlined code
 
-Files sourced by absolute path, `cached_eval` output, and `_omz_source` files are compiled into the bundle instead of being read at startup. Relative `source` paths and files that do not compile stay as written. A `source` of a file that is still being compiled stays as written; it is read for what it sets up to eight files deep. `eval "$(cmd)"` output is inlined when `cmd` is in `[fold].commands`; inside a function it becomes a `{ } always` block when it parses and reads no call frames or line numbers. Code that would mean something else after inlining is kept in place or left to runtime; see [Runtime semantics](#runtime-semantics).
+Files sourced by absolute path, `cached_eval` output, and `_omz_source` files are compiled into the bundle instead of being read at startup. Relative `source` paths and files that do not compile stay as written. A `source` of a file that is still being compiled stays as written; it is read for what it sets up to eight files deep. So does a `source` while an emulation other than zsh's own is in effect, which zsh parses under that emulation; see [Emulation](#emulation). `eval "$(cmd)"` output is inlined when `cmd` is in `[fold].commands`; inside a function it becomes a `{ } always` block when it parses and reads no call frames or line numbers. Code that would mean something else after inlining is kept in place or left to runtime; see [Runtime semantics](#runtime-semantics).
 
 ### Folded commands
 
@@ -446,10 +448,42 @@ What the build knows after code runs, for the decisions above:
 | `zmodload` of a module, and `$+name` of a parameter zsh/parameter provides | Decided by whether the build's zsh loads it. The `zmodload` itself stays in the bundle wherever it stands, in front of whatever the build made of the command it guards. |
 | `-n` and `-z` of `$ZSH_VERSION`, in `[[ ]]` or `[ ]`, also as `"$ZSH_VERSION"`, `${ZSH_VERSION:-}` and `${ZSH_VERSION-}` | zsh starts with its version there, so the value is taken as not empty until code the build follows assigns, declares or unsets `ZSH_VERSION`, or code it cannot read runs. |
 | `[[ "$(emulate)" = zsh ]]` and other comparisons of `$(emulate)` | `zsh` outside every function, until compiled code may change the emulation or a function or alias may be named `emulate`. |
-| `[ -n word ]`, `[ -z word ]` | Decided when `word` expands to exactly one word; `[` drops a word that expands to nothing and tests the operator instead. |
+| `[ -n word ]`, `[ -z word ]`, `test -n word`, `test -z word` | Decided when `word` expands to exactly one word; `[` drops a word that expands to nothing and tests the operator instead. |
+| `[ word ]`, `test word` | Whether the one word is not empty; false when `word` expands to nothing. Left to zsh when the word begins with `-`, `!`, `(` or `=`, which `test` may read as an operator, and when a function or an alias has the name of the test. |
+| `typeset`, `export`, `local` and the other declarations as the first word of a command | The reserved word, whatever function has its name: zsh runs the function only for a spelling it does not reserve, as `\export`. |
 | An option that changes how words expand (`sh_word_split`, `glob_dots`, `ksh_arrays`, ...), set or not known | Words are left to runtime. |
 | `setopt all_export` | Parameters assigned while it is on are exported to build commands; while it is not known, no build command runs. |
+| `emulate` | The options of the emulation, and the text zsh reads under it; see [Emulation](#emulation). |
 | Functions zsh ships | `compinit`, `add-zsh-hook`, `add-zle-hook-widget`, `bashcompinit`, `colors`, `is-at-least`, `regexp-replace`, `select-word-style` and `zrecompile` as zsh ships them. |
+
+### Emulation
+
+`emulate` sets the options of another shell. The build takes `MODE` as zsh does, by its first letter after an `r`: `s` or `b` is `sh`, `k` is `ksh`, `c` is `csh`, anything else zsh's own. It knows the options each sets, of those it [evaluates words by](#build-state), as zsh 5.9 sets them; `emulate` without `-R` leaves `case_glob`, `hash_list_all` and `mark_dirs` as they are.
+
+| Form | After it |
+| --- | --- |
+| `emulate [-R] MODE [-o NAME]... -c CODE` | zsh runs `CODE` as `eval` runs its text, under the emulation, and puts every option back when the code has run, however it ends: at its last statement, at an error, at a `return`. The build does the same: the options are what they were, and what the code sets otherwise stays set. The statement stays as written. `CODE` the build cannot compute is [code the build cannot read](#code-the-build-cannot-read), and the options are still what they were. A `return` in `CODE` ends the file the statement stands in, as in the text of an `eval`. |
+| `emulate -L MODE` in a function | Holds until the function returns. So does `emulate ksh` there, which sets `local_options`. |
+| `emulate MODE` elsewhere | Holds for what zsh reads next, the rest of its file included, until `emulate zsh`. The bundle is parsed once, under zsh's own emulation, so a file whose text zsh reads otherwise under `MODE` stays a `source`, and a global startup file is left to zsh (see [Global startup files](#global-startup-files)). The build asks about the file as a whole. In the target's `source` file itself the statements after it are compiled as written, whatever zsh makes of them under `MODE`. |
+| Any other spelling, as `-L` with `-c`, or words the build cannot read | Code the build cannot read; without `-c`, an emulation the build cannot name. |
+
+Text zsh reads while an emulation other than its own is in effect is the code of a `-c`, the rest of a function after `emulate -L`, and every file sourced there. zsh reads it by other rules than the build's, so the build reads it for the names it may set:
+
+| Part | Under another emulation |
+| --- | --- |
+| Statements | Stay as written: no test is cut, no command folded, no file compiled into the bundle. |
+| Parsing | A text is followed only when zsh makes the same function of it under the emulation and under its own. The build asks zsh once for each text and keeps the answer in the [build cache](#build-cache); zsh reads the text first with `no_exec`, so none of it runs. Text zsh reads otherwise, as `{ cmd }` without a `;` under `sh`, is code the build cannot read: `<file>: zsh reads it otherwise under the emulation in effect; left to runtime`. So is any text when zsh is not found, and text of more than 96 KiB. |
+| Parameters | One the text assigns is unknown, whatever it is assigned. An assignment in front of a command is unknown after the command: `sh` and `ksh` keep it after a function or a special builtin. |
+| Words and tests | Read by the options the emulation sets, from parameters the text has not assigned, as `[ -z "$LANG" ]` with `LANG` in `[system].ambient`. |
+| Functions | One the text defines is followed where it is called under the same emulation. Anywhere else it is a function the build has not read: zsh runs a function that `-c` code defined under that code's emulation, wherever it is called. A function defined under zsh's own emulation and called under another is not read either. |
+| Aliases | As everywhere. A statement that uses an alias while an alias named as a reserved word is set is code the build cannot read: `sh` and `ksh` expand no such alias. |
+| Options | `setopt`, `unsetopt`, `set` with options, an assignment to `options`, and `emulate` of another mode without `-c` are code the build cannot read: zsh reads what follows by options the build asked nothing about. `emulate zsh`, with `-L` or `-R` or neither, ends the emulation. |
+| Errors | Under `sh` and `ksh` an error ends the file being read where it does under zsh's own, and also where `.` or `source` finds no file, and where a special builtin or `exec` cannot make a redirection. Under `csh`, where reading an unset parameter is an error, under `sh` or `ksh` with a `-o` or `+o`, and under an emulation the build cannot name, any statement may be the last its text runs. |
+| `trap CODE EXIT` in a function | May run at any time: `sh` and `ksh` run it when the shell exits. |
+| `for name in /dir/*.sh` | The files in the locale's order when the build knows the order (see [What a build fixes](#what-a-build-fixes)), each pass followed in turn. Otherwise one pass for each file there is and one for the pattern itself, which the loop is given where it names no file, in no order: a pass starts from where the loop started, with every name the other passes set unknown. The pattern is plain text and known parameters, with `*` or `?` in its last part. |
+| `$0` | `-c` code, and a file it sources under `sh` or `ksh`, has the `$0` of the file the statement stands in. A global startup file and an inlined file are given that `$0` around their code. In the target's `source` file the code sees the bundle's path. |
+
+What the build reads of such a file is its text when the build ran, as for an inlined file; see [What a build fixes](#what-a-build-fixes). A unit that `[defer]` selects stays in place when a statement of it runs `emulate -c`.
 
 ### Code the build cannot read
 
@@ -499,8 +533,8 @@ Some things remain zsh's responsibility:
 
 | Left to zsh | Behavior |
 | --- | --- |
-| `emulate` | Not modeled. |
-| Unrewritable `return`, parse error | Same as inlined files. |
+| `emulate MODE` that outlasts its statement | `<file>: emulate sets another emulation for what zsh reads next; global startup files left to zsh`: outside a function, or in one without `-L` for a `MODE` other than `ksh`. `emulate MODE -c CODE` and `emulate -L MODE` in a function are compiled; see [Emulation](#emulation). |
+| Unrewritable `return`, parse error | Same as inlined files. A `return` in the code of `emulate -c`, or code there the build cannot compute, is one. |
 | `~/.zprofile` | Not linked to `profile`. |
 | `zlogin`, `zlogout` | Always read by zsh. |
 
@@ -511,6 +545,9 @@ Aliases set by the global files:
 | `zshenv`, `zprofile`, `~/.zprofile`, `zshrc` | Expanded in the code after them, compiled or left to zsh; `system = true` target only. |
 | `zprofile`, `~/.zprofile` | Login shells only, so their aliases are not known on every path. |
 | A file that does not parse | Any alias may be set. |
+| Code the build cannot read | Any alias may be set, and the `aliases` option is not known. |
+
+Aliases and the `aliases` option are all the target's `source` takes from the global files: it is compiled from the state a shell starts with, as when `system` is off. A global `zprofile` of `emulate sh -c 'source /etc/profile'`, as Arch Linux ships it, is compiled as written and `/etc/profile` is read, with every file it sources, for the aliases it may set. Where that reading stops, the build says at which file and line: `/etc/profile.d/locale.sh:8: .: XDG_CONFIG_HOME unknown; nothing known after it` is a `. "$XDG_CONFIG_HOME/locale.conf"` behind `[ -z "$LANG" ]`, and `LANG` in `[system].ambient` tells the build the test is false in a shell that starts with `LANG` set.
 
 ### Deferred code at runtime
 
@@ -532,7 +569,7 @@ A unit selected for deferral stays in place when:
 
 | Case | Reason |
 | --- | --- |
-| Top level | Uses `typeset`, `local`, `trap`, `emulate -L`, local options, `return`, `exit`, `exec`, or loop control. |
+| Top level | Uses `typeset`, `local`, `trap`, `emulate -L`, `emulate -c`, local options, `return`, `exit`, `exec`, or loop control. |
 | compinit section | Uses `$0`, sets `fpath`, or shares lines; code queued with `defer` before it binds a completion or asks for `compdef`. |
 | Before a `compinit` | Its text names `compdef`, it binds a completion, or it sets `fpath`: `compinit` defines the one and reads the other. |
 | Later startup code | Changes, calls, or reads an alias, function, widget, zstyle, option, variable, completion, key binding or module it sets, or code the build cannot read runs, or the shell may end; or changes a variable, function, alias, key binding or zstyle it reads. |

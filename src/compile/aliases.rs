@@ -147,6 +147,13 @@ impl Compiler {
         if !alias::mentioned(&text, &words, cx.parse, &seen) {
             return false;
         }
+        // `sh` and `ksh` expand no alias named as a reserved word, as zsh's own emulation does
+        if self.progress.state.emulated() && cx.parse.any_named(lexer::reserved) {
+            self.lose("alias", Unknowable::AliasEmulated);
+            self.unknown_code();
+            self.aliases_may_return(&text, cx);
+            return true;
+        }
         let expanded = match alias::plan(&text, &words, cx.parse, &seen) {
             Ok(edits) if edits.is_empty() => return false,
             Ok(edits) => alias::apply(&text, &edits, false),
@@ -285,23 +292,12 @@ impl Compiler {
                 }
             }
             Some(Known::Emulate) => {
-                let words: Vec<&str> = values.iter().flatten().map(String::as_str).collect();
-                if words.len() != values.len() || words.contains(&"-c") {
-                    return;
-                }
-                if words.iter().any(|word| !word.starts_with(['-', '+'])) {
-                    *option = Some(true);
-                }
-                let mut rest = words.iter();
-                while let Some(word) = rest.next() {
-                    if matches!(*word, "-o" | "+o") {
-                        let name = rest.next().map(|name| name.replace('_', "").to_lowercase());
-                        match name.as_deref() {
-                            Some("aliases") => *option = Some(*word == "-o"),
-                            Some("noaliases") => *option = Some(*word == "+o"),
-                            _ => {}
-                        }
+                let words: Option<Vec<String>> = values.into_iter().collect();
+                match words {
+                    Some(words) if !words.iter().any(|word| word == "-c") => {
+                        emulated(&words, option);
                     }
+                    _ => {}
                 }
             }
             _ => {}
@@ -691,6 +687,25 @@ fn positional(raw: &Word, values: &[Option<String>]) -> Option<String> {
     match values.get(index.checked_sub(1)?) {
         Some(value) => value.clone(),
         None => Some(String::new()),
+    }
+}
+
+/// The `aliases` option as the words of `emulate` leave it: on under every
+/// emulation, unless one of them switches it.
+pub(super) fn emulated(words: &[String], option: &mut Option<bool>) {
+    if words.iter().any(|word| !word.starts_with(['-', '+'])) {
+        *option = Some(true);
+    }
+    let mut rest = words.iter();
+    while let Some(word) = rest.next() {
+        if matches!(word.as_str(), "-o" | "+o") {
+            let name = rest.next().map(|name| name.replace('_', "").to_lowercase());
+            match name.as_deref() {
+                Some("aliases") => *option = Some(word == "-o"),
+                Some("noaliases") => *option = Some(word == "+o"),
+                _ => {}
+            }
+        }
     }
 }
 
