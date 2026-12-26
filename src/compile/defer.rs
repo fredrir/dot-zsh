@@ -973,6 +973,9 @@ fn hazard(lists: &[List]) -> Option<Undeferred> {
             ) if named && !flags.contains(['g', 'f', 'p']) => Some(Undeferred::Declaration),
             Some(Known::Trap) if named => Some(Undeferred::Trap),
             Some(Known::Emulate) if flags.contains('L') => Some(Undeferred::LocalOptions),
+            Some(Known::Emulate) if args.iter().any(|arg| arg == "-c") => {
+                Some(Undeferred::Emulates)
+            }
             Some(Known::Setopt | Known::Unsetopt) if args.iter().any(|arg| local_option(arg)) => {
                 Some(Undeferred::LocalOptions)
             }

@@ -241,6 +241,8 @@ pub enum Undeferred {
     Trap,
     #[error("local options")]
     LocalOptions,
+    #[error("emulate -c")]
+    Emulates,
     #[error("return")]
     Return,
     #[error("exit or exec")]

@@ -483,7 +483,7 @@ Text zsh reads while an emulation other than its own is in effect is the code of
 | `for name in /dir/*.sh` | The files in the locale's order when the build knows the order (see [What a build fixes](#what-a-build-fixes)), each pass followed in turn. Otherwise one pass for each file there is and one for the pattern itself, which the loop is given where it names no file, in no order: a pass starts from where the loop started, with every name the other passes set unknown. The pattern is plain text and known parameters, with `*` or `?` in its last part. |
 | `$0` | `-c` code, and a file it sources under `sh` or `ksh`, has the `$0` of the file the statement stands in. A global startup file and an inlined file are given that `$0` around their code. In the target's `source` file the code sees the bundle's path. |
 
-What the build reads of such a file is its text when the build ran, as for an inlined file; see [What a build fixes](#what-a-build-fixes).
+What the build reads of such a file is its text when the build ran, as for an inlined file; see [What a build fixes](#what-a-build-fixes). A unit that `[defer]` selects stays in place when a statement of it runs `emulate -c`.
 
 ### Code the build cannot read
 
@@ -569,7 +569,7 @@ A unit selected for deferral stays in place when:
 
 | Case | Reason |
 | --- | --- |
-| Top level | Uses `typeset`, `local`, `trap`, `emulate -L`, local options, `return`, `exit`, `exec`, or loop control. |
+| Top level | Uses `typeset`, `local`, `trap`, `emulate -L`, `emulate -c`, local options, `return`, `exit`, `exec`, or loop control. |
 | compinit section | Uses `$0`, sets `fpath`, or shares lines; code queued with `defer` before it binds a completion or asks for `compdef`. |
 | Before a `compinit` | Its text names `compdef`, it binds a completion, or it sets `fpath`: `compinit` defines the one and reads the other. |
 | Later startup code | Changes, calls, or reads an alias, function, widget, zstyle, option, variable, completion, key binding or module it sets, or code the build cannot read runs, or the shell may end; or changes a variable, function, alias, key binding or zstyle it reads. |
