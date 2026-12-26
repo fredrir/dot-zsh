@@ -1509,6 +1509,26 @@ fn a_test_of_zshs_own_version_or_mode_is_decided_until_code_may_change_them() {
     }
 }
 
+#[test]
+fn a_declaration_is_the_reserved_word_whatever_function_has_its_name() {
+    for word in ["export", "typeset -g", "declare -g"] {
+        let name = word.split(' ').next().unwrap();
+        let root = fixture();
+        let guarded = format!("{name}() {{ dir=$HOME/b }}\n{word} dir=$HOME/a\n");
+        later_choice(root.path(), &guarded);
+        let built = build(root.path(), &[]);
+        assert!(built.success() && built.stderr.is_empty(), "{built:?}");
+        let bundle = bundle_text(root.path());
+        assert!(bundle.contains("\nwhich=a\n"), "{word}: {bundle}");
+        assert_eq!(same(root.path(), r#"print -r -- "$which""#), "a\n");
+
+        let called = format!("{name}() {{ dir=$HOME/b }}\n\\{word} dir=$HOME/a\n");
+        later_choice(root.path(), &called);
+        assert!(build(root.path(), &[]).success());
+        assert_eq!(same(root.path(), r#"print -r -- "$which""#), "b\n");
+    }
+}
+
 const WORD_TESTS: &str = r#"test "$HOME" || return 1
 [ "$HOME" ] || return 1
 test -n "$HOME" || return 1

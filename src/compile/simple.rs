@@ -71,14 +71,20 @@ impl Compiler {
         };
         let name =
             expand::arg(first, &self.progress.state).unwrap_or_else(|| first.text().to_string());
-        if let Some(ends) = self.each_case(&name, |this| this.run(simple, false, cx).1) {
+        // zsh reads `typeset` and its like as reserved words, whatever function has the name
+        let declares = reserved(simple);
+        let cases = match declares {
+            true => None,
+            false => self.each_case(&name, |this| this.run(simple, false, cx).1),
+        };
+        if let Some(ends) = cases {
             return (None, ends);
         }
         let rewrite = rewrite && simple.assigns.is_empty() && simple.redirects.is_empty();
         let args = &invoked[1..];
         let aliases_applied = invoked.len() == simple.words.len() && self.alias_call(&name, args);
-        let callable = self.callable(&name);
-        let builtin = callable.is_none() && !self.progress.state.opaque(&name, false);
+        let callable = self.callable(&name).filter(|_| !declares);
+        let builtin = callable.is_none() && (declares || !self.progress.state.opaque(&name, false));
         if builtin {
             self.table_command(&name, args);
         }
@@ -93,7 +99,7 @@ impl Compiler {
         let in_function = cx.mode == Mode::Function || self.progress.state.in_function();
         self.sticky.emulation_changed |= walk::sets_emulation(simple, in_function);
         // a function the build knows of by the name of one of these builtins is what zsh runs
-        let function = callable.is_some() || self.progress.state.opaque(&name, true);
+        let function = !declares && (callable.is_some() || self.progress.state.opaque(&name, true));
         let command = Known::parse(&name).filter(|command| !(function && command.ends_or_reads()));
         self.alias_option(command, args);
         if let Some(helper) = Helper::parse(&name) {
