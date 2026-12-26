@@ -353,7 +353,7 @@ impl Compiler {
         if stray_prompt {
             return Err(Declined::PromptReference);
         }
-        let zero = zero_named(&scan, cx)?;
+        let zero = zero_named(script, &scan, cx)?;
         let skeleton = edits.skeleton(script);
         if skeleton != script.text {
             script::parse(&skeleton).map_err(Declined::Rewritten)?;
@@ -489,13 +489,17 @@ fn called_to_complete(word: &str, against: Option<&str>) -> bool {
     top && function.is_some_and(|name| name.starts_with('_') && name.bytes().all(quote::is_plain))
 }
 
-// what `$0` is where the text of a file names it
-fn zero_named(scan: &scan::Scan, cx: &Cx) -> Result<Option<String>, Declined> {
+// What `$0` is where the text of a file names it. Code `emulate` runs may read it where the
+// build does not see it: under `sh` and `ksh` a file the code sources keeps the `$0` of the
+// file the statement stands in.
+fn zero_named(script: &Script, scan: &scan::Scan, cx: &Cx) -> Result<Option<String>, Declined> {
+    let emulates =
+        cx.mode != Mode::Root && cx.origin.is_some() && walk::emulates_code(&script.program.lists);
     let named = scan
         .zero_refs
         .iter()
         .any(|zero| zero.form == ZeroForm::Name);
-    match (named, cx.mode, cx.origin) {
+    match (emulates || named, cx.mode, cx.origin) {
         (false, _, _) => Ok(None),
         (true, Mode::Startup, _) => Ok(Some("$ZSH_ARGZERO".to_string())),
         (true, Mode::Root, _) | (true, _, None) => Err(Declined::ZeroWithoutSource),

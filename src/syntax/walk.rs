@@ -491,6 +491,20 @@ fn changes_emulation(args: &[String], in_function: bool) -> bool {
     mode.is_some_and(|mode| mode != "zsh") && !command && !(local && in_function)
 }
 
+/// Whether a statement outside every function body has `emulate` run code,
+/// which runs with the `$0` of the file the statement stands in.
+pub(crate) fn emulates_code(lists: &[List]) -> bool {
+    commands(lists)
+        .into_iter()
+        .any(|(_, command)| match command {
+            Command::Simple(simple) => matches!(
+                known_command(simple),
+                Some((Known::Emulate, args)) if args.iter().any(|arg| arg == "-c")
+            ),
+            _ => false,
+        })
+}
+
 pub(crate) fn changes_emulation_in(lists: &[List], in_function: bool) -> bool {
     commands(lists)
         .into_iter()

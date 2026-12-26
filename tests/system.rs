@@ -517,8 +517,7 @@ fn every_shell(root: &Path, extra: &[(&str, &str)]) -> String {
 
 #[test]
 fn code_emulate_runs_stays_as_written_and_its_files_are_read_for_what_they_set() {
-    let split =
-        "words='a b'\nfor word in $words; do split=\"$split$word,\"; done\norder+=(\"$split\")\n";
+    let split = "words='a b'\nfor word in $words; do split=\"$split$word,\"; done\norder+=(\"$split\" \"zero:$0\")\n";
     let bash = "[ -n \"${BASH_VERSION:-}\" ] || return 0\norder+=(bash)\nshopt -q promptvars || return 0\n";
     let scripts = [
         ("10-split.sh", split),
@@ -543,13 +542,15 @@ fn code_emulate_runs_stays_as_written_and_its_files_are_read_for_what_they_set()
     assert!(!bundle.contains("append_path"), "{bundle}");
     let login = every_shell(root.path(), &[]);
     assert!(
-        login.contains("order=zprofile a,b, read profile zshrc rc late=emulated tool=/tool"),
+        login.contains(
+            "order=zprofile a,b, zero:zsh read profile zshrc rc late=emulated tool=/tool"
+        ),
         "{login}"
     );
     assert!(login.contains(":/profile/bin:/script/bin "), "{login}");
     let bash = every_shell(root.path(), &[("BASH", "1"), ("BASH_VERSION", "5")]);
     assert!(
-        bash.contains("order=zprofile a,b, bash bashrc read"),
+        bash.contains("order=zprofile a,b, zero:zsh bash bashrc read"),
         "{bash}"
     );
 }
